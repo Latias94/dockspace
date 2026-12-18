@@ -149,3 +149,76 @@ fn invalid_slots_clear_prior_dwell_and_prevent_node_and_float_fallbacks() {
     assert!(preview.target.is_none() && preview.next_timer.is_none());
     assert_eq!(preview.overlay, SolvedOverlay::external_rejected());
 }
+
+#[test]
+fn closed_and_unknown_tab_slots_reject_floatable_drag_samples() {
+    let mut ds =
+        workspace(surface().with_edge_dock(drawer(DockSide::Left, 10, 180.0).with_open(false)));
+    let closed = ds.item_location(item(10)).unwrap().node;
+    assert!(solve(&ds).tabs(closed).is_none());
+    begin(&mut ds);
+    let mut float = local(&ds);
+    float.modifiers.suppress_docking = true;
+    assert!(matches!(
+        ds.update_drag(&float, &DefaultMetrics).unwrap().target,
+        Some(DragTarget::ContainedFloat { .. })
+    ));
+    ds.cancel_drag();
+    for (tabs_node, index) in [
+        (closed, 0),
+        (closed, usize::MAX),
+        (NodeId::const_new::<888>(), 0),
+    ] {
+        begin(&mut ds);
+        let mut update = local(&ds);
+        assert!(
+            ds.update_drag(&update, &DefaultMetrics)
+                .unwrap()
+                .next_timer
+                .is_some()
+        );
+        update.modifiers.suppress_docking = index == usize::MAX;
+        update.tab_slot = Some(TabDropSlot {
+            tabs_node,
+            index,
+            hovered_tab: None,
+            surface: MAIN_SURFACE,
+        });
+        let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
+        assert_eq!(status.hover_state, DragHoverState::PolicyRejected);
+        assert!(status.target.is_none() && status.next_timer.is_none());
+        assert_eq!(solve(&ds).overlay.unwrap(), SolvedOverlay::rejected());
+        assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+    }
+}
+
+#[test]
+fn covered_empty_surface_keeps_the_exposed_drop_area_without_a_center_button() {
+    let mut main = surface();
+    main.main = None;
+    let c = work().center();
+    let mut ds = workspace(main.with_floating(FloatingSpec::new(
+        FRAME,
+        DockRoot::new(root(61), pane(61)),
+        rect(c.x() - 100.0, c.y() - 80.0, 200.0, 160.0),
+    )));
+    let preview = sample(&mut ds, point(c.x() - 200.0, c.y()));
+    let target = preview.target.unwrap();
+    assert_eq!((target.node, target.zone), (None, DropZone::Center));
+    assert!(preview.overlay.drop_allowed);
+    assert_eq!(preview.overlay.drop_preview, Some(solve(&ds).main_bounds));
+    assert_eq!(preview.overlay.guide_clusters, [] as [DropGuideCluster; 0]);
+    ds.begin_drag(DragSource::Floating(FRAME), LogicalPoint::ZERO, None)
+        .unwrap();
+    let update = DragUpdate::local(MAIN_SURFACE, c, work(), LTR, Duration::ZERO);
+    assert_eq!(
+        ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+        Some(DragTarget::EmptySurface {
+            surface: MAIN_SURFACE
+        })
+    );
+    assert_eq!(
+        solve(&ds).overlay.unwrap().guide_clusters[0].buttons[0].zone,
+        DropZone::Center
+    );
+}

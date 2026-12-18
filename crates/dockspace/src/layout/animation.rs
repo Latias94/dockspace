@@ -535,7 +535,9 @@ impl Animator<'_> {
             &mut clips,
         );
         for tabs in &mut tree.tabs {
-            tabs.content_clip = clips[&tabs.node];
+            let clip = clips[&tabs.node];
+            tabs.header_clip_bounds = tabs.header_bounds.and_then(|header| header.intersect(clip));
+            tabs.content_clip = tabs.content_bounds.clamp_to(clip);
         }
         for pane in &mut tree.panes {
             let slot = if let Some(tabs) = pane.tabs_node {
@@ -651,10 +653,11 @@ impl Animator<'_> {
         tab_contents: &BTreeMap<NodeId, LogicalRect>,
         clips: &mut BTreeMap<NodeId, LogicalRect>,
     ) {
+        // Store the incoming clip for the header. Only descendants inherit the content clip.
+        clips.insert(node, clip);
         let clip = tab_contents
             .get(&node)
             .map_or(clip, |content| content.clamp_to(clip));
-        clips.insert(node, clip);
         let mut visit = |child| {
             if let Some(bounds) = node_bounds.get(&child) {
                 self.collect_node_clips(

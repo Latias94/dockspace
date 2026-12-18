@@ -110,6 +110,9 @@ impl Dockspace {
     /// for application shutdown. Items requiring confirmation are eligible.
     pub fn can_close_scope(&self, scope: CloseScope) -> Result<(), DockError> {
         let items = self.close_scope_items(scope)?;
+        if matches!(scope, CloseScope::Node(_)) && items.is_empty() {
+            return Err(DockError::PolicyRejected("node has no items to close"));
+        }
         if let CloseScope::Surface(surface) = scope {
             self.tree.persistent_surface(surface)?;
         }

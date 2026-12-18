@@ -96,6 +96,27 @@ fn header_actions_respect_content_priority_and_direction() {
 }
 
 #[test]
+fn short_edge_strips_reserve_sixteen_points_for_expansion() {
+    for side in [DockSide::Top, DockSide::Left] {
+        for dir in [Ltr, Rtl] {
+            for (length, show_mode) in [(30.0, false), (45.9, false), (46.0, true)] {
+                let bounds = if side == DockSide::Top {
+                    rect(0.0, 0.0, length, 24.0)
+                } else {
+                    rect(0.0, 0.0, 24.0, length)
+                };
+                let strip = SolvedEdgeStrip::solve(bounds, side, dir, true, 26.0, 4.0);
+                assert_eq!(strip.mode_bounds.is_some(), show_mode);
+                let expand = strip.expand_bounds;
+                let extent = expand.axis_extent(side.axis().cross());
+                assert!((extent - if show_mode { 16.0 } else { length }).abs() < 1e-12);
+                assert_eq!(strip.hit_test(expand.center()), Some(EdgeStripHit::Expand));
+            }
+        }
+    }
+}
+
+#[test]
 fn edge_toggle_is_trailing_or_bottom_and_never_steals_the_gap() {
     for side in [
         DockSide::Top,

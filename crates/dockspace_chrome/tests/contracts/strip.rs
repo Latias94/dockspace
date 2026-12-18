@@ -208,6 +208,8 @@ fn gaps_and_drop_slots_use_full_member_order_and_ignore_selected_hover() {
         }
         assert_eq!(strip.gap_bounds(0, f64::NAN, 1.0), None);
         assert_eq!(strip.gap_bounds(7, 999.0, 0.0), Some(header));
+        assert_eq!(strip.gap_x(items.len() + 1), None);
+        assert_eq!(strip.gap_bounds(items.len() + 1, 2.0, 0.0), None);
         let start = request.solve(|_| TabMeasurement::default());
         for (dx, index, hovered_tab) in [
             (1.0, 0, None),
@@ -235,6 +237,9 @@ fn gaps_and_drop_slots_use_full_member_order_and_ignore_selected_hover() {
                 .direction(dir)
                 .solve(|_| unreachable!());
             assert_eq!(empty.gap_x(0), Some(physical(0.0)));
+            assert_eq!(empty.gap_x(slice.len()), Some(physical(0.0)));
+            assert_eq!(empty.gap_x(slice.len() + 1), None);
+            assert_eq!(empty.gap_bounds(slice.len() + 1, 2.0, 0.0), None);
             assert_eq!(empty.drop_index_at(header.center()), slice.len());
         }
         let tiny = TabStripRequest::new(rect(0.0, 0.0, 8.0, 0.5), &items)
@@ -246,6 +251,28 @@ fn gaps_and_drop_slots_use_full_member_order_and_ignore_selected_hover() {
             tiny.drop_slot_at(surface, tabs, tiny.header_bounds.center()),
             TabDropHit::Blocked
         );
+    }
+}
+
+#[test]
+fn edge_scroll_uses_the_visible_viewport_in_both_directions() {
+    let items = members(10);
+    let header = rect(-100.0, 0.0, 300.0, 24.0);
+    let clip = rect(0.0, 0.0, 200.0, 24.0);
+    for (dir, sign) in [(Ltr, 1.0), (Rtl, -1.0)] {
+        let strip = TabStripRequest::new(header, &items)
+            .direction(dir)
+            .config(TabStripConfig {
+                overflow_button_extent: 0.0,
+                ..Default::default()
+            })
+            .solve(|_| TabMeasurement::default());
+        assert_eq!(strip.viewport, header);
+        let factor = |x| strip.edge_scroll_factor_clipped(point(x, 12.0), clip, 100.0);
+        assert!((factor(1.0) + 0.98 * sign).abs() < 1e-12);
+        assert!((factor(199.0) - 0.98 * sign).abs() < 1e-12);
+        assert!(factor(-1.0).abs() < 1e-12);
+        assert!(strip.edge_scroll_factor(point(1.0, 12.0), 100.0).abs() < 1e-12);
     }
 }
 

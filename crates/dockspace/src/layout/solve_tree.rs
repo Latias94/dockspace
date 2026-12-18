@@ -379,6 +379,7 @@ pub(super) fn solve_node(
                 node: node_id,
                 root: root_id,
                 tabs_node: None,
+                is_bare_pane: true,
                 layout_bounds: content,
                 clip_bounds: content_clip,
             });
@@ -427,6 +428,7 @@ pub(super) fn solve_node(
                 root: root_id,
                 bounds,
                 header_bounds,
+                header_clip_bounds: header_bounds.and_then(|header| header.intersect(clip)),
                 content_bounds,
                 content_clip,
                 members,
@@ -451,6 +453,7 @@ pub(super) fn solve_node(
                             node: node_id,
                             root: root_id,
                             tabs_node: Some(node_id),
+                            is_bare_pane: false,
                             layout_bounds: pane_bounds,
                             clip_bounds: pane_clip,
                         });

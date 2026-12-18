@@ -126,6 +126,52 @@ pub struct ResolvedPlacement {
     pub state: ViewportWindowState,
 }
 
+fn placement_monitor(
+    monitors: &[MonitorWorkArea],
+    center: PhysicalPoint,
+    saved_units: Option<f64>,
+) -> Result<Option<usize>, GeometryError> {
+    // In the same desktop space the origin is already absolute. Across spaces each
+    // display supplies its own conversion from logical points to desktop units.
+    let project = |monitor: &MonitorWorkArea| {
+        let Some(saved) = saved_units else {
+            return Ok(center);
+        };
+        let ratio = monitor.desktop_unit_scale.get() / saved;
+        PhysicalPoint::new(center.x() * ratio, center.y() * ratio)
+    };
+    let primary_center = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .map(project)
+        .transpose()?;
+    let mut containing = None;
+    let mut nearest = None;
+    let mut min_distance = f64::INFINITY;
+    for (index, monitor) in monitors.iter().enumerate() {
+        let point = project(monitor)?;
+        if monitor.bounds.contains(point) {
+            // Mixed scales can yield two hits. Prefer the primary-scale projection,
+            // then keep the first hit in enumeration order.
+            if primary_center.is_some_and(|p| monitor.bounds.contains(p)) {
+                return Ok(Some(index));
+            }
+            containing.get_or_insert(index);
+        } else if containing.is_none() {
+            // A point on the far edge has zero distance but belongs to the next display.
+            let mut distance = monitor.bounds.distance_to_point(point);
+            if saved_units.is_some() {
+                distance /= monitor.desktop_unit_scale.get();
+            }
+            if nearest.is_none() || distance < min_distance {
+                nearest = Some(index);
+                min_distance = distance;
+            }
+        }
+    }
+    Ok(containing.or(nearest))
+}
+
 impl ViewportPlacement {
     /// Restores logical size on the monitor containing or nearest the converted center.
     /// With monitors, coordinates in the target space retain their desktop origin.
@@ -154,40 +200,13 @@ impl ViewportPlacement {
         let logical_height = self.bounds.height() / saved;
         let cross_space = coordinate_space != self.coordinate_space;
         let monitor_index =
-            if let Some(primary) = monitors.iter().find(|m| m.is_primary).or(monitors.first()) {
-                let probe = if cross_space {
-                    let ratio = units(coordinate_space, primary.scale_factor).get() / saved;
-                    PhysicalRect::new(
-                        self.bounds.x() * ratio,
-                        self.bounds.y() * ratio,
-                        self.bounds.width() * ratio,
-                        self.bounds.height() * ratio,
-                    )?
-                } else {
-                    self.bounds
-                };
-                let center = probe.center();
-                // A seam has distance zero to both displays, but belongs to only one.
-                monitors
-                    .iter()
-                    .position(|m| m.work_area.contains(center))
-                    .or_else(|| {
-                        monitors
-                            .iter()
-                            .enumerate()
-                            .min_by(|(_, a), (_, b)| {
-                                a.work_area
-                                    .distance_to_point(center)
-                                    .total_cmp(&b.work_area.distance_to_point(center))
-                            })
-                            .map(|(index, _)| index)
-                    })
-            } else {
-                None
-            };
+            placement_monitor(monitors, self.bounds.center(), cross_space.then_some(saved))?;
         let monitor = monitor_index.map(|index| &monitors[index]);
         let scale_factor = monitor.map_or(options.default_scale, |m| m.scale_factor);
-        let desktop_unit_scale = units(coordinate_space, scale_factor);
+        let desktop_unit_scale = monitor.map_or_else(
+            || units(coordinate_space, scale_factor),
+            |m| m.desktop_unit_scale,
+        );
         let unit = desktop_unit_scale.get();
         let ratio = if cross_space || monitor.is_none() {
             unit / saved

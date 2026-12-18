@@ -168,6 +168,8 @@ pub struct SolvedTabs {
     pub bounds: LogicalRect,
     /// Header band where the host mounts its native `TabBar` (`None` when hidden by policy).
     pub header_bounds: Option<LogicalRect>,
+    /// Header paint area after clipping to the root and enclosing containers.
+    pub(crate) header_clip_bounds: Option<LogicalRect>,
     /// Content slot bounds below header.
     pub content_bounds: LogicalRect,
     /// Visible clip bounds for content (intersected with surface bounds for contained floats).
@@ -260,8 +262,9 @@ pub struct SolvedPane {
     pub node: NodeId,
     /// Owning root identity.
     pub root: RootId,
-    /// Enclosing `Tabs` container if inside tabs, or `None` for a bare `Pane`.
+    /// Enclosing solved `Tabs` container, absent for bare panes and item zoom.
     pub tabs_node: Option<NodeId>,
+    pub(crate) is_bare_pane: bool,
     /// Full content allocation rectangle (preserve this size so contained floats clip rather than shrink).
     pub layout_bounds: LogicalRect,
     /// Visible clip rectangle in surface-local logical coordinates.
@@ -901,13 +904,18 @@ impl SurfaceLayout {
                 .iter()
                 .find(|f| f.id == id)
                 .map(|f| f.outer_bounds),
-            DragSource::Root(root) => self.owner_clip(self.owner_for_root(root)?),
-            DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) => {
-                self.tabs(tabs).map(|t| t.bounds)
-            }
+            DragSource::Root(root) => match self.owner_for_root(root)? {
+                SurfaceHitOwner::Floating(id) => self.drag_source_bounds(DragSource::Floating(id)),
+                owner => self.owner_clip(owner),
+            },
+            DragSource::Tabs(tabs) => self.tabs(tabs).map(|t| t.bounds),
+            DragSource::Tab { tabs, key } => self
+                .tabs(tabs)
+                .filter(|t| t.members.iter().any(|member| member.key == key))
+                .map(|t| t.bounds),
             DragSource::Pane(node) => self
                 .all_panes()
-                .find(|p| p.node == node && p.tabs_node.is_none())
+                .find(|p| p.node == node && p.is_bare_pane)
                 .map(|p| p.layout_bounds),
         }
     }
@@ -928,6 +936,11 @@ impl SurfaceLayout {
         let Some(owner) = self.owner_for_root(root) else {
             return false;
         };
+        if excluded_source == Some(DragSource::Root(root))
+            || matches!(owner, SurfaceHitOwner::Floating(id) if excluded_source == Some(DragSource::Floating(id)))
+        {
+            return false;
+        }
         self.owner_clip(owner)
             .and_then(|clip| rect.intersect(clip))
             .is_some_and(|visible| {
@@ -951,7 +964,7 @@ impl SurfaceLayout {
     fn tabs_focusable(&self, tabs: &SolvedTabs) -> bool {
         tabs.selected.is_some()
             && (tabs
-                .header_bounds
+                .header_clip_bounds
                 .is_some_and(|header| self.visible_in_root(tabs.root, header, None))
                 || self.visible_in_root(tabs.root, tabs.content_clip, None))
     }
@@ -990,7 +1003,7 @@ impl SurfaceLayout {
 
     pub(crate) fn tab_header_visible(&self, node: NodeId, excluded: Option<DragSource>) -> bool {
         self.tabs(node).is_some_and(|tabs| {
-            tabs.header_bounds
+            tabs.header_clip_bounds
                 .is_some_and(|header| self.visible_in_root(tabs.root, header, excluded))
         })
     }
@@ -1146,6 +1159,7 @@ pub(crate) fn solve_surface_with_title_heights(
                         node: loc.node,
                         root: loc.root,
                         tabs_node: None,
+                        is_bare_pane: matches!(tree.nodes[&loc.node].kind, NodeKind::Pane { .. }),
                         layout_bounds: content,
                         clip_bounds: content_clip,
                     });

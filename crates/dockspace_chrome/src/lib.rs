@@ -210,7 +210,7 @@ impl SolvedTabItem {
         self.slots.status.and_then(|s| s.visible_bounds)
     }
 
-    /// Visible portion of the trailing slot.
+    /// Paint bounds of the trailing slot, including slivers without a visible center.
     #[must_use]
     pub fn trailing_slot_bounds(&self) -> Option<LogicalRect> {
         self.slots.trailing.and_then(|s| s.visible_bounds)
@@ -226,10 +226,10 @@ impl SolvedTabItem {
         }
     }
 
-    /// Visible close button hit area.
+    /// Visible close button hit area, available only while the slot center is visible.
     #[must_use]
     pub fn close_bounds(&self) -> Option<LogicalRect> {
-        self.close_slot().and_then(|s| s.visible_bounds)
+        self.close_slot().and_then(|s| s.hit_bounds())
     }
 }
 
@@ -696,12 +696,26 @@ impl SolvedTabStrip {
     /// +1 at the trailing edge. Each ramp occupies at most a quarter of the viewport.
     #[must_use]
     pub fn edge_scroll_factor(&self, point: LogicalPoint, edge_extent: f64) -> f64 {
-        let zone = nonnegative_finite(edge_extent).min(self.viewport.width() * 0.25);
-        if zone <= 0.0 || self.max_scroll_offset <= 0.0 || !self.viewport.contains(point) {
+        self.edge_scroll_factor_clipped(point, self.viewport, edge_extent)
+    }
+
+    /// Computes the logical scroll ramps at the edges of the viewport visible inside the host clip.
+    #[must_use]
+    pub fn edge_scroll_factor_clipped(
+        &self,
+        point: LogicalPoint,
+        clip: LogicalRect,
+        edge_extent: f64,
+    ) -> f64 {
+        let Some(viewport) = self.viewport.intersect(clip) else {
+            return 0.0;
+        };
+        let zone = nonnegative_finite(edge_extent).min(viewport.width() * 0.25);
+        if zone <= 0.0 || self.max_scroll_offset <= 0.0 || !viewport.contains(point) {
             return 0.0;
         }
-        let left = point.x() - self.viewport.x();
-        let right = self.viewport.max().x() - point.x();
+        let left = point.x() - viewport.x();
+        let right = viewport.max().x() - point.x();
         let factor = if left < zone {
             left / zone - 1.0
         } else if right < zone {
@@ -715,11 +729,11 @@ impl SolvedTabStrip {
         }
     }
 
-    /// Viewport-clamped position of an insertion gap in full member order.
+    /// Viewport-clamped position in full member order. Indices beyond the end gap return None.
     #[must_use]
     pub fn gap_x(&self, index: usize) -> Option<f64> {
         let v = self.viewport;
-        if v.width() <= 0.0 {
+        if index > self.member_count || v.width() <= 0.0 {
             return None;
         }
         let next = self.tab_spans.partition_point(|span| span.ordinal < index);

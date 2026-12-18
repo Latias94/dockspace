@@ -299,10 +299,29 @@ fn wide_cjk_label_never_uses_the_visible_close_slot_as_text() {
             )
         };
         let width = solve(0.0).tabs[0].full_bounds.width();
-        let clipped = solve(width - 10.0);
+        let clipped = solve(width - 6.0);
         let tab = &clipped.tabs[0];
         assert_eq!(tab.text_bounds().width().to_bits(), 0.0_f64.to_bits());
-        assert!(tab.close_bounds().is_some());
+        let slot = tab.trailing_slot().unwrap();
+        let paint = slot.visible_bounds.unwrap();
+        assert_eq!(paint.width().to_bits(), 2.0_f64.to_bits());
+        assert!(!slot.center_visible() && !slot.is_center_visible_in(header));
+        assert_eq!(tab.close_bounds(), None);
+        assert_eq!(
+            clipped.hit_test(paint.center()),
+            Some(TabStripHit::TabBody(tab.key))
+        );
+
+        let exposed = solve(width - 15.0);
+        let tab = &exposed.tabs[0];
+        let slot = tab.close_slot().unwrap();
+        assert!(slot.center_visible() && slot.is_center_visible_in(header));
+        assert!(!slot.is_center_visible_in(rect(0.0, 0.0, 20.0, 12.0)));
+        assert_eq!(tab.close_bounds(), slot.visible_bounds);
+        assert_eq!(
+            exposed.hit_test(slot.center()),
+            Some(TabStripHit::TabClose(tab.key))
+        );
     }
 }
 

@@ -284,6 +284,7 @@ pub struct SolvedEdgeStrip {
 
 impl SolvedEdgeStrip {
     /// Places the mode toggle at the logical end of horizontal strips and bottom of vertical strips.
+    /// Omits the toggle if it would leave fewer than 16 logical points for expansion.
     #[must_use]
     pub fn solve(
         bounds: LogicalRect,
@@ -293,11 +294,12 @@ impl SolvedEdgeStrip {
         mode_extent: f64,
         spacing: f64,
     ) -> Self {
+        const MIN_EXPAND_EXTENT: f64 = 16.0;
         let extent = nonnegative_finite(mode_extent);
         let gap = nonnegative_finite(spacing);
         let length = bounds.axis_extent(physical_side.axis().cross());
         let (expand_bounds, mode_bounds) =
-            if !allow_mode_change || extent <= 0.0 || extent + gap > length {
+            if !allow_mode_change || extent <= 0.0 || extent + gap + MIN_EXPAND_EXTENT > length {
                 (bounds, None)
             } else {
                 match physical_side {

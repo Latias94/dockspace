@@ -551,14 +551,21 @@ pub(crate) fn resolve_surface_drop(
     excluded_source: Option<DragSource>,
     allow_docking: bool,
 ) -> Result<(Option<DragTarget>, SolvedOverlay), InvalidTabSlot> {
-    let owner = layout.hit_owner_at(point, excluded_source);
     let slot = tab_slot.filter(|slot| slot.surface == layout.surface);
-    if let Some(slot) = slot
-        && let Some(tabs) = layout.tabs(slot.tabs_node)
-        && slot.index > tabs.members.len()
-    {
-        return Err(InvalidTabSlot);
+    if let Some(slot) = slot {
+        let Some(NodeKind::Tabs { children, .. }) =
+            tree.nodes.get(&slot.tabs_node).map(|n| &n.kind)
+        else {
+            return Err(InvalidTabSlot);
+        };
+        let tabs = layout.tabs(slot.tabs_node).ok_or(InvalidTabSlot)?;
+        if slot.index > children.len()
+            || tree.find_surface_and_root_of_node(slot.tabs_node) != Some((slot.surface, tabs.root))
+        {
+            return Err(InvalidTabSlot);
+        }
     }
+    let owner = layout.hit_owner_at(point, excluded_source);
     let Some(owner) = owner.filter(|_| allow_docking && !policy.locked && policy.allow_docking)
     else {
         return Ok((None, SolvedOverlay::rejected()));
@@ -842,24 +849,29 @@ pub(crate) fn resolve_surface_drop(
             surface: layout.surface,
         });
         best_preview = Some(layout.main_bounds);
-        clusters.push(DropGuideCluster {
-            scope: GuideClusterScope::EmptySurface(layout.surface),
-            root: None,
-            buttons: vec![crate::layout::DropGuideButton {
-                zone: DropZone::Center,
-                physical_side: None,
-                bounds: LogicalRect::new(
-                    layout.main_bounds.center().x() - config.guide_button_extent * 0.5,
-                    layout.main_bounds.center().y() - config.guide_button_extent * 0.5,
-                    config.guide_button_extent,
-                    config.guide_button_extent,
-                )
-                .unwrap_or(layout.main_bounds),
-                preview_bounds: layout.main_bounds,
-                active: true,
-                enabled: true,
-            }],
-        });
+        let center = layout.main_bounds.center();
+        let extent = config.guide_button_extent;
+        let bounds = LogicalRect::new(
+            center.x() - extent * 0.5,
+            center.y() - extent * 0.5,
+            extent,
+            extent,
+        )
+        .unwrap_or(layout.main_bounds);
+        if !occluded(bounds) {
+            clusters.push(DropGuideCluster {
+                scope: GuideClusterScope::EmptySurface(layout.surface),
+                root: None,
+                buttons: vec![crate::layout::DropGuideButton {
+                    zone: DropZone::Center,
+                    physical_side: None,
+                    bounds,
+                    preview_bounds: layout.main_bounds,
+                    active: true,
+                    enabled: true,
+                }],
+            });
+        }
     }
 
     Ok((

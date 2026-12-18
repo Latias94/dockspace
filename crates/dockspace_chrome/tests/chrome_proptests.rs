@@ -175,24 +175,27 @@ proptest! {
             assert!(tab.visible_bounds.max().x() <= strip.viewport.max().x() + eps);
 
             let inset = effective_close_inset(config.tab_horizontal_padding);
-            let expected_slot = (closable[tab.ordinal] || reserve_close_slot).then(|| {
+            let layout_slot = (closable[tab.ordinal] || reserve_close_slot).then(|| {
                 let x = if rtl {
                     tab.full_bounds.x() + inset
                 } else {
                     tab.full_bounds.max().x() - config.close_button_extent - inset
                 };
                 LogicalRect::new(x, header.y(), config.close_button_extent, header.height()).unwrap()
-            }).and_then(|close| close.intersect(tab.visible_bounds));
+            }).and_then(|close| close.intersect(tab.full_bounds));
+            let expected_slot = layout_slot.and_then(|close| close.intersect(tab.visible_bounds));
             prop_assert_eq!(tab.trailing_slot_bounds(), expected_slot);
             if let Some(slot) = expected_slot {
                 prop_assert_eq!(slot.intersect(tab.text_layout_bounds()), None);
             }
-            let expected_close = expected_slot.filter(|_| closable[tab.ordinal]);
+            let expected_close = expected_slot.filter(|paint| {
+                closable[tab.ordinal] && paint.contains(layout_slot.unwrap().center())
+            });
             prop_assert_eq!(tab.close_bounds(), expected_close);
 
             // Probe the half-open close interval and its adjacent body cells, including clipping.
             let visible = tab.visible_bounds;
-            let close_probes = expected_close.into_iter().flat_map(|close| [
+            let close_probes = expected_slot.into_iter().flat_map(|close| [
                 close.x().next_down(), close.x(), close.center().x(),
                 close.max().x().next_down(), close.max().x(),
             ]);

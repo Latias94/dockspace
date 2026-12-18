@@ -328,3 +328,74 @@ fn partial_strip_gaps_use_full_member_ordinals() {
     assert_eq!(resolve_tab_gap_index(7, &[], &[], 0.0), 7);
     assert_eq!(resolve_tab_gap_index(7, &visible, &[], -1.0), 7);
 }
+
+#[test]
+fn drag_bounds_require_structural_membership_and_keep_unclipped_float_geometry() {
+    let mut ds = workspace(surface().with_floating(floating(
+        DockNode::tabs([item(50), item(51)]),
+        rect(-80.0, 100.0, 400.0, 300.0),
+    )));
+    let layout = solve(&ds);
+    let frame = &layout.contained[0];
+    assert_ne!(frame.outer_bounds, frame.clip_bounds);
+    for source in [DragSource::Root(frame.root), DragSource::Floating(FLOAT)] {
+        assert_eq!(layout.drag_source_bounds(source), Some(frame.outer_bounds));
+    }
+    let tabs = frame.tree.tabs[0].node;
+    assert_eq!(
+        layout.drag_source_bounds(DragSource::Tab {
+            tabs,
+            key: item(2).into()
+        }),
+        None
+    );
+    ds.zoom(MAIN_SURFACE, ZoomTarget::Item(item(50))).unwrap();
+    let zoom = solve(&ds);
+    assert_eq!(zoom.pane(item(50)).unwrap().node, tabs);
+    assert_eq!(zoom.drag_source_bounds(DragSource::Pane(tabs)), None);
+}
+
+#[test]
+fn excluded_float_cannot_expose_its_own_covered_header() {
+    let cover = FloatingId::const_new::<52>();
+    let ds = workspace(
+        surface()
+            .with_floating(floating(DockNode::tabs([item(50), item(51)]), work()))
+            .with_floating(FloatingSpec::new(
+                cover,
+                DockRoot::new(root(52), pane(52)),
+                work(),
+            )),
+    );
+    let layout = solve(&ds);
+    let tabs = ds.item_location(item(50)).unwrap().node;
+    assert!(!layout.has_visible_tab_header(tabs));
+    assert!(layout.has_visible_tab_header_excluding(tabs, DragSource::Floating(cover)));
+    for excluded in [DragSource::Floating(FLOAT), DragSource::Root(root(50))] {
+        assert!(!layout.has_visible_tab_header_excluding(tabs, excluded));
+    }
+}
+
+#[test]
+fn empty_named_layout_has_no_interactive_close_action() {
+    let tabs = DockNode::composed_tabs([
+        item(1).into(),
+        DockNode::central_tabs([]).named_tab("Empty canvas"),
+    ])
+    .with_selected(1);
+    let ds = Dockspace::from_layout(DockLayout::single(tabs), DockPolicy::default()).unwrap();
+    let layout = solve(&ds);
+    let outer = layout
+        .tabs(ds.item_location(item(1)).unwrap().node)
+        .unwrap();
+    let Some(TabKey::Layout(empty)) = outer.selected else {
+        panic!("expected the empty canvas")
+    };
+    assert!(!outer.can_close_active);
+    let scope = CloseScope::Node(empty);
+    assert_eq!(ds.close_scope_items(scope).unwrap(), [] as [ItemId; 0]);
+    assert!(matches!(
+        ds.can_close_scope(scope),
+        Err(DockError::PolicyRejected(_))
+    ));
+}

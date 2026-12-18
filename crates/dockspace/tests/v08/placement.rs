@@ -30,10 +30,20 @@ fn convert_saved_pixels_before_choosing_between_retina_displays() {
     assert_eq!(resolved.scale_factor, scale(2.0));
     assert_eq!(resolved.coordinate_space, Logical);
     assert_eq!(resolved.state, ViewportWindowState::Maximized);
+
+    let second = ViewportPlacement {
+        bounds: area(1800.0, 200.0, 800.0, 600.0),
+        ..saved
+    };
+    let resolved = second
+        .resolve_for_monitors(&monitors, PlacementOptions::new(Logical))
+        .unwrap();
+    assert_eq!(resolved.monitor_index, Some(0));
+    assert_eq!(resolved.bounds, area(900.0, 100.0, 400.0, 300.0));
 }
 
 #[test]
-fn seams_negative_origins_and_nearest_work_area_use_selected_scale() {
+fn seams_negative_origins_and_nearest_monitor_use_selected_scale() {
     let left = area(-1200.0, -150.0, 1200.0, 900.0);
     let right = area(0.0, 0.0, 1600.0, 900.0);
     let monitors = [
@@ -128,4 +138,43 @@ fn client_origin_and_zoom_preserve_the_full_window_and_round_trip() {
     assert!(snapshot.is_focused);
     assert_eq!(snapshot.scale_factor, scale(2.0));
     assert_eq!(snapshot.desktop_unit_scale, scale(1.25));
+}
+
+#[test]
+fn monitor_ownership_includes_the_taskbar_before_clamping_to_work_area() {
+    let left = area(0.0, 0.0, 1920.0, 1080.0);
+    let right = area(1920.0, 0.0, 1920.0, 1080.0);
+    let monitors = [
+        MonitorWorkArea::physical(left, left, scale(1.0), true),
+        MonitorWorkArea::physical(area(1968.0, 0.0, 1872.0, 1080.0), right, scale(1.0), false),
+    ];
+    let saved = ViewportPlacement::physical(area(1730.0, 100.0, 400.0, 200.0));
+    let resolved = saved
+        .resolve_for_monitors(&monitors, PlacementOptions::new(Physical))
+        .unwrap();
+    assert_eq!(resolved.monitor_index, Some(1));
+    assert_eq!(resolved.bounds, area(1968.0, 100.0, 400.0, 200.0));
+}
+
+#[test]
+fn mixed_dpi_projects_per_display_and_breaks_ties_using_the_primary_scale() {
+    let primary = area(0.0, 0.0, 1920.0, 1080.0);
+    let secondary = area(1920.0, 0.0, 3840.0, 2880.0);
+    let monitors = [
+        MonitorWorkArea::physical(secondary, secondary, scale(2.0), false),
+        MonitorWorkArea::physical(primary, primary, scale(1.0), true),
+    ];
+    let resolve = |y| {
+        ViewportPlacement::logical(area(1200.0, y, 400.0, 200.0), 1.0)
+            .unwrap()
+            .resolve_for_monitors(&monitors, PlacementOptions::new(Physical))
+            .unwrap()
+    };
+    let resolved = resolve(1100.0);
+    assert_eq!(resolved.monitor_index, Some(0));
+    assert_eq!(resolved.desktop_unit_scale, scale(2.0));
+    assert_eq!(resolved.bounds, area(2400.0, 2200.0, 800.0, 400.0));
+    assert_eq!(resolve(100.0).monitor_index, Some(1));
+    // Outside both displays, the closer logical distance wins despite the larger pixel gap.
+    assert_eq!(resolve(1800.0).monitor_index, Some(0));
 }

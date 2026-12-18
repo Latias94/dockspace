@@ -23,6 +23,25 @@ impl SolvedSlot {
         self.layout_bounds.center()
     }
 
+    /// Whether the visible portion contains the original icon center.
+    #[must_use]
+    pub fn center_visible(&self) -> bool {
+        self.hit_bounds().is_some()
+    }
+
+    /// Whether the original icon center survives an additional host clip.
+    #[must_use]
+    pub fn is_center_visible_in(&self, clip: LogicalRect) -> bool {
+        self.clipped_to(clip)
+            .is_some_and(|v| v.contains(self.center()))
+    }
+
+    /// Visible hit area for an action that requires its icon center to be visible.
+    #[must_use]
+    pub fn hit_bounds(&self) -> Option<LogicalRect> {
+        self.visible_bounds.filter(|v| v.contains(self.center()))
+    }
+
     /// Clips the visible portion to an additional host clip.
     #[must_use]
     pub fn clipped_to(&self, clip: LogicalRect) -> Option<LogicalRect> {

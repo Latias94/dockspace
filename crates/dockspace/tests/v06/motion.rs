@@ -534,3 +534,24 @@ fn closing_drawer_uses_model_intent_during_reflow() {
     assert!(mid.motion_active && dock.open && dock.tree.is_some());
     assert!(dock.can_expand() && dock.can_toggle() && !dock.can_collapse());
 }
+
+#[test]
+fn unzooming_float_header_is_hidden_until_it_reaches_the_content_clip() {
+    let mut ds = workspace(surface().with_floating(FloatingSpec::new(
+        FloatingId::const_new::<51>(),
+        DockRoot::new(root(50), DockNode::tabs([item(50), item(51)])),
+        rect(100.0, 12.0, 400.0, 300.0),
+    )));
+    let node = ds.item_location(item(50)).unwrap().node;
+    ds.zoom(MAIN_SURFACE, ZoomTarget::Root(root(50))).unwrap();
+    assert!(mixed_frame(&mut ds, LTR, 0).has_visible_tab_header(node));
+    ds.unzoom(MAIN_SURFACE).unwrap();
+    let frame = mixed_frame(&mut ds, LTR, 1);
+    let floating = &frame.contained[0];
+    let header = frame.tabs(node).unwrap().header_bounds.unwrap();
+    assert!(frame.motion_active);
+    assert!(header.intersect(floating.title_bounds).is_some());
+    assert!(header.intersect(floating.content_bounds).is_none());
+    assert!(!frame.has_visible_tab_header(node));
+    assert!(mixed_frame(&mut ds, LTR, 201).has_visible_tab_header(node));
+}
