@@ -2,16 +2,15 @@
 
 use dockspace::{DockSide, DragHoverState, GuideClusterScope};
 use gpui::{
-    AnyElement, App, AvailableSpace, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, canvas, div, point,
-    prelude::FluentBuilder as _, px, size,
+    AnyElement, AvailableSpace, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Styled as _, canvas, div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 
 use super::{
-    FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG, GpuiKitDockSkin,
-    OverlayRenderContext, dock_accent_color,
+    FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG, OverlayRenderContext,
+    ResolvedMetrics,
 };
 
 const GUIDE_CENTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 5.75h12"/><path d="M8 7.75v3.5M6.25 9.5h3.5"/></svg>"#;
@@ -23,26 +22,14 @@ const GUIDE_OUTER_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 const GUIDE_OUTER_TOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10"/><path d="M8 12V6.5"/><path d="M5.5 9 8 6.5 10.5 9"/></svg>"#;
 const GUIDE_OUTER_BOTTOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12.5h10"/><path d="M8 4v5.5"/><path d="M5.5 7 8 9.5 10.5 7"/></svg>"#;
 
-pub(super) fn render(
-    skin: &GpuiKitDockSkin,
-    ctx: &OverlayRenderContext<'_>,
-    cx: &App,
-) -> AnyElement {
+pub(super) fn render(skin: &ResolvedMetrics, ctx: &OverlayRenderContext<'_>) -> AnyElement {
     let overlay = ctx.overlay;
-    let theme = cx.theme();
-    let accent = dock_accent_color(theme, skin.accent_color);
-    let active_fg = contrast_foreground_for(accent, theme.popover);
-    let use_shadow = theme.shadow;
+    let colors = skin.theme.overlays;
+    let labels = &skin.labels;
+    let use_shadow = skin.shadows;
     let mut root = div().w_full().h_full().relative();
 
     if let Some(preview) = overlay.drop_preview {
-        let fill = if theme.drop_target.a > 0.45 {
-            theme.drop_target.opacity(0.22)
-        } else if theme.drop_target.a < 0.06 {
-            accent.opacity(0.18)
-        } else {
-            theme.drop_target
-        };
         root = root.child(
             div()
                 .id("dockspace-drop-preview")
@@ -51,10 +38,10 @@ pub(super) fn render(
                 .top(px(preview.y() as f32))
                 .w(px(preview.width() as f32))
                 .h(px(preview.height() as f32))
-                .bg(fill)
+                .bg(colors.drop_preview_fill)
                 .border_2()
-                .border_color(accent)
-                .rounded(theme.radius)
+                .border_color(colors.drop_preview_border)
+                .rounded(skin.radius)
                 .test_support(),
         );
     }
@@ -62,7 +49,7 @@ pub(super) fn render(
     if let Some(preview) = overlay.floating_preview {
         // Distinct translucent floating-window frame preview with a miniature title strip.
         let title = if ctx.drag_title.is_empty() {
-            SharedString::from("Floating Window")
+            labels.floating_window_fallback.clone()
         } else {
             ctx.drag_title.clone()
         };
@@ -74,10 +61,14 @@ pub(super) fn render(
                 .top(px(preview.y() as f32))
                 .w(px(preview.width() as f32))
                 .h(px(preview.height() as f32))
-                .rounded(theme.radius_lg)
+                .rounded(ResolvedMetrics::radius_for(
+                    skin.metrics.floating_radius,
+                    px(preview.width() as f32),
+                    px(preview.height() as f32),
+                ))
                 .border_2()
-                .border_color(accent.opacity(0.9))
-                .bg(theme.popover.opacity(0.84))
+                .border_color(colors.floating_preview_border)
+                .bg(colors.floating_preview_fill)
                 .when(use_shadow, gpui::Styled::shadow_lg)
                 .overflow_hidden()
                 .test_support()
@@ -88,9 +79,9 @@ pub(super) fn render(
                         .gap_1p5()
                         .items_center()
                         .justify_between()
-                        .bg(theme.title_bar.opacity(0.95))
+                        .bg(colors.floating_preview_title_bg)
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(colors.floating_preview_border)
                         .child(
                             h_flex()
                                 .items_center()
@@ -100,13 +91,13 @@ pub(super) fn render(
                                     Icon::default()
                                         .data(FLOAT_WINDOW_SVG)
                                         .xsmall()
-                                        .text_color(accent),
+                                        .text_color(colors.floating_preview_badge_ink),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_semibold()
-                                        .text_color(theme.foreground)
+                                        .text_color(colors.floating_preview_title_ink)
                                         .truncate()
                                         .child(title),
                                 ),
@@ -115,15 +106,15 @@ pub(super) fn render(
                             div()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded(theme.radius)
-                                .bg(accent.opacity(0.18))
+                                .rounded(skin.radius)
+                                .bg(colors.floating_preview_badge_bg)
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(accent)
-                                .child("Float"),
+                                .text_color(colors.floating_preview_badge_ink)
+                                .child(labels.float_badge.clone()),
                         ),
                 )
-                .child(div().flex_1().w_full().bg(accent.opacity(0.07))),
+                .child(div().flex_1().w_full()),
         );
     }
 
@@ -146,7 +137,7 @@ pub(super) fn render(
                     .top(px(gap.header_bounds.y() as f32))
                     .w(px(gap.header_bounds.width() as f32))
                     .h(px(gap.header_bounds.height() as f32))
-                    .bg(accent.opacity(0.08)),
+                    .bg(colors.tab_header_wash),
             )
             .child(
                 div()
@@ -161,9 +152,21 @@ pub(super) fn render(
                     .items_center()
                     .justify_between()
                     .test_support()
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent))
-                    .child(div().w(px(2.5)).flex_1().bg(accent))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent)),
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(colors.tab_caret),
+                    )
+                    .child(div().w(px(2.5)).flex_1().bg(colors.tab_caret))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(colors.tab_caret),
+                    ),
             );
     }
 
@@ -200,10 +203,10 @@ pub(super) fn render(
                     .top(px((min_y - pad) as f32))
                     .w(px((max_x - min_x + pad * 2.0) as f32))
                     .h(px((max_y - min_y + pad * 2.0) as f32))
-                    .rounded(theme.radius_lg)
+                    .rounded(px(skin.metrics.card_radius.unwrap_or_default()))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.popover.opacity(0.95))
+                    .border_color(colors.compass_plate_border)
+                    .bg(colors.compass_plate_bg)
                     .when(use_shadow, gpui::Styled::shadow_lg),
             );
         }
@@ -216,9 +219,9 @@ pub(super) fn render(
                 .w(px(icon_size))
                 .h(px(icon_size))
                 .text_color(if btn.active {
-                    active_fg
+                    colors.guide_active_ink
                 } else {
-                    theme.popover_foreground
+                    colors.guide_ink
                 });
 
             root = root.child(
@@ -229,21 +232,21 @@ pub(super) fn render(
                     .top(px(btn.bounds.y() as f32))
                     .w(px(btn.bounds.width() as f32))
                     .h(px(btn.bounds.height() as f32))
-                    .rounded(if is_outer { px(6.0) } else { theme.radius })
+                    .rounded(if is_outer { px(6.0) } else { skin.radius })
                     .border_1()
                     .border_color(if btn.active {
-                        accent
+                        colors.guide_active_border
                     } else if is_outer {
-                        accent.opacity(0.55)
+                        colors.guide_outer_border
                     } else {
-                        theme.border.opacity(0.85)
+                        colors.guide_border
                     })
                     .bg(if btn.active {
-                        accent
+                        colors.guide_active_bg
                     } else if is_outer {
-                        theme.popover.opacity(0.96)
+                        colors.guide_outer_bg
                     } else {
-                        theme.secondary.opacity(0.55)
+                        colors.guide_bg
                     })
                     .flex()
                     .items_center()
@@ -260,70 +263,56 @@ pub(super) fn render(
         && ctx.hover_state != Some(DragHoverState::OwnChrome)
         && (!overlay.drop_allowed || !ctx.drag_title.is_empty())
     {
-        let mode_hint = if ctx.hover_state == Some(DragHoverState::ForeignWindow) {
-            "Another window"
-        } else if ctx.hover_state == Some(DragHoverState::OutsideWorkspace) {
-            "Outside workspace"
-        } else if ctx.hover_state == Some(DragHoverState::PolicyRejected) || !overlay.drop_allowed {
-            skin.labels.drop_not_allowed.as_ref()
-        } else if ctx.drag_modifiers.suppress_docking || overlay.floating_preview.is_some() {
-            if !ctx.drag_modifiers.suppress_docking {
-                "Float"
-            } else if ctx.docking_with_shift {
-                "Float · Hold Shift to Dock"
-            } else {
-                "Float · Release Shift to Dock"
-            }
-        } else if !ctx.can_float {
-            "Dock"
-        } else if ctx.docking_with_shift {
-            "Dock · Release Shift to Float"
+        let mode_hint = drag_hint(labels, ctx);
+        let (bg, ink, border) = if overlay.drop_allowed {
+            (
+                colors.drag_pill_bg,
+                colors.drag_pill_ink,
+                colors.drag_pill_border,
+            )
         } else {
-            "Dock · Hold Shift to Float"
+            (
+                colors.rejected_bg,
+                colors.rejected_ink,
+                colors.rejected_border,
+            )
         };
         let viewport = ctx.surface_bounds.size;
-        let mut pill = h_flex()
-            .id("dockspace-drag-pill")
-            .max_w(viewport.width)
-            .max_h(viewport.height)
-            .overflow_hidden()
-            .px_2()
-            .py_1()
-            .gap_1p5()
-            .items_center()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(if overlay.drop_allowed {
-                accent.opacity(0.75)
-            } else {
-                theme.border
-            })
-            .bg(theme.popover.opacity(0.95))
-            .when(use_shadow, gpui::Styled::shadow_md)
-            .test_support()
-            .when(!ctx.drag_title.is_empty(), |pill| {
-                pill.child(
-                    div()
-                        .min_w_0()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.popover_foreground)
-                        .truncate()
-                        .child(ctx.drag_title.clone()),
-                )
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(if ctx.drag_title.is_empty() {
+        let mut pill =
+            h_flex()
+                .id("dockspace-drag-pill")
+                .max_w(viewport.width)
+                .max_h(viewport.height)
+                .overflow_hidden()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(skin.radius)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .when(use_shadow, gpui::Styled::shadow_md)
+                .test_support()
+                .when(!ctx.drag_title.is_empty(), |pill| {
+                    pill.child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(ink)
+                            .truncate()
+                            .child(ctx.drag_title.clone()),
+                    )
+                })
+                .child(div().text_xs().text_color(ink).truncate().child(
+                    if ctx.drag_title.is_empty() {
                         mode_hint.to_owned()
                     } else {
                         format!("· {mode_hint}")
-                    }),
-            )
-            .into_any_element();
+                    },
+                ))
+                .into_any_element();
         root = root.child(
             canvas(
                 move |bounds, window, cx| {
@@ -362,7 +351,7 @@ pub(super) fn render(
     root.into_any_element()
 }
 
-pub(super) fn render_dragging_out(cx: &App) -> AnyElement {
+pub(super) fn render_dragging_out(skin: &ResolvedMetrics) -> AnyElement {
     div()
         .id("dockspace-dragging-out")
         .test_support()
@@ -371,9 +360,9 @@ pub(super) fn render_dragging_out(cx: &App) -> AnyElement {
         .items_center()
         .justify_center()
         .text_sm()
-        .bg(cx.theme().background)
-        .text_color(cx.theme().muted_foreground)
-        .child("Dragging out…")
+        .bg(skin.theme.surfaces.pane)
+        .text_color(skin.theme.surfaces.empty_hint_ink)
+        .child(skin.labels.dragging_out.clone())
         .into_any_element()
 }
 
@@ -392,31 +381,103 @@ fn guide_schematic_icon(scope: GuideClusterScope, physical_side: Option<DockSide
     Icon::default().data(bytes)
 }
 
-fn srgb_channel_linear(channel: f32) -> f32 {
-    let c = channel.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
+fn drag_hint<'a>(labels: &'a super::DockSkinLabels, ctx: &OverlayRenderContext<'_>) -> &'a str {
+    if ctx.hover_state == Some(DragHoverState::ForeignWindow) {
+        labels.another_window.as_ref()
+    } else if ctx.hover_state == Some(DragHoverState::OutsideWorkspace) {
+        labels.outside_workspace.as_ref()
+    } else if ctx.hover_state == Some(DragHoverState::PolicyRejected) || !ctx.overlay.drop_allowed {
+        labels.drop_not_allowed.as_ref()
+    } else if ctx.drag_modifiers.suppress_docking || ctx.overlay.floating_preview.is_some() {
+        if !ctx.drag_modifiers.suppress_docking {
+            labels.float_hint.as_ref()
+        } else if ctx.docking_with_shift {
+            labels.hold_shift_to_dock_hint.as_ref()
+        } else {
+            labels.release_shift_to_dock_hint.as_ref()
+        }
+    } else if !ctx.can_float {
+        labels.dock_hint.as_ref()
+    } else if ctx.docking_with_shift {
+        labels.release_shift_to_float_hint.as_ref()
     } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        labels.hold_shift_to_float_hint.as_ref()
     }
 }
 
-/// Picks white or deep ink foreground by true WCAG sRGB relative luminance of `bg` composited over `backdrop`.
-fn contrast_foreground_for(bg: Hsla, backdrop: Hsla) -> Hsla {
-    let fg = bg.to_rgb();
-    let back = backdrop.to_rgb();
-    let a = fg.a.clamp(0.0, 1.0);
-    let r = fg.r * a + back.r * (1.0 - a);
-    let g = fg.g * a + back.g * (1.0 - a);
-    let b = fg.b * a + back.b * (1.0 - a);
-    let lum = 0.2126 * srgb_channel_linear(r)
-        + 0.7152 * srgb_channel_linear(g)
-        + 0.0722 * srgb_channel_linear(b);
-    let contrast_white = 1.05 / (lum + 0.05);
-    let contrast_dark = (lum + 0.05) / 0.057;
-    if contrast_dark > contrast_white {
-        gpui::hsla(0.0, 0.0, 0.08, 1.0)
-    } else {
-        gpui::white()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DockSkinLabels;
+
+    #[test]
+    fn localized_drag_modes_and_preview_labels() {
+        let labels = DockSkinLabels {
+            empty_central: "中心".into(),
+            empty_surface: "工作区".into(),
+            float_badge: "浮动".into(),
+            floating_window_fallback: "浮动窗口".into(),
+            dragging_out: "拖出中".into(),
+            another_window: "其他窗口".into(),
+            outside_workspace: "工作区外".into(),
+            drop_not_allowed: "禁止放置".into(),
+            float_hint: "浮动".into(),
+            dock_hint: "停靠".into(),
+            hold_shift_to_dock_hint: "按住上档键停靠".into(),
+            release_shift_to_dock_hint: "松开上档键停靠".into(),
+            hold_shift_to_float_hint: "按住上档键浮动".into(),
+            release_shift_to_float_hint: "松开上档键浮动".into(),
+            provisional_ghost_hint: "松开以弹出".into(),
+            default_floating_prefix: "浮窗".into(),
+            default_group_prefix: "分组".into(),
+            default_panel_prefix: "面板".into(),
+            missing_panel_prefix: "未注册面板".into(),
+            ..Default::default()
+        };
+        let overlay = dockspace::SolvedOverlay {
+            drop_allowed: true,
+            ..Default::default()
+        };
+        let mut ctx = OverlayRenderContext {
+            surface: dockspace::MAIN_SURFACE,
+            surface_bounds: gpui::Bounds::default(),
+            drag_source: None,
+            hover_state: None,
+            drag_title: gpui::SharedString::default(),
+            pointer_pos: None,
+            drag_modifiers: dockspace::DragModifiers::default(),
+            docking_with_shift: false,
+            can_float: true,
+            overlay: &overlay,
+            measured_tab_gap_x: None,
+        };
+        for (state, expected) in [
+            (DragHoverState::ForeignWindow, "其他窗口"),
+            (DragHoverState::OutsideWorkspace, "工作区外"),
+            (DragHoverState::PolicyRejected, "禁止放置"),
+        ] {
+            ctx.hover_state = Some(state);
+            assert_eq!(drag_hint(&labels, &ctx), expected);
+        }
+        ctx.hover_state = None;
+        for (suppress, shift, expected) in [
+            (true, true, "按住上档键停靠"),
+            (true, false, "松开上档键停靠"),
+            (false, true, "松开上档键浮动"),
+            (false, false, "按住上档键浮动"),
+        ] {
+            ctx.drag_modifiers.suppress_docking = suppress;
+            ctx.docking_with_shift = shift;
+            assert_eq!(drag_hint(&labels, &ctx), expected);
+        }
+        ctx.can_float = false;
+        assert_eq!(drag_hint(&labels, &ctx), "停靠");
+        let preview = dockspace::SolvedOverlay {
+            floating_preview: Some(dockspace::LogicalRect::new(0., 0., 240., 180.).unwrap()),
+            drop_allowed: true,
+            ..Default::default()
+        };
+        ctx.overlay = &preview;
+        assert_eq!(drag_hint(&labels, &ctx), "浮动");
     }
 }

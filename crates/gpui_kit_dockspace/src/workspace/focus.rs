@@ -59,10 +59,29 @@ impl DockWorkspace {
             .unwrap_or(pane.node)
     }
 
-    pub(crate) fn pane_focus_node_on(&self, surface: SurfaceId, pane: &SolvedPane) -> NodeId {
-        self.last_layouts
-            .get(&surface)
-            .map_or(pane.node, |layout| self.pane_focus_node(layout, pane))
+    pub(crate) fn focused_item(
+        &self,
+        surface: SurfaceId,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ItemId> {
+        let layout = self.last_layouts.get(&surface)?;
+        let focus = self.focused_nodes.get(&surface)?;
+        if let Some(focused) = window.focused(cx) {
+            for (owner, handle) in &focus.handles {
+                if handle.contains(&focused, window) {
+                    return match owner {
+                        FocusOwner::Pane(item) => Some(*item),
+                        FocusOwner::TabBar(_) => None,
+                    };
+                }
+            }
+        }
+        let node = focus.node?;
+        layout
+            .all_panes()
+            .find(|pane| pane.node == node || pane.tabs_node == Some(node))
+            .map(|pane| pane.item)
     }
 
     /// Returns the visible node targeted by dockspace shortcuts in the given surface window.

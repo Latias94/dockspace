@@ -27,7 +27,7 @@ use crate::multiview_bridge::logical_to_bounds;
 use crate::panel::DockPanelHandle;
 use crate::skin::{
     DockChromeSkin, EdgeDockStripContext, FloatingChromeContext, OverlayRenderContext,
-    TabBarRenderContext, TabSlotRecorder,
+    ResolvedMetrics, StyleScope, TabBarRenderContext, TabSlotRecorder,
 };
 use crate::workspace::{
     DockWorkspace, FocusOwner, MeasuredLocalTab, MeasuredTabBar, SurfaceInstance, edge_owner,
@@ -156,6 +156,8 @@ struct SurfaceChrome {
     bounds: Bounds<Pixels>,
     direction: LayoutDirection,
     skin: Arc<dyn DockChromeSkin>,
+    style: Rc<ResolvedMetrics>,
+    focused_item: Option<ItemId>,
     panels: Rc<BTreeMap<ItemId, DockPanelHandle>>,
     detached_panel: Option<EntityId>,
     focused_node: Option<NodeId>,
@@ -362,7 +364,16 @@ fn build_tree_layers(
 ) {
     let origin = chrome.bounds.origin;
     let skin = &chrome.skin;
-    let rounded = chrome.wide_gutters || matches!(owner, SurfaceHitOwner::IslandEdge(_));
+    let style = &chrome.style;
+    let surfaces = style.theme.surfaces;
+    let metrics = &style.metrics;
+    let radius = if matches!(owner, SurfaceHitOwner::IslandEdge(_)) {
+        metrics.island_radius
+    } else if chrome.wide_gutters {
+        metrics.card_radius
+    } else {
+        None
+    };
 
     // 1. Tabs containers (background + native TabBar headers with real prepaint tab measurement).
     for tabs in &tree.tabs {
@@ -370,14 +381,31 @@ fn build_tree_layers(
             continue;
         };
         let outer = logical_to_bounds(tabs.bounds, origin);
-        let bg = div()
-            .size_full()
-            .when(rounded, |el| el.rounded(cx.theme().radius_lg))
-            .bg(cx.theme().background)
-            .into_any_element();
-        layers.mount(bg, outer, logical_to_bounds(visible, origin), window, cx);
-
         let visible_count = tabs.members.iter().filter(|m| m.visible).count();
+        let fill = if tabs.is_central && visible_count == 0 {
+            surfaces.empty_central
+        } else if chrome.wide_gutters {
+            surfaces.card
+        } else {
+            surfaces.pane
+        };
+        if fill.a > 0.0 {
+            let bg = div()
+                .size_full()
+                .rounded(ResolvedMetrics::radius_for(
+                    radius,
+                    outer.size.width,
+                    outer.size.height,
+                ))
+                .bg(fill);
+            layers.mount(
+                bg.into_any_element(),
+                outer,
+                logical_to_bounds(visible, origin),
+                window,
+                cx,
+            );
+        }
         if tabs.is_central
             && visible_count == 0
             && let Some(content_clip) = tabs.content_clip.intersect(clip)
@@ -539,6 +567,21 @@ fn build_tree_layers(
         if clip_bounds.size.width <= px(0.5) || clip_bounds.size.height <= px(0.5) {
             continue;
         }
+        let pane_radius = ResolvedMetrics::radius_for(
+            radius,
+            layout_bounds.size.width,
+            layout_bounds.size.height,
+        );
+        if chrome.wide_gutters && pane.tabs_node.is_none() && surfaces.card.a > 0.0 {
+            let card = div().size_full().rounded(pane_radius).bg(surfaces.card);
+            layers.mount(
+                card.into_any_element(),
+                layout_bounds,
+                clip_bounds,
+                window,
+                cx,
+            );
+        }
         let pane_el = if let Some(handle) = chrome.panels.get(&pane.item) {
             let view = handle.view();
             if chrome.detached_panel == Some(view.entity_id()) {
@@ -546,8 +589,8 @@ fn build_tree_layers(
             } else {
                 div()
                     .size_full()
-                    .bg(cx.theme().background)
-                    .when(rounded, |el| el.rounded(cx.theme().radius_lg))
+                    .bg(surfaces.pane)
+                    .rounded(pane_radius)
                     .child(view)
                     .into_any_element()
             }
@@ -556,7 +599,7 @@ fn build_tree_layers(
         };
         let (node, focus_scope) = chrome.workspace.update(cx, |ws, cx| {
             (
-                ws.pane_focus_node_on(chrome.surface, pane),
+                pane.tabs_node.unwrap_or(pane.node),
                 ws.ownership_focus_handle(chrome.surface, FocusOwner::Pane(pane.item), cx),
             )
         });
@@ -588,12 +631,64 @@ fn build_tree_layers(
             {
                 mount_card_border(
                     layers,
+                    (metrics.card_radius, surfaces.border),
                     logical_to_bounds(bounds, origin),
                     logical_to_bounds(visible, origin),
                     window,
                     cx,
                 );
             }
+        }
+    }
+
+    if metrics.focus_border_width > 0.0
+        && let Some(node) = chrome.focused_node
+    {
+        let container = tree.tabs.iter().find(|tabs| tabs.node == node);
+        let target = if metrics.show_headerless_focus_border {
+            tree.panes
+                .iter()
+                .find(|pane| {
+                    Some(pane.item) == chrome.focused_item
+                        && (pane.tabs_node.is_none()
+                            || container.is_some_and(|tabs| tabs.header_bounds.is_none()))
+                })
+                .map(|pane| pane.layout_bounds)
+        } else {
+            None
+        };
+        let target = target.or_else(|| {
+            container
+                .filter(|tabs| metrics.show_docked_focus_border && tabs.header_bounds.is_some())
+                .map(|tabs| tabs.bounds)
+        });
+        if let Some(rect) = target
+            && let Some(visible) = rect.intersect(clip)
+        {
+            let bounds = logical_to_bounds(rect, origin);
+            let width =
+                px(metrics.focus_border_width).min(bounds.size.width.min(bounds.size.height) * 0.5);
+            let corners =
+                ResolvedMetrics::radius_for(radius, bounds.size.width, bounds.size.height);
+            let outline = div()
+                .size_full()
+                .rounded(corners)
+                .border(width)
+                .border_color(surfaces.focused_border)
+                .child(
+                    div()
+                        .size_full()
+                        .rounded((corners - width).max(px(0.0)))
+                        .border(width)
+                        .border_color(surfaces.focus_ring),
+                );
+            layers.mount(
+                outline.into_any_element(),
+                bounds,
+                logical_to_bounds(visible, origin),
+                window,
+                cx,
+            );
         }
     }
 
@@ -686,12 +781,16 @@ fn build_edge_layer(
     let bounds = logical_to_bounds(dock.bounds, origin);
     let owner = edge_owner(dock);
     if dock.is_island() {
-        let theme = cx.theme();
+        let style = &chrome.style;
         let card = div()
             .size_full()
-            .rounded(theme.radius_lg)
-            .bg(theme.background)
-            .when(theme.shadow, gpui::Styled::shadow_lg);
+            .rounded(ResolvedMetrics::radius_for(
+                style.metrics.island_radius,
+                bounds.size.width,
+                bounds.size.height,
+            ))
+            .bg(style.theme.drawers.island_bg)
+            .when(style.shadows, gpui::Styled::shadow_lg);
         layers.mount(card.into_any_element(), bounds, chrome.bounds, window, cx);
     }
     if let Some(tree) = &dock.tree {
@@ -725,7 +824,17 @@ fn build_edge_layer(
         layers.mount(strip, strip_bounds, strip_bounds, window, cx);
     }
     if dock.is_island() {
-        mount_card_border(layers, bounds, bounds, window, cx);
+        mount_card_border(
+            layers,
+            (
+                chrome.style.metrics.island_radius,
+                chrome.style.theme.drawers.island_border,
+            ),
+            bounds,
+            bounds,
+            window,
+            cx,
+        );
     }
     if !dock.auto_collapsed
         && let Some(handle_rect) = dock.resize_handle
@@ -784,6 +893,7 @@ fn build_edge_layer(
 
 fn mount_card_border(
     layers: &mut Layers,
+    (radius, color): (Option<f32>, gpui::Hsla),
     bounds: Bounds<Pixels>,
     clip: Bounds<Pixels>,
     window: &mut Window,
@@ -791,9 +901,13 @@ fn mount_card_border(
 ) {
     let border = div()
         .size_full()
-        .rounded(cx.theme().radius_lg)
+        .rounded(ResolvedMetrics::radius_for(
+            radius,
+            bounds.size.width,
+            bounds.size.height,
+        ))
         .border_1()
-        .border_color(cx.theme().border);
+        .border_color(color);
     layers.mount(border.into_any_element(), bounds, clip, window, cx);
 }
 
@@ -936,6 +1050,9 @@ impl Element for DockspaceElement {
             window.set_focus_handle(focus_handle, cx);
         }
 
+        let skin = self.workspace.read(cx).skin();
+        let style = Rc::new(ResolvedMetrics::new(skin.resolve_style(cx), cx.theme()));
+        let _scope = StyleScope::enter(Arc::clone(&skin), Rc::clone(&style));
         let (instance, solved, chrome) = self.workspace.update(cx, |ws, cx| {
             let instance = self
                 .instance
@@ -955,10 +1072,14 @@ impl Element for DockspaceElement {
                 surface: self.surface,
                 bounds,
                 direction: ws.direction(),
-                skin: ws.skin(),
+                skin,
+                style,
+                focused_item: ws.focused_item(self.surface, window, cx),
                 panels: Rc::new(panels),
                 detached_panel: ws.live_preview_entity(),
-                focused_node: ws.focused_node(self.surface, window, cx),
+                focused_node: ws
+                    .focused_node(self.surface, window, cx)
+                    .filter(|_| window.is_window_active()),
                 hovered_tab: ws.hovered_tab(),
                 hovered_tab_dwell: solved
                     .as_ref()
@@ -988,15 +1109,11 @@ impl Element for DockspaceElement {
             // GPUI tests hitboxes in reverse prepaint order. Insert the base probe before
             // any panel, skin, or overlay can occlude it.
             drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
-            let canvas_bg = div()
-                .size_full()
-                .bg(if chrome.wide_gutters {
-                    cx.theme().background.blend(cx.theme().border.opacity(0.4))
-                } else {
-                    cx.theme().background
-                })
-                .into_any_element();
-            layers.mount(canvas_bg, bounds, bounds, window, cx);
+            let surfaces = chrome.style.theme.surfaces;
+            if surfaces.backdrop.a > 0.0 {
+                let canvas_bg = div().size_full().bg(surfaces.backdrop);
+                layers.mount(canvas_bg.into_any_element(), bounds, bounds, window, cx);
+            }
 
             // Core clears its viewport on non-local samples. Keep only the pointer hint
             // for outside/foreign drags, never the previous surface's guides or preview.
@@ -1033,6 +1150,16 @@ impl Element for DockspaceElement {
                             );
                         } else {
                             let empty_bounds = logical_to_bounds(layout.main_bounds, origin);
+                            if surfaces.empty_surface.a > 0.0 {
+                                let bg = div().size_full().bg(surfaces.empty_surface);
+                                layers.mount(
+                                    bg.into_any_element(),
+                                    empty_bounds,
+                                    empty_bounds,
+                                    window,
+                                    cx,
+                                );
+                            }
                             let empty = skin.render_empty_surface(self.surface, window, cx);
                             layers.mount(empty, empty_bounds, empty_bounds, window, cx);
                         }
