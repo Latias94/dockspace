@@ -10,7 +10,7 @@ use dockspace::{
     LogicalPoint, LogicalRect, MAIN_ROOT, MAIN_SURFACE, NodeId, ResizeEdge, RootId, SurfaceId,
     TabKey,
 };
-use dockspace_chrome::TabStripHit;
+use dockspace_chrome::{PopupMenuHit, TabStripHit};
 use dockspace_ratatui_demo::{
     CELL_HEIGHT, CELL_WIDTH, DemoPane, RatatuiDockApp, cell_to_logical_point,
     logical_point_to_cell, logical_to_rect, split_status_bar,
@@ -446,6 +446,171 @@ fn contained_float_z_order_occludes_background_drawing_and_clicks() {
 }
 
 #[test]
+fn trailing_drop_marker_stays_in_the_last_viewport_cell() {
+    // Three eight-cell tabs and two spaces exactly fill 26 columns. Also test
+    // a neighboring split, full navigation controls, and a lone menu button.
+    for width in [26, 53, 20, 7] {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|id| ItemId::try_from(id).unwrap());
+        let tabs = DockNode::central_tabs([a, b, c]);
+        let root = if width == 53 {
+            DockNode::split(Axis::Horizontal, [(tabs, 0.5), (DockNode::tabs([d]), 0.5)]).unwrap()
+        } else {
+            tabs
+        };
+        let mut app =
+            RatatuiDockApp::from_layout(DockLayout::single(root), BTreeMap::new()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        render(&mut terminal, &mut app);
+        let node = app.dockspace().item_location(a).unwrap().node;
+        let strip = &app.last_strips()[&node];
+        let header = strip.header_bounds.center();
+        let steps = (strip.max_scroll_offset / (4.0 * CELL_WIDTH)).ceil() as usize;
+        for _ in 0..steps {
+            send(&mut app, MouseEventKind::ScrollDown, header);
+            render(&mut terminal, &mut app);
+        }
+        let before = terminal.backend().buffer().clone();
+        let strip = &app.last_strips()[&node];
+        assert_eq!(strip.overflow_menu.is_some(), width < 26);
+        let viewport = logical_to_rect(strip.viewport, before.area).unwrap();
+        let last = (viewport.right() - 1, viewport.y);
+        let end = cell_to_logical_point(last.0, last.1);
+        assert_eq!(strip.drop_index_at(end), 3);
+        let start = strip.tabs[0].visible_bounds.center();
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        render(&mut terminal, &mut app);
+        let after = terminal.backend().buffer();
+        assert_eq!(after[last].symbol(), "┃", "width {width}");
+        for x in viewport.right()..width {
+            assert_eq!(
+                after[(x, viewport.y)],
+                before[(x, viewport.y)],
+                "width {width}, x {x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overflow_opens_on_an_offscreen_selection_and_hits_only_visible_rows() {
+    let ids: Vec<_> = (1..=18).map(|id| ItemId::try_from(id).unwrap()).collect();
+    let last = TabKey::Item(ids[17]);
+    let layout =
+        DockLayout::single(DockNode::central_tabs(ids.iter().copied())).with_hidden_items([ids[1]]);
+    let mut app = RatatuiDockApp::from_layout(layout, BTreeMap::new()).unwrap();
+    let node = app.dockspace().item_location(ids[0]).unwrap().node;
+    app.dockspace_mut().select_tab(node, last).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(34, 16)).unwrap();
+    render(&mut terminal, &mut app);
+    let strip = &app.last_strips()[&node];
+    assert!(strip.hidden_tabs.contains(&last));
+    let button = strip.overflow_menu.unwrap().center();
+    click(&mut app, button);
+    let screen = render(&mut terminal, &mut app);
+    let (_, popup) = app.overflow_popup().unwrap();
+    assert!(popup.scroll_offset > 0.0);
+    let selected = popup.row(last).unwrap();
+    assert!(selected.selected);
+    assert_eq!((selected.member_ordinal, selected.row_index), (17, 16));
+    assert!(screen.contains("Tab 18"));
+    assert_eq!(selected.visible_bounds, Some(selected.bounds));
+    let bounds = logical_to_rect(popup.bounds, terminal.backend().buffer().area).unwrap();
+    let border = cell_to_logical_point(bounds.x, bounds.y);
+    assert_eq!(popup.hit_test(border), None);
+    click(&mut app, border);
+    let (_, popup) = app.overflow_popup().expect("border leaves popup open");
+    let row = popup.row(TabKey::Item(ids[16])).unwrap();
+    let point = row.visible_bounds.unwrap().center();
+    assert_eq!(popup.hit_test(point), Some(PopupMenuHit::RowBody(row.key)));
+    click(&mut app, point);
+    assert!(app.overflow_popup().is_none());
+    assert!(app.dockspace().item_location(ids[16]).unwrap().active);
+}
+
+#[test]
+fn short_overflow_menus_leave_the_text_row_borderless() {
+    for height in [3, 4] {
+        let mut terminal = Terminal::new(TestBackend::new(22, height)).unwrap();
+        let ids = [1, 2, 3, 4].map(|id| ItemId::try_from(id).unwrap());
+        let mut app = RatatuiDockApp::from_layout(
+            DockLayout::single(DockNode::central_tabs(ids)),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        render(&mut terminal, &mut app);
+        let button = app
+            .last_strips()
+            .values()
+            .next()
+            .unwrap()
+            .overflow_menu
+            .unwrap()
+            .center();
+        click(&mut app, button);
+        render(&mut terminal, &mut app);
+        let (_, popup) = app.overflow_popup().unwrap();
+        let buffer = terminal.backend().buffer();
+        let rect = logical_to_rect(popup.bounds, buffer.area).unwrap();
+        assert_eq!(rect.height, height - 2);
+        let text: String = (rect.y..rect.bottom())
+            .flat_map(|y| (rect.x..rect.right()).map(move |x| buffer[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("Tab 1"), "{text}");
+        assert!(!text.contains(['┌', '└', '│', '─']), "{text}");
+    }
+}
+
+#[test]
+fn closed_non_collapsible_drawer_expands_only_when_toggle_is_allowed() {
+    for mode in [EdgeDockMode::Docked, EdgeDockMode::Island] {
+        let root = DockRoot::new(
+            MAIN_ROOT,
+            DockNode::central_tabs([ItemId::const_new::<1>()]),
+        );
+        let edge = EdgeDockSpec::new(
+            DockSide::Bottom,
+            DockRoot::new(
+                RootId::const_new::<2>(),
+                DockNode::tabs([ItemId::const_new::<2>()]),
+            ),
+            8.0 * CELL_HEIGHT,
+        )
+        .with_mode(mode)
+        .with_open(false)
+        .with_collapsible(false);
+        let layout =
+            DockLayout::new([DockSurface::new(MAIN_SURFACE, root).with_edge_dock(edge)]).unwrap();
+        let mut app = RatatuiDockApp::from_layout(layout, BTreeMap::new()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        app.dockspace_mut().policy_mut().allow_edge_dock_toggle = false;
+        assert!(!render(&mut terminal, &mut app).contains("[+] Bottom dock"));
+        let area = split_status_bar(terminal.get_frame().area()).0;
+        let strip = app.solve(area).unwrap().edge_docks[0]
+            .collapsed_strip_bounds
+            .unwrap()
+            .center();
+        click(&mut app, strip);
+        app.toggle_bottom_dock();
+        assert!(
+            !app.dockspace()
+                .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom)
+        );
+        app.dockspace_mut().policy_mut().allow_edge_dock_toggle = true;
+        assert!(render(&mut terminal, &mut app).contains("[+] Bottom dock"));
+        click(&mut app, strip);
+        let solved = app.solve(area).unwrap();
+        assert!(solved.edge_docks[0].open);
+        assert!(!solved.edge_docks[0].can_collapse());
+        app.toggle_bottom_dock();
+        assert!(
+            app.dockspace()
+                .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom)
+        );
+    }
+}
+
+#[test]
 fn scrolling_overflow_menu_reveals_selected_tab_and_widening_dismisses_menu() {
     let mut terminal = Terminal::new(TestBackend::new(34, 20)).expect("narrow term");
     let ids: Vec<ItemId> = (1..=18).map(|id| ItemId::try_from(id).unwrap()).collect();
@@ -678,7 +843,8 @@ fn named_cjk_layout_tab_uses_display_width_and_keeps_close_cell_clickable() {
         .unwrap();
     assert!(matches!(tab.key, TabKey::Layout(_)));
     assert_eq!(tab.full_bounds.width(), (8.0 + 2.0 + 1.0) * CELL_WIDTH);
-    let (x, y) = logical_point_to_cell(tab.close_bounds.expect("close").center());
+    assert_eq!(tab.close_bounds(), tab.trailing_slot_bounds());
+    let (x, y) = logical_point_to_cell(tab.close_bounds().expect("close").center());
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(1, y)].symbol(), "東");
     assert_eq!(buffer[(7, y)].symbol(), "北");
@@ -995,9 +1161,10 @@ fn close_policy_hides_disabled_buttons_and_confirms_veto_or_approval() {
     let strip = app.last_strips().values().next().unwrap();
     assert_eq!(screen.matches('×').count(), 1);
     assert_eq!(strip.tabs[1].key, TabKey::Item(b));
-    assert!(strip.tabs[1].close_bounds.is_none());
+    assert!(strip.tabs[1].close_bounds().is_none());
+    assert!(strip.tabs[1].trailing_slot_bounds().is_none());
     let close = strip.tabs[0]
-        .close_bounds
+        .close_bounds()
         .expect("confirmable tab close")
         .center();
 

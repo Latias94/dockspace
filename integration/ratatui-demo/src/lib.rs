@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use dockspace::{
     Axis, ChromeInsets, CloseDecision, ClosePolicy, CloseScope, ContainerChromeKind,
     ContainerChromeQuery, DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide,
-    DockSurface, Dockspace, DragModifiers, DragSource, DragUpdate, DropZone, EdgeDockSpec, ItemId,
+    DockSurface, Dockspace, DragModifiers, DragSource, DragUpdate, EdgeDockSpec, ItemId,
     LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize,
-    MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceHitOwner, SurfaceLayout,
-    TabDropSlot, TabKey, TabMemberInfo,
+    MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceHitOwner, SurfaceLayout, TabKey,
+    TabMemberInfo,
 };
 use dockspace_chrome::{
-    SolvedPopupMenu, SolvedTabStrip, TabStripConfig, TabStripDropHit, TabStripHit,
+    PopupMenuConfig, PopupMenuHit, PopupMenuRequest, SolvedPopupMenu, SolvedTabStrip, TabDropHit,
+    TabMeasurement, TabStripConfig, TabStripHit, TabStripRequest,
 };
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
@@ -85,6 +86,7 @@ pub fn terminal_tab_strip_config() -> TabStripConfig {
         overflow_button_extent: CELL_WIDTH,
         spacing: CELL_WIDTH,
         action_spacing: 0.0,
+        ..TabStripConfig::default()
     }
 }
 
@@ -317,6 +319,16 @@ impl RatatuiDockApp {
 
     /// Toggles the bottom collapsible edge dock.
     pub fn toggle_bottom_dock(&mut self) {
+        if let Some(dock) = self.last_layout.as_ref().and_then(|layout| {
+            layout
+                .edge_docks
+                .iter()
+                .find(|dock| dock.side == DockSide::Bottom)
+        }) && !dock.can_expand()
+            && !dock.can_collapse()
+        {
+            return;
+        }
         let _ = self
             .dockspace
             .toggle_edge_dock(self.dockspace.primary_surface(), DockSide::Bottom);
@@ -375,15 +387,16 @@ impl RatatuiDockApp {
         for tabs in solved.all_tabs() {
             if let Some(header) = tabs.header_bounds {
                 let offset = self.tab_scrolls.get(&tabs.node).copied().unwrap_or(0.0);
-                let strip = SolvedTabStrip::solve(
-                    header,
-                    &tabs.members,
-                    offset,
-                    LayoutDirection::Ltr,
-                    strip_cfg,
-                    |m| self.tab_can_close(m.key),
-                    |m| label_width(&self.member_title(m)) as f64 * CELL_WIDTH,
-                );
+                let strip = TabStripRequest::new(header, &tabs.members)
+                    .direction(solved.direction)
+                    .scroll_offset(offset)
+                    .config(strip_cfg)
+                    .solve(|member| {
+                        TabMeasurement::new(
+                            label_width(&self.member_title(member)) as f64 * CELL_WIDTH,
+                        )
+                        .with_closable(self.tab_can_close(member.key))
+                    });
                 self.tab_scrolls.insert(tabs.node, strip.scroll_offset);
                 strips.insert(tabs.node, strip);
             }
@@ -391,7 +404,7 @@ impl RatatuiDockApp {
         self.last_strips = strips;
 
         self.overflow_popup = self.overflow_popup.take().and_then(|(node, popup)| {
-            self.build_overflow_popup(&solved, node, popup.scroll_offset)
+            self.build_overflow_popup(&solved, node, Some(popup.scroll_offset))
         });
 
         self.last_layout = Some(solved.clone());
@@ -530,17 +543,10 @@ impl RatatuiDockApp {
             let mut dock_hit = available;
             let mut tab_slot = None;
             if available && let Some((node, strip)) = self.hit_topmost_tab_strip(pos) {
-                match strip.drop_hit_at(pos) {
-                    TabStripDropHit::Gap { index, hovered } => {
-                        tab_slot = Some(TabDropSlot {
-                            surface,
-                            tabs_node: node,
-                            index,
-                            hovered_tab: hovered,
-                        });
-                    }
-                    TabStripDropHit::Blocked => dock_hit = false,
-                    TabStripDropHit::Outside => {}
+                match strip.drop_slot_at(surface, node, pos) {
+                    TabDropHit::Gap(slot) => tab_slot = Some(slot),
+                    TabDropHit::Blocked => dock_hit = false,
+                    TabDropHit::Outside => {}
                 }
             }
             // An occluded observation clears both the core drop target and the dwell timer.
@@ -570,16 +576,12 @@ impl RatatuiDockApp {
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if popup.bounds.contains(pos) {
-                    let Some(row) = popup.rows.iter().find(|row| {
-                        row.visible_bounds
-                            .is_some_and(|bounds| bounds.contains(pos))
-                    }) else {
+                    let Some(PopupMenuHit::RowBody(key)) = popup.hit_test(pos) else {
                         return Ok(());
                     };
-                    self.dockspace.select_tab(node, row.key)?;
+                    self.dockspace.select_tab(node, key)?;
                     if let Some(strip) = self.last_strips.get(&node) {
-                        self.tab_scrolls
-                            .insert(node, strip.ensure_tab_visible(row.key));
+                        self.tab_scrolls.insert(node, strip.ensure_tab_visible(key));
                     }
                 }
                 self.overflow_popup = None;
@@ -595,7 +597,7 @@ impl RatatuiDockApp {
                 self.overflow_popup = self
                     .last_layout
                     .as_ref()
-                    .and_then(|layout| self.build_overflow_popup(layout, node, offset));
+                    .and_then(|layout| self.build_overflow_popup(layout, node, Some(offset)));
                 self.redraw_requested = true;
             }
             _ => {}
@@ -617,14 +619,10 @@ impl RatatuiDockApp {
         {
             let _ = self.dockspace.bring_floating_to_front(surface, fl.id);
             self.redraw_requested = true;
-            if let Some(slot) = fl
-                .resize_edges
-                .iter()
-                .find(|slot| slot.operable && slot.hit_bounds.contains(pos))
-            {
+            if let Some(edge) = fl.resize_edge_at(pos) {
                 let _ = self
                     .dockspace
-                    .begin_floating_resize(surface, fl.id, slot.edge, pos);
+                    .begin_floating_resize(surface, fl.id, edge, pos);
             } else if fl.title_bounds.contains(pos) {
                 let _ = self.dockspace.begin_floating_move(surface, fl.id, pos);
             } else if fl.content_bounds.contains(pos) {
@@ -633,13 +631,15 @@ impl RatatuiDockApp {
             return;
         }
 
-        // Island drawer resize handles sit on top of the island boundary above main & docked layers.
-        for dock in layout.edge_docks.iter().rev().filter(|d| d.is_island()) {
-            if dock.open
-                && dock
-                    .resize_handle
-                    .is_some_and(|handle| handle.contains(pos))
-            {
+        // Check island handles and content before any docked handles underneath them.
+        for island in [true, false] {
+            if let Some(dock) = layout.edge_docks.iter().rev().find(|dock| {
+                dock.is_island() == island
+                    && dock.open
+                    && dock
+                        .resize_handle
+                        .is_some_and(|handle| handle.contains(pos))
+            }) {
                 let _ = self.dockspace.begin_edge_dock_resize(
                     surface,
                     dock.side,
@@ -651,72 +651,29 @@ impl RatatuiDockApp {
                 self.redraw_requested = true;
                 return;
             }
-        }
-
-        // Island drawers own their full footprint and never bleed clicks through to lower layers.
-        if let Some(SurfaceHitOwner::IslandEdge(root)) = owner {
-            if let Some(dock) = layout.edge_docks.iter().find(|d| d.root == root) {
+            if let Some(dock) = layout
+                .edge_docks
+                .iter()
+                .find(|dock| dock.is_island() == island && Some(dock.owner()) == owner)
+            {
                 if dock
                     .collapsed_strip_bounds
                     .is_some_and(|strip| strip.contains(pos))
                 {
-                    if dock.collapsible && !dock.auto_collapsed {
+                    if dock.can_expand() {
                         let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
                         self.redraw_requested = true;
                     }
-                    return;
+                } else if let Some(tree) = &dock.tree {
+                    self.handle_tree_left_down(&layout, tree, pos);
                 }
-                if let Some(tree) = &dock.tree {
-                    let _ = self.handle_tree_left_down(&layout, tree, pos);
-                }
-            }
-            return;
-        }
-
-        // Docked drawer resize handles sit on the boundary shared by the drawer and the main tree.
-        for dock in layout.edge_docks.iter().rev().filter(|d| !d.is_island()) {
-            if dock.open
-                && dock
-                    .resize_handle
-                    .is_some_and(|handle| handle.contains(pos))
-            {
-                let _ = self.dockspace.begin_edge_dock_resize(
-                    surface,
-                    dock.side,
-                    pos,
-                    layout.bounds,
-                    layout.direction,
-                    &TerminalMetrics,
-                );
-                self.redraw_requested = true;
                 return;
             }
         }
-
-        match owner {
-            Some(SurfaceHitOwner::DockedEdge(root)) => {
-                if let Some(dock) = layout.edge_docks.iter().find(|d| d.root == root) {
-                    if dock
-                        .collapsed_strip_bounds
-                        .is_some_and(|strip| strip.contains(pos))
-                    {
-                        if dock.collapsible && !dock.auto_collapsed {
-                            let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
-                            self.redraw_requested = true;
-                        }
-                        return;
-                    }
-                    if let Some(tree) = &dock.tree {
-                        let _ = self.handle_tree_left_down(&layout, tree, pos);
-                    }
-                }
-            }
-            Some(SurfaceHitOwner::Main) => {
-                if let Some(main) = &layout.main {
-                    self.handle_tree_left_down(&layout, main, pos);
-                }
-            }
-            Some(SurfaceHitOwner::Floating(_) | SurfaceHitOwner::IslandEdge(_)) | None => {}
+        if owner == Some(SurfaceHitOwner::Main)
+            && let Some(main) = &layout.main
+        {
+            self.handle_tree_left_down(&layout, main, pos);
         }
     }
 
@@ -726,11 +683,7 @@ impl RatatuiDockApp {
         tree: &SolvedTree,
         pos: LogicalPoint,
     ) -> bool {
-        if let Some(junction) = tree
-            .junctions
-            .iter()
-            .find(|j| j.operable && j.hit_bounds.contains(pos))
-        {
+        if let Some(junction) = tree.junction_at(pos) {
             let _ = self.dockspace.begin_junction_resize(
                 layout.surface,
                 junction.id.clone(),
@@ -778,7 +731,7 @@ impl RatatuiDockApp {
                     return true;
                 }
                 TabStripHit::OverflowMenu => {
-                    self.overflow_popup = self.build_overflow_popup(layout, tabs.node, 0.0);
+                    self.overflow_popup = self.build_overflow_popup(layout, tabs.node, None);
                     self.redraw_requested = true;
                     return true;
                 }
@@ -786,19 +739,17 @@ impl RatatuiDockApp {
             }
         }
 
-        for sp in &tree.splitters {
-            if sp.operable && sp.hit_bounds.contains(pos) {
-                let _ = self.dockspace.begin_splitter_resize(
-                    layout.surface,
-                    sp.id,
-                    pos,
-                    layout.bounds,
-                    layout.direction,
-                    &TerminalMetrics,
-                );
-                self.redraw_requested = true;
-                return true;
-            }
+        if let Some(sp) = tree.splitter_at(pos) {
+            let _ = self.dockspace.begin_splitter_resize(
+                layout.surface,
+                sp.id,
+                pos,
+                layout.bounds,
+                layout.direction,
+                &TerminalMetrics,
+            );
+            self.redraw_requested = true;
+            return true;
         }
 
         false
@@ -806,61 +757,53 @@ impl RatatuiDockApp {
 
     fn hit_topmost_tab_strip(&self, pos: LogicalPoint) -> Option<(NodeId, &SolvedTabStrip)> {
         let layout = self.last_layout.as_ref()?;
-        let find = |tree: &SolvedTree| {
-            tree.tabs.iter().find_map(|tab| {
-                let strip = self.last_strips.get(&tab.node)?;
-                strip
-                    .header_bounds
-                    .contains(pos)
-                    .then_some((tab.node, strip))
-            })
-        };
-        if let Some(fl) = layout
-            .contained
-            .iter()
-            .rev()
-            .find(|fl| fl.clip_bounds.contains(pos))
-        {
-            return fl
-                .content_bounds
+        let owner = match self.dockspace.active_drag_source() {
+            Some(source) => layout.hit_owner_excluding(pos, source),
+            None => layout.topmost_hit_owner(pos),
+        }?;
+        layout.owner_tree(owner)?.tabs.iter().find_map(|tab| {
+            let strip = self.last_strips.get(&tab.node)?;
+            strip
+                .header_bounds
                 .contains(pos)
-                .then(|| find(&fl.tree))
-                .flatten();
-        }
-        if let Some(dock) = layout
-            .edge_docks
-            .iter()
-            .find(|dock| dock.bounds.contains(pos))
-        {
-            return dock.tree.as_ref().and_then(find);
-        }
-        layout.main.as_ref().and_then(find)
+                .then_some((tab.node, strip))
+        })
     }
 
     fn build_overflow_popup(
         &self,
         layout: &SurfaceLayout,
         tabs_node: NodeId,
-        scroll_offset: f64,
+        scroll_offset: Option<f64>,
     ) -> Option<(NodeId, SolvedPopupMenu)> {
-        let tabs = layout.all_tabs().find(|t| t.node == tabs_node)?;
+        let tabs = layout.tabs(tabs_node)?;
         let anchor = self.last_strips.get(&tabs_node)?.overflow_menu?;
         let label_columns = tabs
-            .members
-            .iter()
-            .filter(|m| m.visible)
+            .visible_members()
             .map(|m| label_width(&self.member_title(m)))
             .max()?;
-        let menu = SolvedPopupMenu::solve(
-            anchor,
-            layout.bounds,
-            &tabs.members,
-            CELL_HEIGHT,
-            (label_columns as f64 + 3.0) * CELL_WIDTH,
-            CELL_HEIGHT * 10.0,
-            CELL_HEIGHT,
-            scroll_offset,
-        );
+        let request = PopupMenuRequest::new(anchor, layout.bounds, &tabs.members)
+            .direction(layout.direction)
+            .config(PopupMenuConfig {
+                row_height: CELL_HEIGHT,
+                width: (label_columns as f64 + 4.0) * CELL_WIDTH,
+                max_height: CELL_HEIGHT * 10.0,
+                padding: CELL_HEIGHT,
+                row_horizontal_padding: CELL_WIDTH,
+                ..PopupMenuConfig::default()
+            });
+        let mut menu = request
+            .scroll_offset(scroll_offset.unwrap_or_default())
+            .solve();
+        // Reveal only on open so redraws preserve manual scrolling.
+        if scroll_offset.is_none()
+            && let Some(key) = tabs.selected
+        {
+            let offset = menu.ensure_row_visible(key);
+            if offset != menu.scroll_offset {
+                menu = request.scroll_offset(offset).solve();
+            }
+        }
         Some((tabs_node, menu))
     }
 
@@ -916,10 +859,13 @@ impl RatatuiDockApp {
                 && let Some(rect) = logical_to_rect(strip, dock_area)
             {
                 let style = Style::default().bg(Color::DarkGray).fg(Color::White);
-                let label = match dock.physical_side {
-                    DockSide::Left | DockSide::Right => "+",
-                    DockSide::Top => "[+] Top dock",
-                    DockSide::Bottom => "[+] Bottom dock",
+                let label = match (dock.physical_side, dock.can_expand()) {
+                    (DockSide::Top, true) => "[+] Top dock",
+                    (DockSide::Bottom, true) => "[+] Bottom dock",
+                    (_, true) => "+",
+                    (DockSide::Top, false) => "Top dock",
+                    (DockSide::Bottom, false) => "Bottom dock",
+                    (_, false) => "·",
                 };
                 fill_rect(frame, rect, ' ', style);
                 write_clipped(frame, rect, label, style);
@@ -936,12 +882,18 @@ impl RatatuiDockApp {
         }
 
         // 2. Contained floating windows back-to-front.
+        let target = layout
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.target_floating());
         for fl in &layout.contained {
             let Some(clip) = logical_to_rect(fl.clip_bounds, dock_area) else {
                 continue;
             };
             frame.render_widget(Clear, clip);
-            let border_style = if fl.is_frontmost {
+            let border_style = if target == Some(fl.id) {
+                Style::default().fg(Color::LightGreen)
+            } else if fl.is_frontmost {
                 Style::default().fg(Color::Yellow)
             } else {
                 Style::default().fg(Color::DarkGray)
@@ -986,28 +938,19 @@ impl RatatuiDockApp {
             }
             if let Some(gap) = overlay.tab_gap
                 && let Some(strip) = self.last_strips.get(&gap.tabs_node)
+                && let Some(viewport) = logical_to_rect(strip.viewport, dock_area)
+                && let Some(marker) = strip.gap_bounds(gap.index, CELL_WIDTH, 0.0)
+                && let Some(rect) = logical_to_rect(marker, viewport)
             {
-                let gap_x = strip
-                    .tabs
-                    .iter()
-                    .find(|t| t.ordinal == gap.index)
-                    .map(|t| t.visible_bounds.x())
-                    .or_else(|| strip.tabs.last().map(|t| t.visible_bounds.max().x()))
-                    .unwrap_or_else(|| strip.viewport.x());
-                if let Ok(marker_rect) =
-                    LogicalRect::new(gap_x, gap.header_bounds.y(), CELL_WIDTH, CELL_HEIGHT)
-                    && let Some(rect) = logical_to_rect(marker_rect, dock_area)
-                {
-                    write_clipped(
-                        frame,
-                        rect,
-                        "┃",
-                        Style::default()
-                            .bg(Color::LightGreen)
-                            .fg(Color::Black)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                }
+                write_clipped(
+                    frame,
+                    rect,
+                    "┃",
+                    Style::default()
+                        .bg(Color::LightGreen)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD),
+                );
             }
             for cluster in &overlay.guide_clusters {
                 for btn in &cluster.buttons {
@@ -1017,12 +960,12 @@ impl RatatuiDockApp {
                     let Some(rect) = logical_to_rect(btn.bounds, dock_area) else {
                         continue;
                     };
-                    let badge = match btn.zone {
-                        DropZone::Left => "[←]",
-                        DropZone::Right => "[→]",
-                        DropZone::Top => "[↑]",
-                        DropZone::Bottom => "[↓]",
-                        DropZone::Center => "[●]",
+                    let badge = match btn.physical_side {
+                        Some(DockSide::Left) => "[←]",
+                        Some(DockSide::Right) => "[→]",
+                        Some(DockSide::Top) => "[↑]",
+                        Some(DockSide::Bottom) => "[↓]",
+                        None => "[●]",
                     };
                     let style = if btn.active {
                         Style::default()
@@ -1042,25 +985,23 @@ impl RatatuiDockApp {
         // 4. Open tab-overflow popup menu.
         if let Some((node, popup)) = &self.overflow_popup
             && let Some(popup_rect) = logical_to_rect(popup.bounds, dock_area)
-            && let Some(tabs) = layout.all_tabs().find(|tabs| tabs.node == *node)
+            && let Some(tabs) = layout.tabs(*node)
         {
             frame.render_widget(Clear, popup_rect);
-            frame.render_widget(
-                Block::default()
-                    .title(" Tabs ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
-                popup_rect,
-            );
-            for (row, member) in popup
-                .rows
-                .iter()
-                .zip(tabs.members.iter().filter(|m| m.visible))
-            {
-                let Some(vis) = row.visible_bounds else {
-                    continue;
-                };
-                let Some(rect) = logical_to_rect(vis, dock_area) else {
+            if popup_rect.height >= 3 {
+                frame.render_widget(
+                    Block::default()
+                        .title(" Tabs ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan)),
+                    popup_rect,
+                );
+            }
+            for row in &popup.rows {
+                let Some(rect) = row
+                    .visible_bounds
+                    .and_then(|bounds| logical_to_rect(bounds, popup_rect))
+                else {
                     continue;
                 };
                 let style = if row.selected {
@@ -1074,9 +1015,9 @@ impl RatatuiDockApp {
                 fill_rect(frame, rect, ' ', style);
                 write_label(
                     frame,
-                    row.bounds,
+                    row.slots.text.layout_bounds,
                     rect,
-                    &format!(" {}", self.member_title(member)),
+                    &self.member_title(&tabs.members[row.member_ordinal]),
                     style,
                 );
             }
@@ -1193,20 +1134,19 @@ impl RatatuiDockApp {
                 Style::default().bg(Color::Black).fg(Color::Gray)
             };
             fill_rect(frame, rect, ' ', style);
-            let close = tab
-                .close_bounds
-                .and_then(|bounds| logical_to_rect(bounds, rect));
-            let label_clip = close.map_or(rect, |close| {
-                Rect::new(rect.x, rect.y, close.x - rect.x, rect.height)
-            });
-            write_label(
-                frame,
-                tab.text_layout_bounds,
-                label_clip,
-                &self.member_title(&members[tab.ordinal]),
-                style,
-            );
-            if let Some(close) = close {
+            if let Some(label_clip) = logical_to_rect(tab.text_bounds(), rect) {
+                write_label(
+                    frame,
+                    tab.text_layout_bounds(),
+                    label_clip,
+                    &self.member_title(&members[tab.ordinal]),
+                    style,
+                );
+            }
+            if let Some(close) = tab
+                .close_bounds()
+                .and_then(|bounds| logical_to_rect(bounds, rect))
+            {
                 write_clipped(frame, close, "×", style);
             }
         }
