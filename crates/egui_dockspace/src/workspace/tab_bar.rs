@@ -14,8 +14,8 @@ use crate::style::{
     EguiDockStyle, ResolvedMetrics, TabIndicatorPlacement, TabIndicatorScope, TabShape,
 };
 use dockspace::{
-    DockSide, DragSource, LayoutDirection, LogicalRect, NodeId, SolvedEdgeDock, SolvedTabs,
-    SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
+    DockSide, DragSource, LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedEdgeDock,
+    SolvedTabs, SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
 };
 use dockspace_chrome::{
     HeaderActionId, HeaderActionSlot, SolvedTabStrip, TabMeasurement, TabStripHit, TabStripRequest,
@@ -67,16 +67,14 @@ impl EguiDockWorkspace {
         surface: SurfaceId,
         tabs: &SolvedTabs,
         header_logical: LogicalRect,
-        edge: Option<&SolvedEdgeDock>,
+        drawer: Option<&SolvedEdgeDock>,
         ui: &Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) -> TabBar {
-        let policy = self.dockspace.policy();
         let is_pop_out_surface = self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut);
         let floating = self.dockspace.floating_id_for_root(surface, tabs.root);
         let source = tabs.selected.map(|key| tab_source(tabs.node, key));
-        let drawer = edge.filter(|_| !policy.locked);
         let zoom = self.zoom_action(surface, tabs, tabs.selected, viewer);
         let mut actions = Vec::with_capacity(7);
         let mut add = |id, priority| {
@@ -145,6 +143,8 @@ impl EguiDockWorkspace {
                             .size()
                             .x
                     });
+                    let dirty = self.tab_is_dirty(m.key, viewer);
+                    let shared_slot = style.metrics.tab_strip.close_button_extent > 0.0;
                     TabMeasurement::new(f64::from(w))
                         .with_leading(if matches!(m.key, TabKey::Layout(_)) {
                             LAYOUT_ICON_WIDTH
@@ -152,7 +152,8 @@ impl EguiDockWorkspace {
                             0.0
                         })
                         .with_closable(self.can_close_scope(m.key.close_scope(), viewer))
-                        .with_reserve_trailing_slot(self.tab_is_dirty(m.key, viewer))
+                        .with_status(if dirty && !shared_slot { 8.0 } else { 0.0 })
+                        .with_reserve_trailing_slot(dirty && shared_slot)
                 })
         };
         let mut strip = solve_strip(scroll_offset);
@@ -224,6 +225,12 @@ impl EguiDockWorkspace {
             header_rect.min + Vec2::X * corner_clearance(corners.nw),
             header_rect.max - Vec2::X * corner_clearance(corners.ne),
         );
+        let viewport_rect = to_egui_rect(strip.viewport, avail).intersect(ui.clip_rect());
+        let effective_clip = self.last_layouts.get(&surface).and_then(|layout| {
+            let owner = layout.owner_clip(layout.owner_for_root(tabs.root)?)?;
+            tab_viewport_clip(strip, avail, viewport_rect)?.intersect(owner)
+        });
+        let hit_test = |point| tab_hit_test(strip, point, effective_clip);
         let pointer_pos = ui.ctx().input(|input| input.pointer.hover_pos());
         let pointer_local = pointer_pos.map(|p| to_local_point(p, avail));
         let hover_hit = if occluded {
@@ -232,10 +239,9 @@ impl EguiDockWorkspace {
             pointer_pos
                 .filter(|&pos| ui.clip_rect().contains(pos))
                 .and(pointer_local)
-                .and_then(|pt| strip.hit_test(pt))
+                .and_then(hit_test)
         };
 
-        let viewport_rect = to_egui_rect(strip.viewport, avail).intersect(ui.clip_rect());
         let strip_painter = ui.painter_at(viewport_rect);
         let focused = self.node_has_focus(surface, tabs.node, ui);
         let (selected_bg, selected_text, selected_border, indicator) = if focused {
@@ -407,7 +413,7 @@ impl EguiDockWorkspace {
                 .or(tab.trailing_slot())
                 .and_then(|slot| paint_slot(&tab_painter, slot, avail))
             {
-                let can_close = tab.close_slot().is_some();
+                let can_close = close_visible(tab, effective_clip);
                 let close_hovered = can_close
                     && matches!(hover_hit, Some(TabStripHit::TabClose(k)) if k == tab.key);
                 if close_hovered {
@@ -504,7 +510,7 @@ impl EguiDockWorkspace {
                 pointer_press(ui.ctx(), PointerButton::Primary).map(|pos| {
                     (ui.clip_rect().contains(pos)
                         && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()))
-                    .then(|| strip.hit_test(to_local_point(pos, avail)))
+                    .then(|| hit_test(to_local_point(pos, avail)))
                     .flatten()
                 })
             },
@@ -692,7 +698,7 @@ impl EguiDockWorkspace {
                 && ui.clip_rect().contains(pos)
                 && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
                 && !(used_suffix.is_positive() && used_suffix.contains(pos)))
-            .then(|| strip.hit_test(to_local_point(pos, avail)))
+            .then(|| hit_test(to_local_point(pos, avail)))
             .flatten()
         };
         let hit_on_press = |pos| {
@@ -972,6 +978,43 @@ impl EguiDockWorkspace {
                 .unwrap_or_else(|| style.labels.layout.clone()),
         }
     }
+}
+
+pub(super) fn tab_viewport_clip(
+    strip: &SolvedTabStrip,
+    avail: Rect,
+    clip: Rect,
+) -> Option<LogicalRect> {
+    let host = LogicalRect::from_min_max(
+        to_local_point(clip.min, avail),
+        to_local_point(clip.max, avail),
+    )
+    .ok()?;
+    strip.viewport.intersect(host)
+}
+
+fn close_visible(tab: &dockspace_chrome::SolvedTabItem, clip: Option<LogicalRect>) -> bool {
+    tab.close_slot()
+        .is_some_and(|slot| clip.is_some_and(|clip| slot.is_center_visible_in(clip)))
+}
+
+// A host clip can hide the icon center even when the strip itself reports a close hit.
+pub(super) fn tab_hit_test(
+    strip: &SolvedTabStrip,
+    point: LogicalPoint,
+    clip: Option<LogicalRect>,
+) -> Option<TabStripHit> {
+    let hit = strip.hit_test(point)?;
+    if let TabStripHit::TabClose(key) = hit
+        && !strip
+            .tabs
+            .iter()
+            .find(|tab| tab.key == key)
+            .is_some_and(|tab| close_visible(tab, clip))
+    {
+        return Some(TabStripHit::TabBody(key));
+    }
+    Some(hit)
 }
 
 pub(super) fn drawer_for_tabs<'a>(

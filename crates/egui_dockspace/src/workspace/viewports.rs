@@ -353,9 +353,17 @@ impl EguiDockWorkspace {
         );
         let bounds = logical_bounds(rect);
         let width = f64::from(ACTION_BUTTON_WIDTH);
+        // Keep both positions stable when there is room. Enabled actions win the
+        // last slot, with Dock Back preferred when both are available.
+        let can_dock_back = self.dockspace.can_dock_back(surface).is_ok();
+        let can_close = self.can_close_scope(scope, viewer);
         let actions = [
-            HeaderActionSlot::new(HeaderActionId::DockBack, width, 2),
-            HeaderActionSlot::new(HeaderActionId::Close, width, 1),
+            HeaderActionSlot::new(
+                HeaderActionId::DockBack,
+                width,
+                if can_dock_back { 2 } else { 0 },
+            ),
+            HeaderActionSlot::new(HeaderActionId::Close, width, u8::from(can_close)),
         ];
         let header = SolvedHeader::solve(bounds, self.direction, 0.0, 8.0, &[], &actions);
         let label_rect = to_egui_rect(header.content_bounds, rect);
@@ -390,7 +398,7 @@ impl EguiDockWorkspace {
                 id,
                 ActionIcon::DockBack,
                 &style.labels.dock_back,
-                interactive && self.dockspace.can_dock_back(surface).is_ok(),
+                interactive && can_dock_back,
                 &style,
             )
         {
@@ -402,7 +410,7 @@ impl EguiDockWorkspace {
                 id,
                 ActionIcon::Close,
                 &style.labels.close_window,
-                interactive && self.can_close_scope(scope, viewer),
+                interactive && can_close,
                 &style,
             )
         {

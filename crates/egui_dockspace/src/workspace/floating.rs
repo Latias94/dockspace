@@ -480,6 +480,12 @@ impl EguiDockWorkspace {
 
         // 8-way edge/corner resize slots.
         if !occluded && !self.gesture.blocks_widgets() {
+            let resize_cursor = |edge: ResizeEdge| match edge {
+                ResizeEdge::Top | ResizeEdge::Bottom => CursorIcon::ResizeVertical,
+                ResizeEdge::Left | ResizeEdge::Right => CursorIcon::ResizeHorizontal,
+                ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorIcon::ResizeNwSe,
+                ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorIcon::ResizeNeSw,
+            };
             for slot in &fl.resize_edges {
                 if !slot.operable {
                     continue;
@@ -490,43 +496,36 @@ impl EguiDockWorkspace {
                     self.widget_id(("float_edge", surface, fl.id, slot.edge)),
                     Sense::click_and_drag(),
                 );
-                let cursor = match slot.edge {
-                    ResizeEdge::Top | ResizeEdge::Bottom => CursorIcon::ResizeVertical,
-                    ResizeEdge::Left | ResizeEdge::Right => CursorIcon::ResizeHorizontal,
-                    ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorIcon::ResizeNwSe,
-                    ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorIcon::ResizeNeSw,
+                // egui includes shared rectangle edges. Resolve the cursor and resize
+                // from the same core slot regardless of which widget won the press.
+                let drag = resize_drag_points(&resp, avail);
+                let start = drag
+                    .map(|(start, _)| start)
+                    .or_else(|| resp.hover_pos().map(|pos| to_local_point(pos, avail)));
+                let Some(edge) = start.and_then(|point| fl.resize_edge_at(point)) else {
+                    continue;
                 };
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(cursor);
-                }
-                if !self.gesture.blocks_widgets()
-                    && resp.drag_started_by(PointerButton::Primary)
-                    && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
-                {
-                    let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                    let start_local = to_local_point(origin, avail);
-                    if fl.resize_edge_at(start_local) != Some(slot.edge) {
-                        continue;
-                    }
-                    let cur_local = to_local_point(pos, avail);
-                    if self
+                let cursor = resize_cursor(edge);
+                ui.ctx().set_cursor_icon(cursor);
+                if let Some((start_local, cur_local)) = drag
+                    && self
                         .dockspace
-                        .begin_floating_resize(surface, fl.id, slot.edge, start_local)
+                        .begin_floating_resize(surface, fl.id, edge, start_local)
                         .is_ok()
-                    {
-                        let metrics = ViewerMetrics {
-                            viewer,
-                            metrics: &style.metrics,
-                        };
-                        let _ = self.dockspace.update_resize(cur_local, &metrics);
-                        self.gesture = Gesture::Resize {
-                            surface,
-                            moving: None,
-                            cursor,
-                            divider: None,
-                        };
-                        self.drain_core_outputs();
-                    }
+                {
+                    let metrics = ViewerMetrics {
+                        viewer,
+                        metrics: &style.metrics,
+                    };
+                    let _ = self.dockspace.update_resize(cur_local, &metrics);
+                    self.gesture = Gesture::Resize {
+                        surface,
+                        moving: None,
+                        cursor,
+                        divider: None,
+                    };
+                    self.drain_core_outputs();
+                    break;
                 }
             }
         }

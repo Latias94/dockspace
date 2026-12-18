@@ -4,7 +4,7 @@ use super::EguiDockWorkspace;
 use super::focus::{FocusTarget, allows_workspace_interaction};
 use super::gestures::{Gesture, PointerSample, any_pointer_press};
 use super::paint::{logical_bounds, to_egui_pos, to_local_point};
-use super::tab_bar::{TabBar, drawer_for_tabs};
+use super::tab_bar::{TabBar, drawer_for_tabs, tab_hit_test, tab_viewport_clip};
 #[cfg(feature = "native-multiview")]
 use crate::multiview::NativeViewportHandles;
 use crate::pane::PaneViewer;
@@ -701,16 +701,16 @@ impl EguiDockWorkspace {
                 .get(&(surface, tabs.node))
                 .is_some_and(|bounds| bounds.contains(point))
         {
+            let owner_clip = layout.owner_clip(layout.owner_for_root(tabs.root)?)?;
+            let effective_clip = tab_viewport_clip(strip, avail, mount.clip)
+                .and_then(|clip| clip.intersect(owner_clip));
             let hit = if strip
-                .visible_action_bounds(
-                    HeaderActionId::PaneMenu,
-                    layout.owner_clip(layout.owner_for_root(tabs.root)?)?,
-                )
+                .visible_action_bounds(HeaderActionId::PaneMenu, owner_clip)
                 .is_some_and(|bounds| bounds.contains(point))
             {
                 Some(TabStripHit::Action(HeaderActionId::PaneMenu))
             } else {
-                strip.hit_test(point)
+                tab_hit_test(strip, point, effective_clip)
             };
             press.tab_hit = hit.map(|hit| (tabs.node, hit));
         }

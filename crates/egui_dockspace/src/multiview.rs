@@ -8,7 +8,8 @@
 //!   foreign-window Z-order occlusion, and DPI-aware cross-monitor placement via `dockspace_os`.
 
 use dockspace::{
-    PhysicalRect, SurfaceId, ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState,
+    DockError, PhysicalRect, SurfaceId, ViewportCoordinateSpace, ViewportPlacement,
+    ViewportWindowState,
 };
 use egui::{Pos2, Rect, Vec2, ViewportBuilder, ViewportId, ViewportInfo};
 
@@ -293,6 +294,46 @@ pub(crate) fn viewport_placement_from_egui(
         ViewportWindowState::Normal
     };
     EguiScale::new(pixels_per_point, info.native_pixels_per_point).placement(outer, state)
+}
+
+/// Migrates a pre-v0.8.0 pure-egui logical placement into v0.8.0 desktop units.
+///
+/// Legacy records stored egui points without zoom metadata. Call this once for a known
+/// legacy logical record, supplying the egui zoom and native display scale at save time.
+/// The origin and size are multiplied by the zoom to obtain system logical points.
+/// The native scale is recorded separately for conversion to physical pixels.
+///
+/// # Errors
+/// Returns an error for physical placements, non-positive or non-finite scales, or
+/// bounds that overflow during conversion.
+pub fn migrate_legacy_egui_placement(
+    placement: ViewportPlacement,
+    legacy_zoom: f32,
+    native_scale: f32,
+) -> Result<ViewportPlacement, DockError> {
+    if placement.coordinate_space != ViewportCoordinateSpace::Logical {
+        return Err(DockError::InvalidLayout(
+            "legacy egui placement must use logical coordinates",
+        ));
+    }
+    if !legacy_zoom.is_finite() || legacy_zoom <= 0.0 {
+        return Err(DockError::InvalidLayout(
+            "legacy egui zoom must be finite and positive",
+        ));
+    }
+    let factor = f64::from(legacy_zoom);
+    let bounds = PhysicalRect::new(
+        placement.bounds.x() * factor,
+        placement.bounds.y() * factor,
+        placement.bounds.width() * factor,
+        placement.bounds.height() * factor,
+    )?;
+    ViewportPlacement::new(
+        bounds,
+        ViewportCoordinateSpace::Logical,
+        f64::from(native_scale),
+        placement.state,
+    )
 }
 
 /// Desktop coordinates count physical pixels on Win32/X11 and logical points on `AppKit`.
@@ -764,6 +805,37 @@ pub(crate) fn sample_desktop_drag(
 mod tests {
     use super::*;
     use egui::ViewportCommand;
+
+    #[test]
+    fn legacy_egui_placement_converts_zoom_once_and_preserves_window_state() {
+        let old =
+            ViewportPlacement::logical(PhysicalRect::new(-20.0, 40.0, 600.0, 400.0).unwrap(), 1.5)
+                .unwrap()
+                .with_state(ViewportWindowState::Maximized);
+        for native in [1.0, 2.0] {
+            let migrated = migrate_legacy_egui_placement(old, 1.5, native).unwrap();
+            assert_eq!(migrated.coordinate_space, ViewportCoordinateSpace::Logical);
+            assert_eq!(
+                migrated.bounds,
+                PhysicalRect::new(-30.0, 60.0, 900.0, 600.0).unwrap()
+            );
+            assert_eq!(migrated.scale_factor, f64::from(native));
+            let ppp = native * 1.5;
+            let (pos, size, maximized) =
+                placement_to_egui_rect(migrated, EguiScale::new(ppp, Some(native)), None);
+            assert!(maximized);
+            assert_eq!(pos, Pos2::new(-20.0, 40.0));
+            assert_eq!(size.x * ppp, 900.0 * native);
+        }
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(migrate_legacy_egui_placement(old, invalid, 1.0).is_err());
+            assert!(migrate_legacy_egui_placement(old, 1.5, invalid).is_err());
+        }
+        assert!(
+            migrate_legacy_egui_placement(ViewportPlacement::physical(old.bounds), 1.5, 1.0)
+                .is_err()
+        );
+    }
 
     #[test]
     fn native_managed_provisional_builder_only_updates_non_geometry_properties() {
