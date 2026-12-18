@@ -34,6 +34,8 @@ mod islands;
 mod regressions;
 #[path = "gpui_integration/theming.rs"]
 mod theming;
+#[path = "gpui_integration/wave2.rs"]
+mod wave2;
 
 const A: ItemId = ItemId::const_new::<1>();
 const B: ItemId = ItemId::const_new::<2>();
@@ -1378,15 +1380,16 @@ fn splitter_and_junction_hover_cancel_on_leave_and_resize_reveals_immediately(
 
 #[gpui::test]
 fn drop_preview_paints_in_its_target_layer_below_higher_floats(cx: &mut TestAppContext) {
+    // Keep both compasses exposed while the frames overlap the preview regions.
     let lower = FloatingSpec::new(
         FLOAT,
         DockRoot::new(RootId::const_new::<4>(), DockNode::tabs([C])),
-        rect(100.0, 170.0, 450.0, 360.0),
+        rect(100.0, 440.0, 450.0, 280.0),
     );
     let upper = FloatingSpec::new(
         OTHER_FLOAT,
         DockRoot::new(RootId::const_new::<5>(), DockNode::tabs([D])),
-        rect(380.0, 280.0, 380.0, 300.0),
+        rect(405.0, 470.0, 380.0, 250.0),
     );
     let layout = DockLayout::new([main_surface(DockNode::central_tabs([A, B]))
         .with_floating(lower)
@@ -1400,7 +1403,7 @@ fn drop_preview_paints_in_its_target_layer_below_higher_floats(cx: &mut TestAppC
     work.press(start);
     for (at, target, order) in [
         (
-            point(px(490.0), px(615.0)),
+            point(px(500.0), px(370.0)),
             None,
             [
                 ChromePaint::Preview,
@@ -1409,7 +1412,7 @@ fn drop_preview_paints_in_its_target_layer_below_higher_floats(cx: &mut TestAppC
             ],
         ),
         (
-            point(px(325.0), px(350.0)),
+            point(px(325.0), px(580.0)),
             Some(FLOAT),
             [
                 ChromePaint::Frame(FLOAT),
@@ -1421,7 +1424,7 @@ fn drop_preview_paints_in_its_target_layer_below_higher_floats(cx: &mut TestAppC
         probe.take();
         work.drag_to(at, Modifiers::none());
         let overlay = work.layout().overlay.unwrap();
-        assert_eq!(overlay.target_floating, target);
+        assert_eq!(overlay.target_floating(), target);
         assert!(overlay.drop_preview.is_some());
         let all_paints = probe.take();
         let paints: Vec<_> = all_paints
@@ -2994,6 +2997,8 @@ fn clipped_float_titlebar_actions_remain_reachable_in_both_directions(cx: &mut T
             (116.0, DockIcon::DockBack),
             (116.0, DockIcon::PopOut),
             (116.0, DockIcon::Close),
+            (96.0, DockIcon::Ellipsis),
+            (78.0, DockIcon::Ellipsis),
             (47.0, DockIcon::Ellipsis),
         ] {
             let x = match direction {
@@ -3031,7 +3036,11 @@ fn clipped_float_titlebar_actions_remain_reachable_in_both_directions(cx: &mut T
                     _ => None,
                 })
                 .unwrap();
-            assert!(grip.size.width >= px(20.0));
+            assert!(grip.size.width >= px(24.0));
+            if slice <= 96.0 {
+                let menu_width = px(visible.width() as f32) - grip.size.width;
+                assert!(menu_width >= px(22.0) && menu_width <= px(26.0));
+            }
             assert!(visible.contains(
                 LogicalPoint::new(f64::from(grip.center().x), f64::from(grip.center().y)).unwrap()
             ));

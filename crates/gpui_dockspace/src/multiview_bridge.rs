@@ -1033,8 +1033,11 @@ fn apply_native_bounds(handle: raw_window_handle::WindowHandle<'_>, update: &Win
     if let Some(desired) = update.placement {
         use dockspace_os::NativeWindowState::{Maximized, Normal};
         let caps = dockspace_os::capabilities();
-        let Some(bounds) = native_target(desired.placement, caps.desktop_coordinates_are_logical)
-        else {
+        let Some(bounds) = native_target(
+            desired.placement,
+            caps.desktop_coordinates_are_logical,
+            &dockspace_os::monitor_work_areas(),
+        ) else {
             return false;
         };
         let state = dockspace_os::window_placement_snapshot(handle).map(|snapshot| snapshot.state);
@@ -1164,7 +1167,7 @@ fn pixel_rect(bounds: Bounds<gpui::Pixels>) -> Option<PhysicalRect> {
 
 fn native_placement(bounds: PhysicalRect) -> ViewportPlacement {
     #[cfg(feature = "native-multiview")]
-    if let Some(monitor) = nearest_monitor(&dockspace_os::monitor_work_areas(), bounds, false) {
+    if let Some(monitor) = nearest_monitor(&dockspace_os::monitor_work_areas(), bounds) {
         let coordinate_space = if dockspace_os::capabilities().desktop_coordinates_are_logical {
             ViewportCoordinateSpace::Logical
         } else {
@@ -1216,62 +1219,30 @@ fn window_bounds(placement: ViewportPlacement, cx: &App) -> WindowBounds {
 fn nearest_monitor(
     monitors: &[dockspace::MonitorWorkArea],
     rect: PhysicalRect,
-    logical: bool,
 ) -> Option<&dockspace::MonitorWorkArea> {
-    let center = dockspace::PhysicalPoint::new(
-        rect.x() + rect.width() * 0.5,
-        rect.y() + rect.height() * 0.5,
-    )
-    .ok()?;
+    let center = rect.center();
     monitors.iter().min_by(|a, b| {
-        let distance = |monitor: &dockspace::MonitorWorkArea| {
-            let bounds = monitor.bounds;
-            let unit = if logical {
-                monitor.desktop_unit_scale.get()
-            } else {
-                1.0
-            };
-            let dx = (bounds.x() / unit - center.x())
-                .max(center.x() - bounds.max().x() / unit)
-                .max(0.0);
-            let dy = (bounds.y() / unit - center.y())
-                .max(center.y() - bounds.max().y() / unit)
-                .max(0.0);
-            dx.hypot(dy)
-        };
-        distance(a)
-            .total_cmp(&distance(b))
+        a.bounds
+            .distance_to_point(center)
+            .total_cmp(&b.bounds.distance_to_point(center))
             .then_with(|| b.is_primary.cmp(&a.is_primary))
     })
 }
 
 #[cfg(feature = "native-multiview")]
-fn native_target(placement: ViewportPlacement, logical_desktop: bool) -> Option<PhysicalRect> {
-    let saved_logical = placement.coordinate_space == ViewportCoordinateSpace::Logical;
-    let ratio = if saved_logical {
-        1.0
+fn native_target(
+    placement: ViewportPlacement,
+    logical_desktop: bool,
+    monitors: &[dockspace::MonitorWorkArea],
+) -> Option<PhysicalRect> {
+    let space = if logical_desktop {
+        ViewportCoordinateSpace::Logical
     } else {
-        placement.scale_factor.max(0.25)
+        ViewportCoordinateSpace::Physical
     };
-    let monitors = dockspace_os::monitor_work_areas();
-    let rect = placement.bounds;
-    let monitor = nearest_monitor(&monitors, rect, saved_logical && !logical_desktop)?;
-    let unit = monitor.desktop_unit_scale.get();
-    let origin_ratio = match (saved_logical, logical_desktop) {
-        (true, false) => unit,
-        (false, true) => 1.0 / ratio,
-        _ => 1.0,
-    };
-    let work = monitor.work_area;
-    let w = (rect.width() * unit / ratio).min(work.width());
-    let h = (rect.height() * unit / ratio).min(work.height());
-    PhysicalRect::new(
-        (rect.x() * origin_ratio).clamp(work.x(), (work.max().x() - w).max(work.x())),
-        (rect.y() * origin_ratio).clamp(work.y(), (work.max().y() - h).max(work.y())),
-        w,
-        h,
-    )
-    .ok()
+    let options = dockspace::PlacementOptions::new(space).with_min_size(1.0, 1.0);
+    let resolved = placement.resolve_for_monitors(monitors, options).ok()?;
+    Some(resolved.bounds)
 }
 
 #[cfg(not(feature = "native-multiview"))]
@@ -1291,8 +1262,7 @@ pub(crate) fn sample_desktop(
 ) -> Option<DesktopDragInput> {
     use dockspace::{LogicalRect, ScaleFactor, ViewportSnapshot};
     use dockspace_os::{
-        NativeWindowKey, desktop_cursor_position, window_at_desktop_point, window_client_origin,
-        window_outer_bounds,
+        NativeWindowKey, desktop_cursor_position, window_at_desktop_point, window_geometry,
     };
 
     if !native_tear_off(current) {
@@ -1318,10 +1288,15 @@ pub(crate) fn sample_desktop(
             .and_then(|stamp| Some((stamp, windows.get(stamp)?)));
         let probe = |window: &Window| {
             let raw = HasWindowHandle::window_handle(window).ok()?;
+            // Even an unmapped or retiring window must remain in the exclusion set.
+            let geometry = window_geometry(raw);
+            let key = geometry
+                .as_ref()
+                .map(|g| g.key)
+                .or_else(|| NativeWindowKey::from_handle(raw))?;
             Some((
-                NativeWindowKey::from_handle(raw)?,
-                window_outer_bounds(raw),
-                window_client_origin(raw),
+                key,
+                geometry,
                 window.scale_factor(),
                 window.is_window_active(),
             ))
@@ -1334,7 +1309,7 @@ pub(crate) fn sample_desktop(
                 .ok()
                 .flatten()
         };
-        let Some((key, outer, origin, scale, active)) = sample else {
+        let Some((key, geometry, scale, active)) = sample else {
             continue;
         };
         if slot.is_some_and(|(_, slot)| slot.ghost.is_some())
@@ -1344,7 +1319,7 @@ pub(crate) fn sample_desktop(
             continue;
         }
         own.push(key);
-        let (Some((stamp, slot)), Some(outer), Some(origin)) = (slot, outer, origin) else {
+        let (Some((stamp, slot)), Some(geometry)) = (slot, geometry) else {
             continue;
         };
         let Some(frame) = slot.frame.as_ref() else {
@@ -1354,35 +1329,28 @@ pub(crate) fn sample_desktop(
             continue;
         };
         let desktop_unit_scale = if logical {
-            ScaleFactor::new(1.0).ok()?
+            ScaleFactor::ONE
         } else {
             scale_factor
         };
-        let unit = desktop_unit_scale.get();
         let size = frame.bounds.size;
         let offset = frame.bounds.origin;
-        let (w, h) = (f64::from(size.width), f64::from(size.height));
-        if let (Ok(client_bounds), Ok(logical_bounds)) = (
-            PhysicalRect::new(
-                origin.x() + f64::from(offset.x) * unit,
-                origin.y() + f64::from(offset.y) * unit,
-                w * unit,
-                h * unit,
-            ),
-            LogicalRect::new(0.0, 0.0, w, h),
+        if let Ok(element) = LogicalRect::new(
+            f64::from(offset.x),
+            f64::from(offset.y),
+            f64::from(size.width),
+            f64::from(size.height),
+        ) && let Ok(snapshot) = ViewportSnapshot::from_client_origin_and_element(
+            stamp.surface,
+            geometry.outer_bounds,
+            geometry.client_origin,
+            element,
+            None,
+            scale_factor,
+            desktop_unit_scale,
+            active,
         ) {
-            snapshots.push((
-                key,
-                ViewportSnapshot::from_element_bounds(
-                    stamp.surface,
-                    outer,
-                    client_bounds,
-                    logical_bounds,
-                    desktop_unit_scale,
-                    scale_factor,
-                    active,
-                ),
-            ));
+            snapshots.push((key, snapshot));
         }
     }
     let top = window_at_desktop_point(cursor, &excluded);
@@ -1406,3 +1374,7 @@ pub(crate) fn sample_desktop(
             .collect(),
     })
 }
+
+#[cfg(all(test, feature = "native-multiview"))]
+#[path = "../tests/gpui_integration/placement.rs"]
+mod placement_tests;

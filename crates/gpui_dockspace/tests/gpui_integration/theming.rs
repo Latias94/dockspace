@@ -50,10 +50,12 @@ fn exact_snapshot_and_strict_nested_patches() {
         assert!(result.is_err(), "{invalid}");
         assert_eq!(style, before);
     }
-    let patch: DockStylePatch = serde_json::from_str(r##"{"theme":{"tabs":{"hover_bg":"#ff00ff"}},"metrics":{"tab_strip":{"min_tab_width":95}},"labels":{"close":"Dismiss"}}"##).unwrap();
+    let patch: DockStylePatch = serde_json::from_str(r##"{"theme":{"tabs":{"hover_bg":"#ff00ff"}},"metrics":{"tab_strip":{"min_tab_width":95,"leading_slot_spacing":6,"status_slot_spacing":8}},"labels":{"close":"Dismiss"}}"##).unwrap();
     style.apply_patch(&patch);
     assert_eq!(style.metrics.tab_strip.spacing, 9.5);
     assert_eq!(style.metrics.tab_strip.min_tab_width, 95.0);
+    assert_eq!(style.metrics.tab_strip.leading_slot_spacing, 6.0);
+    assert_eq!(style.metrics.tab_strip.status_slot_spacing, 8.0);
     assert_eq!(style.theme.tabs.active_ink, before.theme.tabs.active_ink);
     assert_eq!(
         style.theme.tabs.hover_bg,

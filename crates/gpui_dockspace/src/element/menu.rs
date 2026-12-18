@@ -2,6 +2,9 @@ use dockspace::{
     CloseScope, DragSource, DropZone, FloatingId, LayoutDirection, LogicalPoint, LogicalRect,
     NodeId, TabKey,
 };
+use dockspace_chrome::{
+    PopupHorizontalAlign, PopupPlacementRequest, reveal_scroll_offset, solve_popup_placement,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Entity, FocusHandle, HitboxBehavior, InteractiveElement as _, IntoElement as _,
@@ -12,7 +15,6 @@ use super::{
     Action, FrameGeometry, Painter, bounds_at, floating_controls, floating_panel, tab_title,
 };
 use crate::multiview_bridge::Stamp;
-use crate::workspace::tab_scope;
 use crate::{DockIcon, DockWorkspace, PanelMenuItem};
 
 const ROW_HEIGHT: f64 = 28.0;
@@ -40,6 +42,7 @@ impl MenuKind {
 pub(crate) struct Menu {
     pub(crate) stamp: Stamp,
     pub(super) scroll: f64,
+    reveal_selected: bool,
     kind: MenuKind,
     anchor: LogicalRect,
     focused: Option<Command>,
@@ -63,6 +66,7 @@ impl Menu {
             kind,
             anchor,
             scroll: 0.0,
+            reveal_selected: matches!(kind, MenuKind::Tabs(_)),
             focused: None,
             focus,
             previous_focus,
@@ -151,7 +155,7 @@ impl Menu {
                     .flatten()
                     .filter(|member| member.visible)
                     .map(|member| {
-                        let scope = tab_scope(member.key);
+                        let scope = member.key.close_scope();
                         Row {
                             label: tab_title(ws, &member, ws.labels(), cx),
                             icon: member.selected.then_some(DockIcon::Check),
@@ -273,13 +277,13 @@ impl Menu {
             ));
         }
         rows.extend(panel_rows(ws, key, cx));
-        let can_close = |key| ws.can_close_scope(tab_scope(key), cx);
+        let can_close = |key: TabKey| ws.can_close_scope(key.close_scope(), cx);
         rows.push(
             Row::command(
                 &labels.close,
                 DockIcon::Close,
                 can_close(key),
-                Action::Close(tab_scope(key)),
+                Action::Close(key.close_scope()),
             )
             .section_start(),
         );
@@ -329,46 +333,31 @@ impl Menu {
                 top
             })
             .collect::<Vec<_>>();
-        let width = plane.width().min(232.0);
-        let limit = if matches!(self.kind, MenuKind::Tabs(_)) {
-            268.0
-        } else {
-            408.0
-        };
-        let height = (content_height + INSET * 2.0)
-            .min(plane.height())
-            .min(limit);
-        if width <= INSET * 2.0 || height <= INSET * 2.0 || rows.is_empty() {
+        if rows.is_empty() || plane.width() <= INSET * 2.0 || plane.height() <= 0.0 {
             return None;
         }
-        let x = if direction == LayoutDirection::Ltr {
-            anchor.x()
-        } else {
-            anchor.max().x() - width
-        };
-        let x = x.clamp(plane.x(), plane.max().x() - width);
-        let below = anchor.max().y() + 2.0;
-        let above = anchor.y() - height - 2.0;
-        let y = if below + height > plane.max().y() && above >= plane.y() {
-            above
-        } else {
-            below
-        };
-        let y = y.clamp(plane.y(), plane.max().y() - height);
-        let bounds = LogicalRect::new(x, y, width, height).ok()?;
-        let inner = LogicalRect::new(
-            x + INSET,
-            y + INSET,
-            width - INSET * 2.0,
-            height - INSET * 2.0,
-        )
-        .ok()?;
-        let max_scroll = (content_height - inner.height()).max(0.0);
+        let tabs = matches!(self.kind, MenuKind::Tabs(_));
+        let placement = solve_popup_placement(PopupPlacementRequest {
+            anchor,
+            popup_plane: plane,
+            content_height,
+            width: 232.0,
+            max_height: if tabs { 268.0 } else { 408.0 },
+            padding: INSET,
+            min_row_height: ROW_HEIGHT,
+            anchor_gap: 2.0,
+            direction,
+            horizontal_align: if tabs {
+                PopupHorizontalAlign::Trailing
+            } else {
+                PopupHorizontalAlign::Leading
+            },
+        });
         Some(PopupGeometry {
-            bounds,
-            inner,
+            bounds: placement.bounds,
+            inner: placement.viewport,
             tops,
-            max_scroll,
+            max_scroll: placement.max_scroll_offset,
         })
     }
 
@@ -436,6 +425,18 @@ struct PopupGeometry {
     inner: LogicalRect,
     tops: Vec<f64>,
     max_scroll: f64,
+}
+
+impl PopupGeometry {
+    fn reveal(&self, index: usize, scroll: f64) -> f64 {
+        reveal_scroll_offset(
+            self.tops[index],
+            ROW_HEIGHT,
+            self.inner.height(),
+            scroll,
+            self.max_scroll,
+        )
+    }
 }
 
 struct Row {
@@ -602,12 +603,8 @@ pub(crate) fn intercept_menu_key(
                 .last_layout(stamp.surface)
                 .and_then(|layout| menu.geometry(anchor, &rows, layout.bounds, ws.direction))
         {
-            let top = geometry.tops[index];
-            menu.scroll = menu
-                .scroll
-                .min(top)
-                .max(top + ROW_HEIGHT - geometry.inner.height())
-                .clamp(0.0, geometry.max_scroll);
+            menu.scroll = geometry.reveal(index, menu.scroll);
+            menu.reveal_selected = false;
         }
         workspace.update(cx, |ws, cx| {
             ws.menu = Some(menu);
@@ -626,6 +623,18 @@ impl Painter<'_> {
         let Some(geometry) = menu.geometry(anchor, &rows, plane, self.direction) else {
             return;
         };
+        let mut scroll = menu.scroll.clamp(0.0, geometry.max_scroll);
+        if menu.reveal_selected {
+            if let Some(index) = rows.iter().position(|row| row.selected) {
+                scroll = geometry.reveal(index, scroll);
+            }
+            self.workspace.update(self.cx, |ws, _| {
+                if let Some(current) = ws.menu.as_mut().filter(|m| m.focus == menu.focus) {
+                    current.scroll = scroll;
+                    current.reveal_selected = false;
+                }
+            });
+        }
         let bounds = geometry.bounds;
         self.hitbox(bounds, HitboxBehavior::BlockMouse);
         self.painting.popup = Some((
@@ -647,7 +656,7 @@ impl Painter<'_> {
         let hover = theme.item_hover_bg;
         let inner = geometry.inner;
         for (index, (row, top)) in rows.into_iter().zip(geometry.tops).enumerate() {
-            let y = inner.y() + top - menu.scroll.clamp(0.0, geometry.max_scroll);
+            let y = inner.y() + top - scroll;
             if row.section_start
                 && let Ok(rect) = LogicalRect::new(
                     inner.x() + 5.0,
