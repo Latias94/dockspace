@@ -644,7 +644,13 @@ impl Harness {
 
     fn dock_back_point(&self, surface: SurfaceId) -> Option<Pos2> {
         let header = self.embedded_header(surface)?;
-        let point = pos2(header.max.x - 30.0, header.center().y);
+        let point = pos2(
+            match self.ws.direction() {
+                LayoutDirection::Ltr => header.max.x - 30.0,
+                LayoutDirection::Rtl => header.min.x + 30.0,
+            },
+            header.center().y,
+        );
         self.screen.contains(point).then_some(point)
     }
 
@@ -851,12 +857,12 @@ fn assert_strip(strip: &SolvedTabStrip) {
             [
                 tab.full_bounds,
                 tab.visible_bounds,
-                tab.text_bounds,
-                tab.text_layout_bounds,
+                tab.text_bounds(),
+                tab.text_layout_bounds(),
             ]
             .into_iter()
-            .chain(tab.close_bounds)
-            .chain(tab.trailing_slot_bounds),
+            .chain(tab.close_bounds())
+            .chain(tab.trailing_slot_bounds()),
         );
     }
 }

@@ -4,8 +4,8 @@ use super::EguiDockWorkspace;
 use crate::multiview::PopOutCloseBehavior;
 use crate::pane::PaneViewer;
 use dockspace::{
-    CloseDecision, CloseOutcome, ClosePlan, ClosePolicy, CloseResolution, CloseScope, CloseToken,
-    DockError, ItemId, SurfaceCloseBatch, SurfaceCloseStart, SurfaceId, TabKey,
+    CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope, CloseToken, DockError,
+    SurfaceCloseBatch, SurfaceCloseStart, SurfaceId,
 };
 use egui::{Context, ViewportCommand, ViewportId};
 
@@ -125,26 +125,19 @@ impl EguiDockWorkspace {
     }
 
     pub(super) fn can_close_scope(&self, scope: CloseScope, viewer: &impl PaneViewer) -> bool {
+        // Explicit requests to close every item on the primary surface are also used
+        // for shutdown. The interactive preflight deliberately rejects that surface.
+        let primary = scope == CloseScope::Surface(self.dockspace.primary_surface());
         let policy = self.dockspace.policy();
-        if policy.locked {
+        if policy.locked || (!primary && self.dockspace.can_close_scope(scope).is_err()) {
             return false;
         }
-        let items = self.scope_items(scope);
-        items.into_iter().all(|item| {
-            policy.effective_close(item) != ClosePolicy::Disabled && viewer.closable(item)
+        self.dockspace.close_scope_items(scope).is_ok_and(|items| {
+            items.into_iter().all(|item| {
+                (!primary || policy.effective_close(item) != dockspace::ClosePolicy::Disabled)
+                    && viewer.closable(item)
+            })
         })
-    }
-
-    fn scope_items(&self, scope: CloseScope) -> Vec<ItemId> {
-        match scope {
-            CloseScope::Item(item) => self
-                .dockspace
-                .item_location(item)
-                .map_or_else(Vec::new, |_| vec![item]),
-            CloseScope::Node(node) => self.dockspace.items_in_node(node),
-            CloseScope::Root(root) => self.dockspace.items_in_root(root),
-            CloseScope::Surface(surface) => self.dockspace.items_in_surface(surface),
-        }
     }
 
     /// Handles a close request from the primary viewport, including pane close confirmations.
@@ -363,12 +356,5 @@ impl EguiDockWorkspace {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
-    }
-}
-
-pub(super) fn tab_close_scope(key: TabKey) -> CloseScope {
-    match key {
-        TabKey::Item(item) => CloseScope::Item(item),
-        TabKey::Layout(node) => CloseScope::Node(node),
     }
 }

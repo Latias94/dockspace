@@ -1,13 +1,12 @@
 //! Tab strip measurement, rendering, scrolling, and pointer interaction.
 
 use super::EguiDockWorkspace;
-use super::close::tab_close_scope;
 use super::focus::{allows_workspace_interaction, paint_keyboard_accent};
 use super::gestures::{Gesture, pointer_click, pointer_press};
 use super::menus::TabContextMenuState;
 use super::paint::{
-    ACTION_BUTTON_WIDTH, ActionIcon, paint_action_icon, press_or_keyboard_button, to_egui_rect,
-    to_local_point, top_corners,
+    ACTION_BUTTON_WIDTH, ActionIcon, label_anchor, paint_action_icon, paint_slot,
+    press_or_keyboard_button, to_egui_rect, to_local_point, top_corners,
 };
 use super::surface::PresentedPress;
 use crate::pane::PaneViewer;
@@ -18,14 +17,16 @@ use dockspace::{
     DockSide, DragSource, LayoutDirection, LogicalRect, NodeId, SolvedEdgeDock, SolvedTabs,
     SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
 };
-use dockspace_chrome::{HeaderActionId, HeaderActionSlot, SolvedTabStrip, TabStripHit};
+use dockspace_chrome::{
+    HeaderActionId, HeaderActionSlot, SolvedTabStrip, TabMeasurement, TabStripHit, TabStripRequest,
+};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Layout, PointerButton, Pos2, Rect,
     Sense, Ui, UiBuilder, Vec2,
 };
 use std::collections::BTreeMap;
 
-const LAYOUT_ICON_WIDTH: f32 = 16.0;
+const LAYOUT_ICON_WIDTH: f64 = 16.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TabClickTarget {
@@ -49,6 +50,7 @@ struct DrawerActions {
     side: DockSide,
     physical_side: DockSide,
     island: bool,
+    expanding: bool,
 }
 
 pub(super) struct TabBar {
@@ -84,7 +86,7 @@ impl EguiDockWorkspace {
                 priority,
             ));
         };
-        if drawer.is_some_and(|dock| dock.collapsible) {
+        if drawer.is_some_and(SolvedEdgeDock::can_toggle) {
             add(HeaderActionId::CollapseDrawer, 90);
         }
         if drawer.is_some_and(|dock| dock.allow_mode_change) {
@@ -131,31 +133,27 @@ impl EguiDockWorkspace {
             .copied()
             .unwrap_or(0.0);
         let solve_strip = |offset| {
-            SolvedTabStrip::solve_with_actions(
-                header_logical,
-                &tabs.members,
-                offset,
-                self.direction,
-                style.metrics.tab_strip,
-                &[],
-                &actions,
-                |m| self.can_close_scope(tab_close_scope(m.key), viewer),
-                |m| {
+            TabStripRequest::new(header_logical, &tabs.members)
+                .scroll_offset(offset)
+                .direction(self.direction)
+                .config(style.metrics.tab_strip)
+                .trailing_actions(&actions)
+                .solve(|m| {
                     let text = labels.get(&m.key).map_or("", String::as_str);
                     let w = ui.fonts_mut(|f| {
                         f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
                             .size()
                             .x
                     });
-                    f64::from(
-                        w + if matches!(m.key, TabKey::Layout(_)) {
+                    TabMeasurement::new(f64::from(w))
+                        .with_leading(if matches!(m.key, TabKey::Layout(_)) {
                             LAYOUT_ICON_WIDTH
                         } else {
                             0.0
-                        },
-                    )
-                },
-            )
+                        })
+                        .with_closable(self.can_close_scope(m.key.close_scope(), viewer))
+                        .with_reserve_trailing_slot(self.tab_is_dirty(m.key, viewer))
+                })
         };
         let mut strip = solve_strip(scroll_offset);
         if strip.viewport.width() > 0.0
@@ -171,6 +169,7 @@ impl EguiDockWorkspace {
             labels,
             drawer: drawer.map(|dock| DrawerActions {
                 side: dock.side,
+                expanding: dock.can_expand(),
                 physical_side: dock.physical_side,
                 island: self
                     .dockspace
@@ -368,42 +367,47 @@ impl EguiDockWorkspace {
             if tab.selected && metrics.tab_indicator_scope == TabIndicatorScope::ActiveTab {
                 paint_indicator(&tab_painter, full, vis.intersect(viewport_rect));
             }
-            let text_clip = to_egui_rect(tab.text_bounds, avail).intersect(viewport_rect);
-            let text_origin = to_egui_rect(tab.text_layout_bounds, avail);
             let label = labels.get(&tab.key).map_or("", String::as_str);
+            let color = if tab.selected {
+                selected_text
+            } else if hovered {
+                tokens.hover_ink
+            } else {
+                tokens.inactive_ink
+            };
+            if let Some((painter, bounds)) = tab
+                .leading_slot()
+                .and_then(|slot| paint_slot(&tab_painter, slot, avail))
+            {
+                paint_action_icon(&painter, bounds.center(), ActionIcon::LayoutGrid, color);
+            }
             let mut label_truncated = true;
-            if text_clip.width() > 1.0 {
-                let text_painter = tab_painter.with_clip_rect(text_clip);
-                let color = if tab.selected {
-                    selected_text
-                } else if hovered {
-                    tokens.hover_ink
-                } else {
-                    tokens.inactive_ink
-                };
-                let mut label_x = text_origin.min.x;
-                if matches!(tab.key, TabKey::Layout(_)) {
-                    paint_action_icon(
-                        &text_painter,
-                        Pos2::new(label_x + 5.0, text_origin.center().y),
-                        ActionIcon::LayoutGrid,
-                        color,
-                    );
-                    label_x += LAYOUT_ICON_WIDTH;
-                }
+            if let Some((text_painter, bounds)) = paint_slot(&tab_painter, tab.label_slot(), avail)
+            {
+                let (pos, align) = label_anchor(bounds, strip.direction);
                 let label_rect = text_painter.text(
-                    Pos2::new(label_x, text_origin.center().y),
-                    Align2::LEFT_CENTER,
+                    pos,
+                    align,
                     label,
-                    FontId::proportional(style.metrics.tab_font_size),
+                    FontId::proportional(metrics.tab_font_size),
                     color,
                 );
-                label_truncated = !text_clip.contains_rect(label_rect);
+                label_truncated = !text_painter.clip_rect().contains_rect(label_rect);
             }
-
-            if let Some(slot) = tab.close_bounds.or(tab.trailing_slot_bounds) {
-                let close_rect = to_egui_rect(slot, avail);
-                let can_close = tab.close_bounds.is_some();
+            let dirty = self.tab_is_dirty(tab.key, viewer);
+            if dirty
+                && let Some((painter, bounds)) = tab
+                    .status_slot()
+                    .and_then(|slot| paint_slot(&tab_painter, slot, avail))
+            {
+                painter.circle_filled(bounds.center(), 3.2, tokens.dirty_dot);
+            }
+            if let Some((tab_painter, close_rect)) = tab
+                .close_slot()
+                .or(tab.trailing_slot())
+                .and_then(|slot| paint_slot(&tab_painter, slot, avail))
+            {
+                let can_close = tab.close_slot().is_some();
                 let close_hovered = can_close
                     && matches!(hover_hit, Some(TabStripHit::TabClose(k)) if k == tab.key);
                 if close_hovered {
@@ -418,7 +422,7 @@ impl EguiDockWorkspace {
                 } else {
                     tokens.close_ink
                 };
-                if self.tab_is_dirty(tab.key, viewer) {
+                if dirty && tab.status_slot().is_none() {
                     let morph = ui.ctx().animate_bool_with_time(
                         self.widget_id(("dirty_close", tabs.node, tab.key)),
                         can_close && hovered,
@@ -604,10 +608,17 @@ impl EguiDockWorkspace {
 
         for action in &strip.trailing_actions {
             let (icon, tooltip) = match action.id {
-                HeaderActionId::CollapseDrawer => (
-                    ActionIcon::panel(bar.drawer.as_ref().unwrap().physical_side, false),
-                    style.labels.collapse_drawer.as_str(),
-                ),
+                HeaderActionId::CollapseDrawer => {
+                    let drawer = bar.drawer.as_ref().unwrap();
+                    (
+                        ActionIcon::panel(drawer.physical_side, drawer.expanding),
+                        if drawer.expanding {
+                            style.labels.expand_drawer.as_str()
+                        } else {
+                            style.labels.collapse_drawer.as_str()
+                        },
+                    )
+                }
                 HeaderActionId::Pin => {
                     ActionIcon::drawer_mode(bar.drawer.as_ref().unwrap().island, &style.labels)
                 }
@@ -627,7 +638,9 @@ impl EguiDockWorkspace {
                 HeaderActionId::PaneMenu => {
                     (ActionIcon::Ellipsis, style.labels.panel_actions.as_str())
                 }
-                HeaderActionId::Custom(_) => continue,
+                HeaderActionId::Close | HeaderActionId::TabList | HeaderActionId::Custom(_) => {
+                    continue;
+                }
             };
             let rect = to_egui_rect(action.bounds, avail);
             let id = self.widget_id(("tab_actions", ui.layer_id(), tabs.node, action.id));
@@ -667,7 +680,7 @@ impl EguiDockWorkspace {
                         self.toggle_panel_actions(surface, tabs.node, key, None, rect, ui.ctx());
                     }
                 }
-                HeaderActionId::Custom(_) => {}
+                HeaderActionId::Close | HeaderActionId::TabList | HeaderActionId::Custom(_) => {}
             }
             self.drain_core_outputs();
             return;
@@ -727,7 +740,7 @@ impl EguiDockWorkspace {
                             .any(|member| member.visible && member.key == key)
                     })
             {
-                let _ = self.request_close(tab_close_scope(key), viewer);
+                let _ = self.request_close(key.close_scope(), viewer);
                 return;
             }
         }
@@ -740,7 +753,13 @@ impl EguiDockWorkspace {
         {
             let wheel_delta = ui.ctx().input(|i| {
                 let d = i.smooth_scroll_delta;
-                if d.x.abs() > d.y.abs() { d.x } else { d.y }
+                if d.x.abs() <= d.y.abs() {
+                    d.y
+                } else if strip.direction == LayoutDirection::Rtl {
+                    -d.x
+                } else {
+                    d.x
+                }
             });
             if wheel_delta.abs() > 0.1 {
                 let next = (strip.scroll_offset - f64::from(wheel_delta))
@@ -788,7 +807,7 @@ impl EguiDockWorkspace {
                 {
                     self.tab_press = None;
                     self.last_tab_click = None;
-                    let _ = self.request_close(tab_close_scope(key), viewer);
+                    let _ = self.request_close(key.close_scope(), viewer);
                 }
                 TabStripHit::TabBody(key) | TabStripHit::TabClose(key) => {
                     let offset = strip.ensure_tab_visible(key);
@@ -854,13 +873,12 @@ impl EguiDockWorkspace {
         let target = press.target;
         // A spring or a selection reveal can move the strip before release. The click belongs
         // to the pressed tab if that tab still exists in this container.
-        let Some(tabs) = solved.all_tabs().find(|tabs| {
-            tabs.node == target.node
-                && target.key.is_none_or(|key| {
-                    tabs.members
-                        .iter()
-                        .any(|member| member.visible && member.key == key)
-                })
+        let Some(tabs) = solved.tabs(target.node).filter(|tabs| {
+            target.key.is_none_or(|key| {
+                tabs.members
+                    .iter()
+                    .any(|member| member.visible && member.key == key)
+            })
         }) else {
             return;
         };

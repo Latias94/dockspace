@@ -1,13 +1,9 @@
 //! Focus targets, viewport keyboard ownership, and tab shortcuts.
 
 use super::EguiDockWorkspace;
-use super::close::tab_close_scope;
 use super::surface::PresentedPress;
 use crate::pane::PaneViewer;
-use dockspace::{
-    ItemId, LogicalPoint, NodeId, SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceId,
-    SurfaceLayout, TabKey,
-};
+use dockspace::{ItemId, LogicalPoint, NodeId, SolvedTree, SurfaceId, SurfaceLayout, TabKey};
 use egui::{Context, Event, Id, Key, LayerId, Painter, Pos2, Rect, Shape, Ui, ViewportId};
 
 #[derive(Clone, Copy)]
@@ -32,34 +28,11 @@ impl EguiDockWorkspace {
         solved: &'a SurfaceLayout,
         point: LogicalPoint,
     ) -> Option<&'a SolvedTree> {
-        let owner = solved.topmost_hit_owner(point)?;
-        match owner {
-            SurfaceHitOwner::Floating(id) if self.is_dragged_float(id) => {
-                // The source frame is hidden while dragging it, exposing the next layer.
-                if let Some(frame) = self.visible_float_at(solved, point) {
-                    return Some(&frame.tree);
-                }
-                if let Some(dock) = solved.edge_docks.iter().find(|d| d.bounds.contains(point)) {
-                    return dock.tree.as_ref().filter(|_| dock.open);
-                }
-                solved
-                    .main
-                    .as_ref()
-                    .filter(|_| solved.main_bounds.contains(point))
-            }
-            SurfaceHitOwner::Floating(id) => solved
-                .contained
-                .iter()
-                .find(|f| f.id == id)
-                .map(|f| &f.tree),
-            SurfaceHitOwner::IslandEdge(root) | SurfaceHitOwner::DockedEdge(root) => solved
-                .edge_docks
-                .iter()
-                .find(|d| d.root == root && d.open)?
-                .tree
-                .as_ref(),
-            SurfaceHitOwner::Main => solved.main.as_ref(),
-        }
+        let owner = match self.dockspace.active_drag_source() {
+            Some(source) => solved.hit_owner_excluding(point, source),
+            None => solved.topmost_hit_owner(point),
+        }?;
+        solved.owner_tree(owner)
     }
 
     pub(super) fn focus_target_at(
@@ -108,47 +81,14 @@ impl EguiDockWorkspace {
         let interactive = allows_workspace_interaction(ui);
         let focusable = solved.focusable_tabs_nodes();
         let canonical_focus = |node: NodeId| -> Option<NodeId> {
-            let root_clip = |root| {
-                solved
-                    .contained
-                    .iter()
-                    .find(|floating| floating.root == root)
-                    .map_or(solved.bounds, |floating| floating.clip_bounds)
-            };
-            let root_open = |root| {
-                !solved
-                    .edge_docks
-                    .iter()
-                    .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
-            };
-            if solved.all_tabs().any(|tabs| {
-                tabs.node == node
-                    && focusable.contains(&tabs.node)
-                    && root_open(tabs.root)
-                    && tabs.bounds.intersect(root_clip(tabs.root)).is_some()
-            }) {
+            if solved.is_tabs_focusable(node) {
                 return Some(node);
             }
-            let pane = solved.all_panes().find(|pane| {
-                pane.node == node
-                    && root_open(pane.root)
-                    && pane.clip_bounds.intersect(root_clip(pane.root)).is_some()
-            })?;
-            if let Some(enclosing) = solved
-                .all_tabs()
-                .filter(|tabs| {
-                    tabs.root == pane.root
-                        && self.dockspace.items_in_node(tabs.node).contains(&pane.item)
-                })
-                .last()
-            {
-                return (focusable.contains(&enclosing.node)
-                    && root_open(enclosing.root)
-                    && enclosing
-                        .bounds
-                        .intersect(root_clip(enclosing.root))
-                        .is_some())
-                .then_some(enclosing.node);
+            let pane = solved
+                .all_panes()
+                .find(|pane| pane.node == node && solved.is_pane_focusable(pane.item))?;
+            if let Some(&enclosing) = self.dockspace.enclosing_tabs(solved, pane.node).first() {
+                return solved.is_tabs_focusable(enclosing).then_some(enclosing);
             }
             Some(pane.node)
         };
@@ -233,7 +173,7 @@ impl EguiDockWorkspace {
         let requested = self
             .pending_focus_items
             .get(&surface)
-            .is_some_and(|item| solved.all_panes().any(|pane| pane.item == *item));
+            .is_some_and(|item| solved.pane(*item).is_some());
         if self.owns_keyboard(surface, ctx)
             || (interactive
                 && (requested || (available && self.focused_nodes.contains_key(&surface))))
@@ -362,7 +302,7 @@ impl EguiDockWorkspace {
         let Some(&focused) = self.focused_nodes.get(&surface) else {
             return;
         };
-        let tabs = solved.all_tabs().find(|tabs| tabs.node == focused);
+        let tabs = solved.tabs(focused);
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         let shortcut = ctx.input_mut(|input| {
             let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
@@ -382,7 +322,7 @@ impl EguiDockWorkspace {
                 let close_modifier =
                     ctrl || (cfg!(target_os = "macos") && (modifiers.mac_cmd || modifiers.command));
                 let node = match key {
-                    Key::Tab if ctrl => self.switchable_tab_node(solved, focused, tabs)?,
+                    Key::Tab if ctrl => self.dockspace.cyclable_tabs_node(solved, focused)?,
                     Key::W if close_modifier && !modifiers.shift && !wants_keyboard => tabs?.node,
                     _ => return None,
                 };
@@ -403,45 +343,11 @@ impl EguiDockWorkspace {
             }
             Some((Key::W, _, _)) => {
                 if let Some(key) = tabs.and_then(|tabs| tabs.selected) {
-                    let _ = self.request_close(tab_close_scope(key), viewer);
+                    let _ = self.request_close(key.close_scope(), viewer);
                 }
             }
             _ => {}
         }
-    }
-
-    fn switchable_tab_node(
-        &self,
-        solved: &SurfaceLayout,
-        focused: NodeId,
-        tabs: Option<&SolvedTabs>,
-    ) -> Option<NodeId> {
-        let switchable = |tabs: &SolvedTabs| {
-            tabs.members
-                .iter()
-                .filter(|member| member.visible)
-                .nth(1)
-                .is_some()
-        };
-        if tabs.is_some_and(switchable) {
-            return Some(focused);
-        }
-        // Solved tabs are in parent-first paint order. A focused node can only descend from
-        // the selected layout tab, even when split and grid nodes lie between the two.
-        let item = self.dockspace.items_in_node(focused).into_iter().next()?;
-        solved
-            .all_tabs()
-            .take_while(|tabs| tabs.node != focused)
-            .filter(|tabs| switchable(tabs))
-            .filter_map(|tabs| match tabs.selected {
-                Some(TabKey::Layout(child))
-                    if self.dockspace.items_in_node(child).contains(&item) =>
-                {
-                    Some(tabs.node)
-                }
-                _ => None,
-            })
-            .last()
     }
 }
 

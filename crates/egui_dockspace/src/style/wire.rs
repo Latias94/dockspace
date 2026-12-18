@@ -126,6 +126,8 @@ pub mod tab_strip {
         overflow_button_extent: f64,
         spacing: f64,
         action_spacing: f64,
+        leading_slot_spacing: f64,
+        status_slot_spacing: f64,
     }
 
     impl Default for EguiTabStripWire {
@@ -140,6 +142,8 @@ pub mod tab_strip {
                 overflow_button_extent: defaults.overflow_button_extent,
                 spacing: defaults.spacing,
                 action_spacing: defaults.action_spacing,
+                leading_slot_spacing: defaults.leading_slot_spacing,
+                status_slot_spacing: defaults.status_slot_spacing,
             }
         }
     }
@@ -164,6 +168,8 @@ pub mod tab_strip {
             overflow_button_extent: wire.overflow_button_extent,
             spacing: wire.spacing,
             action_spacing: wire.action_spacing,
+            leading_slot_spacing: wire.leading_slot_spacing,
+            status_slot_spacing: wire.status_slot_spacing,
         })
     }
 }

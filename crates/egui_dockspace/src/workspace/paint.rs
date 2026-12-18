@@ -8,6 +8,7 @@ use dockspace::{
     Axis, DockSide, DragHoverState, DropGuideButton, GuideClusterScope, LayoutDirection,
     LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner, SurfaceLayout,
 };
+use dockspace_chrome::{ContentSlotSpec, SolvedEdgeStrip, SolvedSlot, solve_content_slots};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
     Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
@@ -127,30 +128,16 @@ impl EguiDockWorkspace {
         if let Some(gap) = overlay.tab_gap
             && let Some(strip) = self.last_tab_strips.get(&(surface, gap.tabs_node))
             && let Some(preview_painter) = preview_painter.as_ref()
+            && let Some(caret) = strip.gap_bounds(gap.index, 6.0, 4.0)
         {
-            let next = strip.tabs.iter().find(|tab| tab.ordinal >= gap.index);
-            let last = strip.tabs.last();
-            let gap_x = match strip.direction {
-                LayoutDirection::Ltr => next
-                    .map(|tab| tab.full_bounds.x())
-                    .or_else(|| last.map(|tab| tab.full_bounds.max().x()))
-                    .unwrap_or(strip.viewport.x()),
-                LayoutDirection::Rtl => next
-                    .map(|tab| tab.full_bounds.max().x())
-                    .or_else(|| last.map(|tab| tab.full_bounds.x()))
-                    .unwrap_or(strip.viewport.max().x()),
-            };
-            let viewport = to_egui_rect(strip.viewport, avail);
+            let caret = to_egui_rect(caret, avail);
             preview_painter.rect_filled(
                 to_egui_rect(gap.header_bounds, avail),
                 CornerRadius::same(3),
                 style.theme.overlays.tab_header_wash,
             );
-            let inset = 3.0_f32.min(viewport.width() * 0.5);
-            let hat_x =
-                (avail.min.x + gap_x as f32).clamp(viewport.min.x + inset, viewport.max.x - inset);
-            let top = Pos2::new(hat_x, viewport.min.y + 4.0);
-            let bottom = Pos2::new(hat_x, viewport.max.y - 4.0);
+            let top = caret.center_top();
+            let bottom = caret.center_bottom();
             preview_painter.line_segment(
                 [top, bottom],
                 Stroke::new(2.0, style.theme.overlays.tab_caret),
@@ -167,6 +154,7 @@ impl EguiDockWorkspace {
             paint_float_preview(
                 &painter.with_clip_rect(to_egui_rect(solved.padded_bounds, avail)),
                 to_egui_rect(float_bounds, avail),
+                self.direction,
                 title,
                 style,
             );
@@ -175,20 +163,7 @@ impl EguiDockWorkspace {
         for cluster in &overlay.guide_clusters {
             let owner = cluster
                 .root
-                .and_then(|root| {
-                    solved
-                        .contained
-                        .iter()
-                        .find(|frame| frame.root == root)
-                        .map(|frame| SurfaceHitOwner::Floating(frame.id))
-                        .or_else(|| {
-                            solved
-                                .edge_docks
-                                .iter()
-                                .find(|dock| dock.root == root && dock.is_island())
-                                .map(|dock| SurfaceHitOwner::IslandEdge(dock.root))
-                        })
-                })
+                .and_then(|root| solved.owner_for_root(root))
                 .or(overlay.target_owner);
             let Some(guide_painter) = target_painter(owner) else {
                 continue;
@@ -320,6 +295,28 @@ impl EguiDockWorkspace {
     }
 }
 
+// Anchor paint to the full slot even when its clip is a sliver.
+pub(crate) fn paint_slot(
+    painter: &Painter,
+    slot: SolvedSlot,
+    origin: Rect,
+) -> Option<(Painter, Rect)> {
+    let clip = to_egui_rect(slot.visible_bounds?, origin).intersect(painter.clip_rect());
+    clip.is_positive().then(|| {
+        (
+            painter.with_clip_rect(clip),
+            to_egui_rect(slot.layout_bounds, origin),
+        )
+    })
+}
+
+pub(crate) fn label_anchor(rect: Rect, direction: LayoutDirection) -> (Pos2, Align2) {
+    match direction {
+        LayoutDirection::Ltr => (rect.left_center(), Align2::LEFT_CENTER),
+        LayoutDirection::Rtl => (rect.right_center(), Align2::RIGHT_CENTER),
+    }
+}
+
 pub(super) fn logical_bounds(rect: Rect) -> LogicalRect {
     LogicalRect::new(
         0.0,
@@ -397,12 +394,14 @@ pub(super) fn paint_divider(
 
 pub(super) fn paint_edge_strip(
     painter: &Painter,
-    rect: Rect,
-    side: DockSide,
+    avail: Rect,
+    strip: SolvedEdgeStrip,
     titles: &[String],
     hovered: bool,
     style: &EguiDockStyle,
 ) {
+    let side = strip.physical_side;
+    let rect = to_egui_rect(strip.bounds, avail);
     let background = if hovered {
         style.theme.drawers.strip_hover_bg
     } else {
@@ -420,21 +419,31 @@ pub(super) fn paint_edge_strip(
         Stroke::new(style.metrics.border_width, style.theme.drawers.strip_border),
     );
     let icon = ActionIcon::panel(side, true);
+    let rect = to_egui_rect(strip.content_bounds, avail);
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = &painter.with_clip_rect(rect);
     if matches!(side, DockSide::Top | DockSide::Bottom) {
-        let icon_center = Pos2::new((rect.min.x + 15.0).min(rect.center().x), rect.center().y);
-        paint_action_icon(
-            painter,
-            icon_center,
-            icon,
-            style.theme.drawers.strip_icon_ink,
+        let slots = solve_content_slots(
+            strip.content_bounds,
+            strip.content_bounds,
+            strip.direction,
+            ContentSlotSpec::default().with_leading(30.0, 0.0),
         );
-        painter.text(
-            Pos2::new(icon_center.x + 14.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            titles.join("  ·  "),
-            FontId::proportional(12.0),
-            style.theme.drawers.strip_ink,
-        );
+        if let Some((p, r)) = slots.leading.and_then(|s| paint_slot(painter, s, avail)) {
+            paint_action_icon(&p, r.center(), icon, style.theme.drawers.strip_icon_ink);
+        }
+        if let Some((p, r)) = paint_slot(painter, slots.text, avail) {
+            let (pos, align) = label_anchor(r, strip.direction);
+            p.text(
+                pos,
+                align,
+                titles.join("  ·  "),
+                FontId::proportional(12.0),
+                style.theme.drawers.strip_ink,
+            );
+        }
     } else {
         let icon_center = Pos2::new(rect.center().x, (rect.min.y + 15.0).min(rect.center().y));
         paint_action_icon(
@@ -506,7 +515,13 @@ pub(super) fn paint_floating_shadow(
     }
 }
 
-fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiDockStyle) {
+fn paint_float_preview(
+    painter: &Painter,
+    rect: Rect,
+    direction: LayoutDirection,
+    title: &str,
+    style: &EguiDockStyle,
+) {
     let radius = crate::ResolvedMetrics::radius(style.metrics.floating_radius, rect, 0.0);
     paint_floating_shadow(painter, rect, true, radius, style);
     painter.rect_filled(rect, radius, style.theme.overlays.floating_preview_fill);
@@ -529,33 +544,42 @@ fn paint_float_preview(painter: &Painter, rect: Rect, title: &str, style: &EguiD
             style.theme.overlays.floating_preview_border,
         ),
     );
-    let badge = Rect::from_center_size(
-        Pos2::new(title_rect.max.x - 29.0, title_rect.center().y),
-        Vec2::new(43.0, 17.0),
-    );
-    painter.with_clip_rect(title_rect).rect_filled(
-        badge,
-        CornerRadius::same(5),
-        style.theme.overlays.floating_preview_badge_bg,
-    );
-    painter.with_clip_rect(title_rect).text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        style.labels.float.as_str(),
-        FontId::proportional(11.0),
-        style.theme.overlays.floating_preview_badge_ink,
-    );
-    let label_clip = Rect::from_min_max(
-        title_rect.min,
-        Pos2::new(badge.min.x - 5.0, title_rect.max.y),
-    );
-    painter.with_clip_rect(label_clip).text(
-        Pos2::new(title_rect.min.x + 10.0, title_rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(13.0),
-        style.theme.overlays.floating_preview_title_ink,
-    );
+    let bounds = logical_bounds(title_rect);
+    let spec = ContentSlotSpec::default().with_padding(10.0, 12.5);
+    let spec = if bounds.width() >= 55.5 {
+        spec.with_trailing(43.0, 7.5)
+    } else {
+        spec
+    };
+    let slots = solve_content_slots(bounds, bounds, direction, spec);
+    if let Some((p, r)) = slots
+        .trailing
+        .and_then(|s| paint_slot(painter, s, title_rect))
+    {
+        let badge = Rect::from_center_size(r.center(), Vec2::new(r.width(), 17.0));
+        p.rect_filled(
+            badge,
+            CornerRadius::same(5),
+            style.theme.overlays.floating_preview_badge_bg,
+        );
+        p.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            style.labels.float.as_str(),
+            FontId::proportional(11.0),
+            style.theme.overlays.floating_preview_badge_ink,
+        );
+    }
+    if let Some((p, r)) = paint_slot(painter, slots.text, title_rect) {
+        let (pos, align) = label_anchor(r, direction);
+        p.text(
+            pos,
+            align,
+            title,
+            FontId::proportional(13.0),
+            style.theme.overlays.floating_preview_title_ink,
+        );
+    }
     painter.rect_stroke(
         rect,
         radius,

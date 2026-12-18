@@ -15,7 +15,7 @@ use dockspace::{
     Axis, DockSide, FloatingId, NodeId, SolvedEdgeDock, SolvedJunction, SolvedSplitter, SolvedTree,
     SplitterAdjustment, SurfaceId, SurfaceLayout,
 };
-use dockspace_chrome::HeaderActionId;
+use dockspace_chrome::{HeaderActionId, SolvedEdgeStrip};
 use egui::{
     Align2, Context, CornerRadius, CursorIcon, FontId, Id, Layout, PointerButton, Rect, Role,
     Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -273,26 +273,10 @@ impl EguiDockWorkspace {
                 && allows_workspace_interaction(&pane_ui)
                 && self.owns_keyboard(surface, ui.ctx())
             {
-                let occluded = self.last_layouts.get(&surface).is_some_and(|layout| {
-                    let owner =
-                        if let Some(fl) = layout.contained.iter().find(|fl| fl.root == pane.root) {
-                            dockspace::SurfaceHitOwner::Floating(fl.id)
-                        } else if let Some(dock) =
-                            layout.edge_docks.iter().find(|d| d.root == pane.root)
-                        {
-                            if !dock.open || dock.auto_collapsed {
-                                return true;
-                            }
-                            if dock.is_island() {
-                                dockspace::SurfaceHitOwner::IslandEdge(dock.root)
-                            } else {
-                                dockspace::SurfaceHitOwner::DockedEdge(dock.root)
-                            }
-                        } else {
-                            dockspace::SurfaceHitOwner::Main
-                        };
-                    layout.is_rect_fully_occluded_by_upper_layers(pane.clip_bounds, owner)
-                });
+                let occluded = self
+                    .last_layouts
+                    .get(&surface)
+                    .is_some_and(|layout| !layout.is_pane_content_visible(pane.item));
                 self.pending_focus_items.remove(&surface);
                 if !occluded {
                     viewer.on_focus(&mut pane_ui, pane.item);
@@ -387,14 +371,33 @@ impl EguiDockWorkspace {
 
     // Closed strips and headerless trees have no panel menu. Keep a compact
     // mode button at the outer end, away from the inner resize boundary.
+    fn collapsed_strip(&self, dock: &SolvedEdgeDock) -> Option<SolvedEdgeStrip> {
+        let bounds = dock.collapsed_strip_bounds?;
+        let extent = bounds.width().min(bounds.height()).min(26.0);
+        Some(SolvedEdgeStrip::solve(
+            bounds,
+            dock.physical_side,
+            self.direction,
+            dock.allow_mode_change,
+            extent,
+            2.0,
+        ))
+    }
+
     pub(super) fn drawer_toggle_rect(
         &self,
         surface: SurfaceId,
         dock: &SolvedEdgeDock,
         avail: Rect,
     ) -> Option<Rect> {
+        if !dock.open {
+            let mode = to_egui_rect(self.collapsed_strip(dock)?.mode_bounds?, avail);
+            return Some(Rect::from_center_size(
+                mode.center(),
+                Vec2::splat(mode.size().min_elem().min(20.0)),
+            ));
+        }
         if !dock.allow_mode_change
-            || (!dock.open && dock.collapsed_strip_bounds.is_none())
             || dock.tree.iter().flat_map(|tree| &tree.tabs).any(|tabs| {
                 self.last_tab_strips
                     .get(&(surface, tabs.node))
@@ -414,6 +417,12 @@ impl EguiDockWorkspace {
         let inset = Vec2::splat(size * 0.5);
         let center = match dock.physical_side {
             DockSide::Left => bounds.left_bottom() + egui::vec2(inset.x, -inset.y),
+            DockSide::Top if self.direction == dockspace::LayoutDirection::Rtl => {
+                bounds.left_top() + inset
+            }
+            DockSide::Bottom if self.direction == dockspace::LayoutDirection::Rtl => {
+                bounds.left_bottom() + egui::vec2(inset.x, -inset.y)
+            }
             DockSide::Top => bounds.right_top() + egui::vec2(-inset.x, inset.y),
             _ => bounds.right_bottom() - inset,
         };
@@ -546,14 +555,21 @@ impl EguiDockWorkspace {
                     }
                 }
             }
-        } else if let Some(strip_logical) = dock.collapsed_strip_bounds {
-            let r = to_egui_rect(strip_logical, avail);
+        } else if let Some(strip) = self.collapsed_strip(dock) {
+            let r = to_egui_rect(strip.bounds, avail);
+            let interactive = dock.can_expand()
+                && !self.dockspace.policy().locked
+                && !occluded
+                && !self.gesture.blocks_widgets();
             let response = ui.interact(
-                r,
+                to_egui_rect(strip.expand_bounds, avail),
                 self.widget_id(("edge_strip", surface, dock.side, dock.mode)),
-                Sense::click(),
+                if interactive {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
             );
-            let interactive = !occluded && !self.gesture.blocks_widgets();
             let hovered = interactive && response.hovered();
             let titles: Vec<_> = self
                 .dockspace
@@ -573,19 +589,12 @@ impl EguiDockWorkspace {
             response.widget_info(|| {
                 WidgetInfo::labeled(
                     Role::Button,
-                    interactive && !dock.auto_collapsed,
+                    interactive,
                     style.labels.expand_drawer.as_str(),
                 )
             });
-            paint_edge_strip(
-                &ui.painter_at(r),
-                r,
-                dock.physical_side,
-                &titles,
-                hovered,
-                style,
-            );
-            if hovered {
+            paint_edge_strip(&ui.painter_at(r), avail, strip, &titles, hovered, style);
+            if hovered || (!occluded && dock.auto_collapsed && response.hovered()) {
                 let tip = if dock.auto_collapsed {
                     style.labels.temporarily_collapsed.clone()
                 } else if titles.is_empty() {
@@ -593,12 +602,12 @@ impl EguiDockWorkspace {
                 } else {
                     format!("{}\n{}", style.labels.expand_drawer, titles.join("\n"))
                 };
-                let _ = response
-                    .clone()
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(tip);
+                if interactive {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let _ = response.clone().on_hover_text(tip);
             }
-            if interactive && !dock.auto_collapsed && response.clicked() {
+            if interactive && response.clicked() {
                 let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
                 self.drain_core_outputs();
             }

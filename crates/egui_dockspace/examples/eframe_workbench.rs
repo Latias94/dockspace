@@ -10,6 +10,7 @@
 //! - `--exit-after-ms <ms>`
 //! - `--screenshot <path.png>` (captures the rendered viewport to PNG and exits cleanly)
 //! - `--demo-drag`, `--demo-float-preview`, `--demo-context-menu` (script a pointer interaction)
+//! - `--rtl` (mirror docking chrome)
 //! - `--islands` (start with spaced cards and overlay drawers)
 //! - `--demo-collapsed` (start with the left and bottom drawers collapsed)
 
@@ -54,6 +55,7 @@ const ITEM_OUTPUT: ItemId = ItemId::const_new::<16>();
 const ITEM_PALETTE: ItemId = ItemId::const_new::<17>();
 
 struct CliOptions {
+    rtl: bool,
     light_theme: bool,
     central_anchor: bool,
     empty_central: bool,
@@ -74,6 +76,7 @@ enum DemoScene {
 impl CliOptions {
     fn parse() -> Self {
         let mut opts = Self {
+            rtl: false,
             light_theme: false,
             central_anchor: true,
             empty_central: false,
@@ -111,6 +114,7 @@ impl CliOptions {
                 "--demo-drag" => opts.scene = Some(DemoScene::Drag),
                 "--demo-float-preview" => opts.scene = Some(DemoScene::FloatPreview),
                 "--demo-context-menu" => opts.scene = Some(DemoScene::ContextMenu),
+                "--rtl" => opts.rtl = true,
                 "--islands" => opts.islands = true,
                 "--demo-collapsed" => opts.collapsed = true,
                 _ => {}
@@ -207,7 +211,7 @@ impl WorkbenchViewer {
                 "// - Use Panel Actions on a tab to pop out to a native OS viewport\n",
                 "// - Double-click any splitter to equalize weights\n",
                 "fn main() {\n",
-                "    println!(\"dockspace + egui 0.38.0\");\n",
+                "    println!(\"dockspace + egui 0.38.1\");\n",
                 "}\n",
             )
             .to_owned(),
@@ -229,7 +233,7 @@ impl WorkbenchViewer {
             palette_filter: String::new(),
             command_log: vec![
                 "[info] dockspace initialized (Schema v4 flat arena)".to_owned(),
-                "[info] egui 0.38.0 / eframe 0.38.0 desktop mode".to_owned(),
+                "[info] egui 0.38.1 / eframe 0.38.1 desktop mode".to_owned(),
             ],
             docking_with_shift: false,
         }
@@ -608,6 +612,9 @@ impl WorkbenchApp {
             policy,
         )
         .expect("workspace");
+        if opts.rtl {
+            workspace.set_direction(LayoutDirection::Rtl);
+        }
         configure_chrome(&mut workspace);
         set_layout_preset(&mut workspace, opts.islands);
         workspace.set_pop_out_close_behavior(PopOutCloseBehavior::CloseWithMain);
@@ -656,7 +663,7 @@ impl WorkbenchApp {
         let loc = self.workspace.dockspace().item_location(ITEM_MAIN_RS)?;
         let node = loc.node;
         let layout = self.workspace.last_layout(MAIN_SURFACE)?;
-        let tabs = layout.all_tabs().find(|tabs| tabs.node == node)?;
+        let tabs = layout.tabs(node)?;
         let to_screen =
             |point: LogicalPoint| self.dock_origin + Vec2::new(point.x() as f32, point.y() as f32);
         if self.frames == 2 || scene == DemoScene::ContextMenu {
@@ -665,7 +672,7 @@ impl WorkbenchApp {
                 .tabs
                 .iter()
                 .find(|tab| tab.key == TabKey::Item(ITEM_MAIN_RS))?;
-            return Some(to_screen(source.text_bounds.center()));
+            return Some(to_screen(source.text_bounds().center()));
         }
         if scene == DemoScene::Drag
             && self.frames >= 4
@@ -688,7 +695,13 @@ impl WorkbenchApp {
         }
         let body = tabs.content_bounds;
         LogicalPoint::new(
-            body.x() + body.width() * 0.18,
+            body.x()
+                + body.width()
+                    * if self.workspace.direction() == LayoutDirection::Rtl {
+                        0.82
+                    } else {
+                        0.18
+                    },
             body.y() + body.height() * 0.36,
         )
         .ok()

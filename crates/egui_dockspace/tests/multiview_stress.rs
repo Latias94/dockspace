@@ -1019,7 +1019,7 @@ fn clicking_a_stationary_close_button_after_the_tab_body_closes_the_tab() {
         h.idle();
         let node = h.node(A);
         let close = rect(
-            h.strip(surface, node).tabs[0].close_bounds.unwrap(),
+            h.strip(surface, node).tabs[0].close_bounds().unwrap(),
             h.origin,
         );
         let edge = if direction == LayoutDirection::Ltr {
@@ -1630,8 +1630,7 @@ fn three_contained_floats_choose_the_frontmost_target_and_keep_inner_splitters_l
     h.idle();
     let root = |h: &Harness, item| h.ws.dockspace().item_location(item).unwrap().root;
 
-    // A main-root compass can extend under the top two floats. Enter the region where an
-    // underlying guide was painted and verify the pointer resolves the visible floating root.
+    // The covered central guide must be culled, and its location belongs to the upper float.
     h.grab(surface, h.item_tab(B));
     let uncovered = pos2(1006.0, 691.0);
     h.move_pointer(surface, uncovered);
@@ -1642,21 +1641,23 @@ fn three_contained_floats_choose_the_frontmost_target_and_keep_inner_splitters_l
             .iter()
             .any(|c| c.root == Some(MAIN_ROOT))
     );
-    let covered_guide = overlay
-        .guide_clusters
-        .iter()
-        .filter(|c| c.root == Some(MAIN_ROOT))
-        .flat_map(|c| &c.buttons)
-        .map(|b| b.bounds.center())
-        .find(|&point| {
-            h.layout(surface)
-                .contained
-                .last()
-                .unwrap()
-                .content_bounds
-                .contains(point)
-        })
-        .expect("fixture must cover an underlying guide with the upper float");
+    let covered_guide = h.layout(surface).main_bounds.center();
+    assert!(
+        h.layout(surface)
+            .contained
+            .last()
+            .unwrap()
+            .content_bounds
+            .contains(covered_guide)
+    );
+    assert!(
+        !overlay
+            .guide_clusters
+            .iter()
+            .filter(|c| c.root == Some(MAIN_ROOT))
+            .flat_map(|c| &c.buttons)
+            .any(|b| b.bounds.contains(covered_guide))
+    );
     let at = h.origin + vec2(covered_guide.x() as f32, covered_guide.y() as f32);
     h.move_pointer(surface, at);
     let overlay = h.layout(surface).overlay.as_ref().unwrap();
@@ -1666,7 +1667,10 @@ fn three_contained_floats_choose_the_frontmost_target_and_keep_inner_splitters_l
             .iter()
             .any(|c| c.root == Some(MAIN_ROOT))
     );
-    assert_eq!(overlay.target_floating, Some(FloatingId::const_new::<3>()));
+    assert_eq!(
+        overlay.target_floating(),
+        Some(FloatingId::const_new::<3>())
+    );
     h.release(surface, at);
     assert_eq!(root(&h, B), root(&h, MEMORY));
 

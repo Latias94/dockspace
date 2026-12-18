@@ -8,17 +8,19 @@ use super::paint::{
     ACTION_BUTTON_WIDTH, ActionIcon, action_button, paint_floating_shadow,
     press_or_keyboard_button, to_egui_rect, to_local_point, top_corners,
 };
+use super::paint::{label_anchor, paint_slot};
 use super::surface::{PresentedPress, ViewerMetrics};
 use super::tab_bar::TabBar;
 use crate::multiview::invalidate_monitor_cache;
 use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
 use dockspace::{
-    CloseScope, DockSide, DragSource, FloatingId, LayoutDirection, LogicalPoint, NodeId,
+    CloseScope, DockSide, DragSource, FloatingId, FloatingTitleTarget, LogicalPoint, NodeId,
     ResizeEdge, SolvedFloating, SurfaceId, SurfaceLayout, TabKey,
 };
+use dockspace_chrome::{ContentSlotSpec, HeaderActionId, HeaderActionSlot, SolvedHeader};
 use egui::{
-    Align2, Context, CursorIcon, FontId, LayerId, Order, PointerButton, Pos2, Rect, Sense, Stroke,
+    Align2, Context, CursorIcon, FontId, LayerId, Order, PointerButton, Rect, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2,
 };
 use std::collections::BTreeMap;
@@ -189,14 +191,13 @@ impl EguiDockWorkspace {
         let can_dock_back = self.dockspace.can_drag(source).is_ok();
         let can_pop_out = self.can_pop_out_from(surface, source);
         let can_close = self.can_close_scope(CloseScope::Root(fl.root), viewer);
-        let title_target = match fl.tree.tabs.as_slice() {
-            [tabs] if tabs.header_bounds.is_none() => tabs.selected.map(|key| (tabs.node, key)),
-            [] => match fl.tree.panes.as_slice() {
-                [pane] => Some((pane.node, TabKey::Item(pane.item))),
-                _ => None,
-            },
-            _ => None,
-        };
+        let title_target = fl.title_target().and_then(|target| match target {
+            FloatingTitleTarget::Tab { tabs, key } => Some((tabs, key)),
+            FloatingTitleTarget::Pane(item) => self
+                .dockspace
+                .item_location(item)
+                .map(|p| (p.node, TabKey::Item(item))),
+        });
         let menu_target = title_target.or_else(|| {
             fl.tree
                 .tabs
@@ -209,36 +210,56 @@ impl EguiDockWorkspace {
                         .map(|pane| (pane.node, TabKey::Item(pane.item)))
                 })
         });
-        let visible_title = title_rect.intersect(clip);
-        let visible_width = if visible_title.is_positive() {
-            visible_title.width()
-        } else {
-            0.0
-        };
-        let min_grip = 24.0_f32.min(visible_width * 0.5);
-        let menu_width = if menu_target.is_some() && visible_width >= 28.0 {
-            ACTION_BUTTON_WIDTH.min(visible_width - min_grip)
-        } else {
-            0.0
-        };
-        let mut inline = [can_dock_back, can_pop_out, can_close];
-        let inline_width = |buttons: &[bool; 3]| {
-            buttons.iter().filter(|&&enabled| enabled).count() as f32 * ACTION_BUTTON_WIDTH
-        };
-        if inline_width(&inline) + menu_width + min_grip > visible_width {
-            inline.fill(false);
-        }
-        let buttons_w = inline_width(&inline) + menu_width;
-        let drag_rect = match self.direction {
-            LayoutDirection::Ltr => Rect::from_min_max(
-                visible_title.min,
-                Pos2::new(visible_title.max.x - buttons_w, visible_title.max.y),
-            ),
-            LayoutDirection::Rtl => Rect::from_min_max(
-                Pos2::new(visible_title.min.x + buttons_w, visible_title.min.y),
-                visible_title.max,
-            ),
-        };
+        let header = fl.visible_title_bounds().and_then(|bounds| {
+            let visible = to_egui_rect(bounds, avail).intersect(clip);
+            if !visible.is_positive() {
+                return None;
+            }
+            let bounds = dockspace::LogicalRect::from_min_max(
+                to_local_point(visible.min, avail),
+                to_local_point(visible.max, avail),
+            )
+            .ok()?;
+            let grip = 24.0_f64.min(bounds.width() * 0.5);
+            let width = f64::from(ACTION_BUTTON_WIDTH);
+            let actions = [
+                HeaderActionSlot::new(
+                    HeaderActionId::DockBack,
+                    if can_dock_back { width } else { 0.0 },
+                    2,
+                ),
+                HeaderActionSlot::new(
+                    HeaderActionId::PopOut,
+                    if can_pop_out { width } else { 0.0 },
+                    1,
+                ),
+                HeaderActionSlot::new(
+                    HeaderActionId::PaneMenu,
+                    if menu_target.is_some() {
+                        width.min(bounds.width() - grip)
+                    } else {
+                        0.0
+                    },
+                    4,
+                ),
+                HeaderActionSlot::new(
+                    HeaderActionId::Close,
+                    if can_close { width } else { 0.0 },
+                    3,
+                ),
+            ];
+            Some(SolvedHeader::solve(
+                bounds,
+                self.direction,
+                0.0,
+                grip,
+                &[],
+                &actions,
+            ))
+        });
+        let drag_rect = header
+            .as_ref()
+            .map_or(Rect::NOTHING, |h| to_egui_rect(h.content_bounds, avail));
         let floating_id = self.widget_id(("float", surface, fl.id));
         if drag_rect.is_positive()
             && !occluded
@@ -334,58 +355,48 @@ impl EguiDockWorkspace {
             )),
             title_bg,
         );
-        if drag_rect.is_positive() {
-            let title_painter = fl_ui.painter_at(drag_rect);
+        if let Some(header) = &header {
             let dirty = title_target.is_some_and(|(_, key)| self.tab_is_dirty(key, viewer));
-            let (mut text_x, alignment, advance) = match self.direction {
-                LayoutDirection::Ltr => (drag_rect.min.x + 10.0, Align2::LEFT_CENTER, 1.0),
-                LayoutDirection::Rtl => (drag_rect.max.x - 10.0, Align2::RIGHT_CENTER, -1.0),
-            };
-            if dirty && drag_rect.width() >= 17.0 {
-                title_painter.circle_filled(
-                    Pos2::new(text_x + 3.0 * advance, drag_rect.center().y),
-                    3.2,
-                    style.theme.tabs.dirty_dot,
-                );
-                text_x += 13.0 * advance;
-            }
-            title_painter.text(
-                Pos2::new(text_x, drag_rect.center().y),
-                alignment,
-                &title,
-                FontId::proportional(13.0),
-                if fl.is_frontmost {
-                    style.theme.floating.title_ink_frontmost
-                } else {
-                    style.theme.floating.title_ink_inactive
-                },
+            let slots = header.content_slots(
+                header.bounds,
+                ContentSlotSpec::default()
+                    .with_padding(10.0, 0.0)
+                    .with_leading(if dirty { 7.0 } else { 0.0 }, 6.0),
             );
+            if let Some((p, r)) = slots
+                .leading
+                .and_then(|s| paint_slot(fl_ui.painter(), s, avail))
+            {
+                p.circle_filled(r.center(), 3.2, style.theme.tabs.dirty_dot);
+            }
+            if let Some((p, r)) = paint_slot(fl_ui.painter(), slots.text, avail) {
+                let (pos, align) = label_anchor(r, self.direction);
+                p.text(
+                    pos,
+                    align,
+                    &title,
+                    FontId::proportional(13.0),
+                    if fl.is_frontmost {
+                        style.theme.floating.title_ink_frontmost
+                    } else {
+                        style.theme.floating.title_ink_inactive
+                    },
+                );
+            }
         }
 
         let interactive =
             !occluded && allows_workspace_interaction(&fl_ui) && !self.gesture.blocks_widgets();
-        let mut bx = match self.direction {
-            LayoutDirection::Ltr => drag_rect.max.x,
-            LayoutDirection::Rtl => drag_rect.min.x,
+        let button = |id| {
+            header
+                .as_ref()?
+                .action_bounds(id)
+                .map(|r| to_egui_rect(r, avail))
         };
-        let direction = self.direction;
-        let mut next_button_rect = |width| {
-            let next = match direction {
-                LayoutDirection::Ltr => bx + width,
-                LayoutDirection::Rtl => bx - width,
-            };
-            let rect = Rect::from_min_max(
-                Pos2::new(bx.min(next), visible_title.min.y),
-                Pos2::new(bx.max(next), visible_title.max.y),
-            );
-            bx = next;
-            rect
-        };
-
-        if inline[0]
+        if let Some(rect) = button(HeaderActionId::DockBack)
             && action_button(
                 &fl_ui,
-                next_button_rect(ACTION_BUTTON_WIDTH),
+                rect,
                 floating_id,
                 ActionIcon::DockBack,
                 style.labels.dock_back_tooltip.as_str(),
@@ -397,10 +408,10 @@ impl EguiDockWorkspace {
             self.drain_core_outputs();
             return;
         }
-        if inline[1]
+        if let Some(rect) = button(HeaderActionId::PopOut)
             && action_button(
                 &fl_ui,
-                next_button_rect(ACTION_BUTTON_WIDTH),
+                rect,
                 floating_id,
                 ActionIcon::PopOut,
                 style.labels.pop_out_tooltip.as_str(),
@@ -412,11 +423,9 @@ impl EguiDockWorkspace {
             self.drain_core_outputs();
             return;
         }
-        if menu_width > 0.0
+        if let Some(rect) = button(HeaderActionId::PaneMenu)
             && let Some((node, key)) = menu_target
-        {
-            let rect = next_button_rect(menu_width);
-            if press_or_keyboard_button(
+            && press_or_keyboard_button(
                 &fl_ui,
                 rect,
                 floating_id,
@@ -425,14 +434,14 @@ impl EguiDockWorkspace {
                 interactive,
                 None,
                 style,
-            ) {
-                self.toggle_panel_actions(surface, node, key, Some(fl.id), rect, ui.ctx());
-            }
+            )
+        {
+            self.toggle_panel_actions(surface, node, key, Some(fl.id), rect, ui.ctx());
         }
-        if inline[2]
+        if let Some(rect) = button(HeaderActionId::Close)
             && action_button(
                 &fl_ui,
-                next_button_rect(ACTION_BUTTON_WIDTH),
+                rect,
                 floating_id,
                 ActionIcon::Close,
                 style.labels.close_floating.as_str(),
@@ -496,6 +505,9 @@ impl EguiDockWorkspace {
                 {
                     let origin = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
                     let start_local = to_local_point(origin, avail);
+                    if fl.resize_edge_at(start_local) != Some(slot.edge) {
+                        continue;
+                    }
                     let cur_local = to_local_point(pos, avail);
                     if self
                         .dockspace
