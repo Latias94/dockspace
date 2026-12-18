@@ -53,6 +53,8 @@ use header::{HeaderBand, horizontal_slice};
 
 /// Sizing parameters for solving a horizontal tab strip inside a container's `header_bounds`.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct TabStripConfig {
     /// Minimum width allocated to each tab in logical points.
     pub min_tab_width: f64,
@@ -1147,6 +1149,37 @@ mod tests {
         assert!(
             first.text_bounds.x() >= strip.viewport.x() - 1e-6,
             "text_bounds must remain clamped to viewport"
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn tab_strip_config_serde_roundtrip_and_partial_defaults() {
+        let custom = TabStripConfig {
+            min_tab_width: 64.0,
+            max_tab_width: 180.0,
+            tab_horizontal_padding: 16.0,
+            close_button_extent: 20.0,
+            reserve_close_slot: false,
+            overflow_button_extent: 22.0,
+            spacing: 4.0,
+            action_spacing: 3.0,
+        };
+        let json = serde_json::to_string(&custom).expect("serialize TabStripConfig");
+        let parsed: TabStripConfig =
+            serde_json::from_str(&json).expect("deserialize TabStripConfig");
+        assert_eq!(parsed, custom);
+
+        let partial: TabStripConfig =
+            serde_json::from_str(r#"{"min_tab_width": 96.0, "reserve_close_slot": false}"#)
+                .expect("deserialize partial TabStripConfig");
+        assert_eq!(
+            partial,
+            TabStripConfig {
+                min_tab_width: 96.0,
+                reserve_close_slot: false,
+                ..TabStripConfig::default()
+            }
         );
     }
 }

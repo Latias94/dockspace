@@ -1663,6 +1663,7 @@ pub(crate) fn compute_floating_resized_bounds(
     dy: f64,
     surface_bounds: Option<LogicalRect>,
     config: &LayoutConfig,
+    title_height: f64,
 ) -> Result<LogicalRect, DockError> {
     let min_w = config.minimum_floating_size.width();
     let min_h = config.minimum_floating_size.height();
@@ -1684,7 +1685,12 @@ pub(crate) fn compute_floating_resized_bounds(
         y1 = (y1 + dy).max(y0 + min_h);
     }
     let resized = LogicalRect::new(x0, y0, (x1 - x0).max(min_w), (y1 - y0).max(min_h))?;
-    let clamped = crate::interaction::clamp_floating_bounds(resized, surface_bounds, config)?;
+    let clamped = crate::interaction::clamp_floating_bounds_with_title_height(
+        resized,
+        surface_bounds,
+        config,
+        title_height,
+    )?;
     if edge.affects_top() {
         // Keep the bottom edge pinned when the title bar hits a surface boundary.
         let bottom = y1.max(clamped.y() + min_h);

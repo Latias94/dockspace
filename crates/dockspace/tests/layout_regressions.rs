@@ -836,3 +836,65 @@ fn drawer_animation_keeps_the_solved_auto_grid_shape_during_reflow() {
     }
     assert_eq!(frame(&mut ds, 5000), target);
 }
+
+#[test]
+fn custom_floating_title_height_clamps_solve_drag_and_set_bounds_consistently() {
+    struct TallTitleMetrics(f64);
+    impl LayoutMetrics for TallTitleMetrics {
+        fn floating_title_height(
+            &self,
+            _query: FloatingChromeQuery<'_>,
+            _config: &LayoutConfig,
+        ) -> f64 {
+            self.0
+        }
+    }
+
+    let surface = rect(800.0, 500.0);
+    let mut ds = Dockspace::from_layout(DockLayout::single(pane(1)), DockPolicy::new()).unwrap();
+    let fl = ds
+        .add_floating_item(
+            item(2),
+            MAIN_SURFACE,
+            LogicalRect::new(100.0, 100.0, 260.0, 180.0).unwrap(),
+            Some("Tall".into()),
+        )
+        .unwrap();
+    let metrics = TallTitleMetrics(56.0);
+    let border = ds.config().floating_border_width;
+    let expected_max_y = surface.max().y() - border - 56.0;
+
+    let first = ds
+        .solve_frame(MAIN_SURFACE, surface, LayoutDirection::Ltr, &metrics)
+        .unwrap();
+    assert_eq!(first.contained[0].title_bounds.height(), 56.0);
+
+    // Dragging downward far past the bottom must keep the full 56px title bar reachable.
+    ds.begin_floating_move(MAIN_SURFACE, fl, LogicalPoint::new(150.0, 120.0).unwrap())
+        .unwrap();
+    ds.update_resize(LogicalPoint::new(150.0, 900.0).unwrap(), &metrics)
+        .unwrap();
+    ds.commit_resize().unwrap();
+    let after_move = ds.floating_bounds(MAIN_SURFACE, fl).unwrap();
+    close_to(after_move.y(), expected_max_y);
+
+    // Solving the frame preserves that exact y without drifting back to config's 30px default.
+    let solved = ds
+        .solve_frame(MAIN_SURFACE, surface, LayoutDirection::Ltr, &metrics)
+        .unwrap();
+    close_to(solved.contained[0].outer_bounds.y(), expected_max_y);
+    close_to(
+        solved.contained[0].title_bounds.max().y(),
+        surface.max().y(),
+    );
+
+    // Direct set_floating_bounds uses the cached 56px title height too.
+    ds.set_floating_bounds(
+        MAIN_SURFACE,
+        fl,
+        LogicalRect::new(100.0, 900.0, 260.0, 180.0).unwrap(),
+    )
+    .unwrap();
+    let after_set = ds.floating_bounds(MAIN_SURFACE, fl).unwrap();
+    close_to(after_set.y(), expected_max_y);
+}

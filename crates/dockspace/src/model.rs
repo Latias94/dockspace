@@ -598,6 +598,17 @@ impl FloatingRebaseMode {
         new: LogicalRect,
         config: &crate::LayoutConfig,
     ) -> Result<LogicalRect, DockError> {
+        self.project_with_title_height(frame, old, new, config, config.floating_title_height)
+    }
+
+    pub(crate) fn project_with_title_height(
+        self,
+        frame: LogicalRect,
+        old: LogicalRect,
+        new: LogicalRect,
+        config: &crate::LayoutConfig,
+        title_height: f64,
+    ) -> Result<LogicalRect, DockError> {
         let old = old.inset(config.surface_padding)?;
         let new = new.inset(config.surface_padding)?;
         let position = |axis: Axis, value: f64, start: f64, end: f64| {
@@ -620,7 +631,12 @@ impl FloatingRebaseMode {
             frame.width(),
             frame.height(),
         )?;
-        crate::interaction::constrain_floating_position(projected, Some(new), config)
+        crate::interaction::constrain_floating_position_with_title_height(
+            projected,
+            Some(new),
+            config,
+            title_height,
+        )
     }
 }
 

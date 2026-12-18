@@ -16,11 +16,17 @@ categories = ["gui"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 dockspace = { workspace = true, default-features = false }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

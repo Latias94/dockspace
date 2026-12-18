@@ -7,7 +7,7 @@ Dockspace lives in a Rust 2024 root workspace (`rust-version = "1.88"` for core/
 | Crate | Path | Safety & Dependency Boundary | Role |
 | --- | --- | --- | --- |
 | `dockspace` | `crates/dockspace` | `#![forbid(unsafe_code)]`; only `thiserror` (+ optional `serde`/`serde_json`) | Renderer-neutral layout solver, gesture engine, policy/close plans, analytic `motion`, Schema v4 flat-arena `serde` persistence, and `multiview` protocol |
-| `dockspace_chrome` | `crates/dockspace_chrome` | `#![forbid(unsafe_code)]`; only `dockspace` | Pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver |
+| `dockspace_chrome` | `crates/dockspace_chrome` | `#![forbid(unsafe_code)]`; only `dockspace` (+ optional `serde`) | Pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu (`SolvedPopupMenu`) solver |
 | `dockspace_os` | `crates/dockspace_os` | Isolated FFI leaf (`unsafe_code = "warn"`, every `unsafe` block justified with `// SAFETY:` and lifetime-bound `WindowHandle<'_>`) | Minimal OS desktop cursor, monitor DPI, Z-order hit-test, dark titlebar sync, and passthrough window control (`Win32`, `AppKit`, optional `X11`) |
 | `gpui_dockspace` | `crates/gpui_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `dockspace_chrome`, `gpui 0.3`, optional `dockspace_os` / `serde` | Official standalone `gpui 0.3` adapter with vector icons, `DefaultGpuiDockSkin`, and native multi-window pop-outs |
 | `egui_dockspace` | `crates/egui_dockspace` | `#![forbid(unsafe_code)]`; `dockspace`, `dockspace_chrome`, `egui`, optional `eframe` / `dockspace_os` / `raw-window-handle` | Official `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + `show_viewport_immediate` pop-outs + opt-in `NativeViewportHandles` live tear-off) |

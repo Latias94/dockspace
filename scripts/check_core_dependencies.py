@@ -14,17 +14,26 @@ ALLOWED_PACKAGES = frozenset({
     "serde_json", "proc-macro2", "quote", "syn", "unicode-ident", "itoa", "memchr",
     "ryu", "zmij",
 })
+CHROME_ALLOWED_PACKAGES = frozenset({
+    "dockspace_chrome", "dockspace", "thiserror", "thiserror-impl",
+    "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
+})
 
 
-def graph_error(output: str) -> Optional[str]:
+def graph_error(
+    output: str,
+    *,
+    root_package: str = "dockspace",
+    allowed: frozenset[str] = ALLOWED_PACKAGES,
+) -> Optional[str]:
     packages = {line.split()[0] for line in output.splitlines() if line.strip()}
     if not packages:
         return "cargo tree returned an empty graph"
-    unexpected = packages - ALLOWED_PACKAGES
+    unexpected = packages - allowed
     if unexpected:
-        return "unexpected core dependencies: " + ", ".join(sorted(unexpected))
-    if "dockspace" not in packages:
-        return "cargo tree did not include dockspace"
+        return f"unexpected {root_package} dependencies: " + ", ".join(sorted(unexpected))
+    if root_package not in packages:
+        return f"cargo tree did not include {root_package}"
     return None
 
 
@@ -34,10 +43,13 @@ def cargo_output(*args: str) -> str:
     ).stdout
 
 
-def check_dependencies() -> int:
-    metadata = json.loads(cargo_output("metadata", "--format-version", "1", "--no-deps", "--locked"))
-    core = next(package for package in metadata["packages"] if package["name"] == "dockspace")
-    features = sorted(core["features"])
+def check_package_dependencies(
+    metadata: dict,
+    package_name: str,
+    allowed: frozenset[str],
+) -> int:
+    pkg = next(package for package in metadata["packages"] if package["name"] == package_name)
+    features = sorted(pkg["features"])
     for count in range(len(features) + 1):
         for enabled in combinations(features, count):
             # Cargo exposes `default` as a feature too, so this also visits the default graph.
@@ -45,16 +57,29 @@ def check_dependencies() -> int:
             if enabled:
                 flags.extend(["--features", ",".join(enabled)])
             output = cargo_output(
-                "tree", "--package", "dockspace", "--target", "all", "--edges", "normal,build",
+                "tree", "--package", package_name, "--target", "all", "--edges", "normal,build",
                 "--prefix", "none", "--format", "{p}", "--locked", *flags,
             )
-            error = graph_error(output)
+            error = graph_error(output, root_package=package_name, allowed=allowed)
             if error:
                 feature_names = ", ".join(enabled) or "no features"
-                print(f"Core dependency check failed ({feature_names}): {error}", file=sys.stderr)
+                print(
+                    f"{package_name} dependency check failed ({feature_names}): {error}",
+                    file=sys.stderr,
+                )
                 return 1
-    print(f"Core dependency boundary passed (normal/build, {2 ** len(features)} feature sets, all targets).")
+    print(
+        f"{package_name} dependency boundary passed "
+        f"(normal/build, {2 ** len(features)} feature sets, all targets)."
+    )
     return 0
+
+
+def check_dependencies() -> int:
+    metadata = json.loads(cargo_output("metadata", "--format-version", "1", "--no-deps", "--locked"))
+    if check_package_dependencies(metadata, "dockspace", ALLOWED_PACKAGES) != 0:
+        return 1
+    return check_package_dependencies(metadata, "dockspace_chrome", CHROME_ALLOWED_PACKAGES)
 
 
 def self_test() -> int:

@@ -9,7 +9,7 @@ use crate::geometry::{Axis, DockSide, DropZone, LogicalRect, PhysicalRect};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::interaction::{
     ActiveDrag, DragSource, can_float_source, can_split_root, clamp_floating_bounds,
-    constrain_floating_position,
+    clamp_floating_bounds_with_title_height, constrain_floating_position_with_title_height,
 };
 use crate::model::{DockNode, SurfaceKind, ViewportPlacement};
 use crate::resize::{ActiveResize, ActiveResizeTarget};
@@ -200,7 +200,7 @@ impl Dockspace {
         if !target.contained.iter().any(|frame| frame.id == floating) {
             return Err(DockError::UnknownFloating(floating));
         }
-        let bounds = self.clamped_floating_bounds(surface, bounds)?;
+        let bounds = self.clamped_floating_bounds_for(surface, floating, bounds)?;
         if self.active_resize_target() == Some(ActiveResizeTarget::Floating { surface, floating }) {
             self.cancel_resize();
         }
@@ -239,11 +239,12 @@ impl Dockspace {
         let mut changes = Vec::new();
         let committed = self.committed_tree();
         for frame in &committed.persistent_surface(surface)?.contained {
-            let bounds = mode.project(
+            let bounds = mode.project_with_title_height(
                 frame.bounds,
                 frame.work_rect.unwrap_or(old_work_rect),
                 new_work_rect,
                 &self.config,
+                self.effective_floating_title_height(frame.id),
             )?;
             if frame.bounds != bounds || frame.work_rect != Some(new_work_rect) {
                 changes.push((frame.id, bounds));
@@ -746,12 +747,18 @@ impl Dockspace {
             .transpose()?)
     }
 
-    pub(super) fn displayed_floating_bounds(
+    pub(super) fn displayed_floating_bounds_for(
         &self,
         surface: SurfaceId,
+        floating: FloatingId,
         bounds: LogicalRect,
     ) -> Result<LogicalRect, DockError> {
-        constrain_floating_position(bounds, self.padded_surface_bounds(surface)?, &self.config)
+        constrain_floating_position_with_title_height(
+            bounds,
+            self.padded_surface_bounds(surface)?,
+            &self.config,
+            self.effective_floating_title_height(floating),
+        )
     }
 
     pub(super) fn clamped_floating_bounds(
@@ -760,6 +767,34 @@ impl Dockspace {
         bounds: LogicalRect,
     ) -> Result<LogicalRect, DockError> {
         clamp_floating_bounds(bounds, self.padded_surface_bounds(surface)?, &self.config)
+    }
+
+    pub(super) fn clamped_floating_bounds_for(
+        &self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        bounds: LogicalRect,
+    ) -> Result<LogicalRect, DockError> {
+        clamp_floating_bounds_with_title_height(
+            bounds,
+            self.padded_surface_bounds(surface)?,
+            &self.config,
+            self.effective_floating_title_height(floating),
+        )
+    }
+
+    pub(super) fn clamped_floating_bounds_with_title_height(
+        &self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        title_height: f64,
+    ) -> Result<LogicalRect, DockError> {
+        clamp_floating_bounds_with_title_height(
+            bounds,
+            self.padded_surface_bounds(surface)?,
+            &self.config,
+            title_height,
+        )
     }
 
     pub(super) fn write_floating_bounds(

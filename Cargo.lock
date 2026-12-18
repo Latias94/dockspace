@@ -876,6 +876,8 @@ version = "0.6.0"
 dependencies = [
  "dockspace",
  "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1035,6 +1037,8 @@ dependencies = [
  "eframe",
  "egui",
  "raw-window-handle",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

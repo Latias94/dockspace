@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["motion", "serde"]
 motion = ["dockspace/motion"]
-serde = ["dockspace/serde"]
+serde = ["dockspace/serde", "dockspace_chrome/serde", "dep:serde"]
 eframe = ["dep:eframe"]
 x11 = ["dockspace_os?/x11", "eframe?/x11"]
 native-multiview = ["dockspace/multiview", "dep:dockspace_os", "dep:raw-window-handle", "x11"]
@@ -30,6 +30,7 @@ dockspace_chrome = { workspace = true }
 dockspace_os = { workspace = true, optional = true }
 egui = { workspace = true }
 raw-window-handle = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { workspace = true, optional = true }
@@ -37,6 +38,7 @@ eframe = { workspace = true, optional = true }
 [dev-dependencies]
 eframe = { workspace = true, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui = { workspace = true, features = ["default_fonts"] }
+serde_json = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 dockspace_os = { workspace = true }

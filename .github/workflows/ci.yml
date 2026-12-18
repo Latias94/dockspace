@@ -66,6 +66,8 @@ jobs:
           cargo check -p dockspace --no-default-features --features motion --locked
           cargo check -p dockspace --no-default-features --features serde --locked
           cargo check -p dockspace --no-default-features --features multiview --locked
+          cargo check -p dockspace_chrome --no-default-features --locked
+          cargo check -p dockspace_chrome --all-features --locked
       - name: Clippy core crates
         run: >-
           cargo clippy -p dockspace -p dockspace_chrome -p dockspace_os
@@ -220,6 +222,7 @@ jobs:
         run: |
           cargo clippy -p egui_dockspace --all-features --all-targets --locked -- -D warnings
           cargo clippy -p egui_dockspace --lib --no-default-features --locked -- -D warnings
+          cargo clippy -p egui_dockspace --lib --no-default-features --features serde --locked -- -D warnings
           cargo clippy -p egui_dockspace --lib --no-default-features --features motion,serde --locked -- -D warnings
       - name: Run headless egui integration tests
         run: |

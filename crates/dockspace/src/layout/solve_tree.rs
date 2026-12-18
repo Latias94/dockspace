@@ -93,27 +93,41 @@ pub(super) fn solve_floating(
     metrics: &dyn LayoutMetrics,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
 ) -> Result<SolvedFloating, DockError> {
-    let outer = crate::interaction::constrain_floating_position(outer, Some(bounds), config)?;
+    let raw_title_h = metrics.floating_title_height(
+        FloatingChromeQuery {
+            surface: surface.id,
+            floating: id,
+            root: root.id,
+            title: root.title.as_deref(),
+        },
+        config,
+    );
+    let requested_title_h = if raw_title_h.is_finite() {
+        raw_title_h.max(0.0)
+    } else if config.floating_title_height.is_finite() {
+        config.floating_title_height.max(0.0)
+    } else {
+        0.0
+    };
+    let outer = crate::interaction::constrain_floating_position_with_title_height(
+        outer,
+        Some(bounds),
+        config,
+        requested_title_h,
+    )?;
     let clip = outer.clamp_to(bounds);
-    let border = config.floating_border_width.max(0.0);
+    let border = if config.floating_border_width.is_finite() {
+        config.floating_border_width.max(0.0)
+    } else {
+        0.0
+    };
     let inner = LogicalRect::new(
         outer.x() + border,
         outer.y() + border,
         (outer.width() - border * 2.0).max(0.0),
         (outer.height() - border * 2.0).max(0.0),
     )?;
-    let title_h = metrics
-        .floating_title_height(
-            FloatingChromeQuery {
-                surface: surface.id,
-                floating: id,
-                root: root.id,
-                title: root.title.as_deref(),
-            },
-            config,
-        )
-        .min(inner.height())
-        .max(0.0);
+    let title_h = requested_title_h.min(inner.height()).max(0.0);
     let title_bounds = LogicalRect::new(inner.x(), inner.y(), inner.width(), title_h)?;
     let content_bounds = inner.inset_top(title_h)?;
     let chrome = RootChrome::new(surface, root).with_floating_title_bar(title_bounds, clip);

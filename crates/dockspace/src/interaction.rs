@@ -1644,20 +1644,36 @@ pub(crate) fn clamp_floating_bounds(
     surface_bounds: Option<LogicalRect>,
     config: &LayoutConfig,
 ) -> Result<LogicalRect, DockError> {
+    clamp_floating_bounds_with_title_height(
+        bounds,
+        surface_bounds,
+        config,
+        config.floating_title_height,
+    )
+}
+
+/// Clamps a contained floating frame rectangle using an explicit effective title-bar height.
+pub(crate) fn clamp_floating_bounds_with_title_height(
+    bounds: LogicalRect,
+    surface_bounds: Option<LogicalRect>,
+    config: &LayoutConfig,
+    title_height: f64,
+) -> Result<LogicalRect, DockError> {
     let sized = LogicalRect::new(
         bounds.x(),
         bounds.y(),
         bounds.width().max(config.minimum_floating_size.width()),
         bounds.height().max(config.minimum_floating_size.height()),
     )?;
-    constrain_floating_position(sized, surface_bounds, config)
+    constrain_floating_position_with_title_height(sized, surface_bounds, config, title_height)
 }
 
-/// Projects a saved frame into the current viewport while preserving its size.
-pub(crate) fn constrain_floating_position(
+/// Projects a saved frame into the current viewport using an explicit effective title-bar height.
+pub(crate) fn constrain_floating_position_with_title_height(
     bounds: LogicalRect,
     surface_bounds: Option<LogicalRect>,
     config: &LayoutConfig,
+    title_height: f64,
 ) -> Result<LogicalRect, DockError> {
     if let Some(surface) = surface_bounds {
         let w = bounds.width();
@@ -1669,8 +1685,19 @@ pub(crate) fn constrain_floating_position(
             .min((surface.width() * 0.6).max(right_grab));
         let min_x = surface.x() - (w - left_grab);
         let max_x = (surface.max().x() - right_grab).max(surface.x());
-        let border = config.floating_border_width.max(0.0).min(h * 0.5);
-        let title_height = config.floating_title_height.max(16.0).min(h - border * 2.0);
+        let border = if config.floating_border_width.is_finite() {
+            config.floating_border_width.max(0.0).min(h * 0.5)
+        } else {
+            0.0
+        };
+        let requested_title = if title_height.is_finite() {
+            title_height
+        } else if config.floating_title_height.is_finite() {
+            config.floating_title_height
+        } else {
+            16.0
+        };
+        let title_height = requested_title.max(16.0).min((h - border * 2.0).max(0.0));
         let max_y = (surface.max().y() - border - title_height).max(surface.y());
         return Ok(LogicalRect::new(
             bounds.x().clamp(min_x, max_x),

@@ -234,7 +234,8 @@ impl Dockspace {
         let initial_bounds = self
             .floating_bounds(surface, floating)
             .ok_or(DockError::UnknownFloating(floating))?;
-        let initial_displayed_bounds = self.displayed_floating_bounds(surface, initial_bounds)?;
+        let initial_displayed_bounds =
+            self.displayed_floating_bounds_for(surface, floating, initial_bounds)?;
         self.cancel_all_gestures();
         let _ = self.bring_floating_to_front(surface, floating);
         self.active_resize = Some(ActiveResize::FloatingMove {
@@ -262,7 +263,8 @@ impl Dockspace {
         let initial_bounds = self
             .floating_bounds(surface, floating)
             .ok_or(DockError::UnknownFloating(floating))?;
-        let initial_displayed_bounds = self.displayed_floating_bounds(surface, initial_bounds)?;
+        let initial_displayed_bounds =
+            self.displayed_floating_bounds_for(surface, floating, initial_bounds)?;
         self.cancel_all_gestures();
         let _ = self.bring_floating_to_front(surface, floating);
         self.active_resize = Some(ActiveResize::FloatingResize {
@@ -394,10 +396,17 @@ impl Dockspace {
             } => {
                 let dx = pointer.x() - origin.x();
                 let dy = pointer.y() - origin.y();
+                let title_height = self.query_floating_title_height(*surface, *floating, metrics);
                 initial_displayed_bounds
                     .translate(dx, dy)
                     .map_err(DockError::from)
-                    .and_then(|bounds| self.clamped_floating_bounds(*surface, bounds))
+                    .and_then(|bounds| {
+                        self.clamped_floating_bounds_with_title_height(
+                            *surface,
+                            bounds,
+                            title_height,
+                        )
+                    })
                     .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
             }
             ActiveResize::FloatingResize {
@@ -422,6 +431,8 @@ impl Dockspace {
                 if dx == 0.0 && dy == 0.0 {
                     Ok(*initial_bounds)
                 } else {
+                    let title_height =
+                        self.query_floating_title_height(*surface, *floating, metrics);
                     self.padded_surface_bounds(*surface).and_then(|padded| {
                         compute_floating_resized_bounds(
                             *initial_displayed_bounds,
@@ -430,6 +441,7 @@ impl Dockspace {
                             dy,
                             padded,
                             &self.config,
+                            title_height,
                         )
                     })
                 }
