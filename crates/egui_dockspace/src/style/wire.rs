@@ -109,3 +109,61 @@ pub mod radius {
     }
     optional!(CornerRadius);
 }
+
+pub mod tab_strip {
+    use super::{Deserialize, Deserializer, Serialize, Serializer};
+    use crate::EguiDockMetrics;
+    use dockspace_chrome::TabStripConfig;
+
+    #[derive(Deserialize)]
+    #[serde(default)]
+    struct EguiTabStripWire {
+        min_tab_width: f64,
+        max_tab_width: f64,
+        tab_horizontal_padding: f64,
+        close_button_extent: f64,
+        reserve_close_slot: bool,
+        overflow_button_extent: f64,
+        spacing: f64,
+        action_spacing: f64,
+    }
+
+    impl Default for EguiTabStripWire {
+        fn default() -> Self {
+            let defaults = EguiDockMetrics::default().tab_strip;
+            Self {
+                min_tab_width: defaults.min_tab_width,
+                max_tab_width: defaults.max_tab_width,
+                tab_horizontal_padding: defaults.tab_horizontal_padding,
+                close_button_extent: defaults.close_button_extent,
+                reserve_close_slot: defaults.reserve_close_slot,
+                overflow_button_extent: defaults.overflow_button_extent,
+                spacing: defaults.spacing,
+                action_spacing: defaults.action_spacing,
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(
+        value: &TabStripConfig,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<TabStripConfig, D::Error> {
+        let wire = EguiTabStripWire::deserialize(deserializer)?;
+        Ok(TabStripConfig {
+            min_tab_width: wire.min_tab_width,
+            max_tab_width: wire.max_tab_width,
+            tab_horizontal_padding: wire.tab_horizontal_padding,
+            close_button_extent: wire.close_button_extent,
+            reserve_close_slot: wire.reserve_close_slot,
+            overflow_button_extent: wire.overflow_button_extent,
+            spacing: wire.spacing,
+            action_spacing: wire.action_spacing,
+        })
+    }
+}

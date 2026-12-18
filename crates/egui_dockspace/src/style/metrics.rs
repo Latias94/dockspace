@@ -47,6 +47,7 @@ macro_rules! metrics {
             $(#[cfg_attr(feature="serde", serde(with=$adapter))])?
             pub $field: $ty,)*
             /// Sizing for the shared tab-strip solver.
+            #[cfg_attr(feature = "serde", serde(with = "wire::tab_strip"))]
             pub tab_strip: TabStripConfig,
         }
         impl Default for EguiDockMetrics {
@@ -139,8 +140,17 @@ impl ResolvedMetrics {
                 };
             };
         }
-        bound!(tab_bar_height, 0.0, 256.0);
-        bound!(floating_title_height, 0.0, 256.0);
+        macro_rules! non_negative_or_default {
+            ($field:ident, $max:expr) => {
+                metrics.$field = if metrics.$field.is_finite() && metrics.$field >= 0.0 {
+                    metrics.$field.min($max)
+                } else {
+                    defaults.$field
+                };
+            };
+        }
+        non_negative_or_default!(tab_bar_height, 96.0);
+        non_negative_or_default!(floating_title_height, 96.0);
         bound!(border_width, 0.0, 16.0);
         bound!(focus_border_width, 0.0, 16.0);
         bound!(tab_indicator_thickness, 0.0, 16.0);

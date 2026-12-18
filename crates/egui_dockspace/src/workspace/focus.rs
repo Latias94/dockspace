@@ -20,6 +20,12 @@ struct KeyboardOwner {
 #[derive(Clone, Default)]
 struct KeyboardAccents(Vec<(LayerId, egui::layers::ShapeIdx)>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FocusTarget {
+    pub(super) node: NodeId,
+    pub(super) bare_pane: Option<NodeId>,
+}
+
 impl EguiDockWorkspace {
     pub(super) fn hit_tree<'a>(
         &self,
@@ -60,7 +66,7 @@ impl EguiDockWorkspace {
         &self,
         solved: &SurfaceLayout,
         point: LogicalPoint,
-    ) -> Option<NodeId> {
+    ) -> Option<FocusTarget> {
         let surface = solved.surface;
         if let Some(frame) = self.visible_float_at(solved, point) {
             focus_at(&frame.tree, point).or_else(|| {
@@ -73,8 +79,16 @@ impl EguiDockWorkspace {
                     .clone()
                     .find(|tabs| self.focused_nodes.get(&surface) == Some(&tabs.node))
                     .or_else(|| targets.next())
-                    .map(|tabs| tabs.node)
-                    .or_else(|| frame.tree.panes.first().map(|pane| pane.node))
+                    .map(|tabs| FocusTarget {
+                        node: tabs.node,
+                        bare_pane: None,
+                    })
+                    .or_else(|| {
+                        frame.tree.panes.first().map(|pane| FocusTarget {
+                            node: pane.node,
+                            bare_pane: pane.tabs_node.is_none().then_some(pane.node),
+                        })
+                    })
             })
         } else {
             self.hit_tree(solved, point)
@@ -138,6 +152,12 @@ impl EguiDockWorkspace {
             }
             Some(pane.node)
         };
+        let valid_bare_pane = |pane_node: NodeId, expected_focus: NodeId| -> Option<NodeId> {
+            let pane = solved
+                .all_panes()
+                .find(|pane| pane.node == pane_node && pane.tabs_node.is_none())?;
+            (canonical_focus(pane.node) == Some(expected_focus)).then_some(pane.node)
+        };
         if interactive && !self.gesture.blocks_widgets() {
             let hit = presented_press.map_or_else(
                 || {
@@ -147,8 +167,18 @@ impl EguiDockWorkspace {
                 },
                 |press| press.focus,
             );
-            if let Some(node) = hit.and_then(canonical_focus) {
+            if let Some(target) = hit
+                && let Some(node) = canonical_focus(target.node)
+            {
                 self.focused_nodes.insert(surface, node);
+                if let Some(bare) = target
+                    .bare_pane
+                    .and_then(|pane_node| valid_bare_pane(pane_node, node))
+                {
+                    self.focused_bare_panes.insert(surface, bare);
+                } else {
+                    self.focused_bare_panes.remove(&surface);
+                }
                 self.claim_keyboard(surface, ctx);
                 return;
             }
@@ -160,6 +190,16 @@ impl EguiDockWorkspace {
             .and_then(canonical_focus)
         {
             self.focused_nodes.insert(surface, node);
+            if let Some(bare) = self
+                .focused_bare_panes
+                .get(&surface)
+                .copied()
+                .and_then(|pane_node| valid_bare_pane(pane_node, node))
+            {
+                self.focused_bare_panes.insert(surface, bare);
+            } else {
+                self.focused_bare_panes.remove(&surface);
+            }
         } else {
             let main_tabs = || solved.main.iter().flat_map(|tree| &tree.tabs);
             let default_focus = main_tabs()
@@ -176,6 +216,7 @@ impl EguiDockWorkspace {
                         .all_panes()
                         .find_map(|pane| canonical_focus(pane.node))
                 });
+            self.focused_bare_panes.remove(&surface);
             if let Some(node) = default_focus {
                 self.focused_nodes.insert(surface, node);
             } else {
@@ -236,10 +277,29 @@ impl EguiDockWorkspace {
             .is_some_and(|owner| owner.instance == self.instance_id && owner.surface == surface)
     }
 
+    fn os_viewport_focused(ui: &Ui) -> bool {
+        ui.ctx()
+            .input(|input| input.focused && input.viewport().focused != Some(false))
+    }
+
     pub(super) fn node_has_focus(&self, surface: SurfaceId, node: NodeId, ui: &Ui) -> bool {
         self.focused_nodes.get(&surface) == Some(&node)
             && self.owns_keyboard(surface, ui.ctx())
             && allows_workspace_interaction(ui)
+            && Self::os_viewport_focused(ui)
+    }
+
+    pub(super) fn bare_pane_has_focus(
+        &self,
+        surface: SurfaceId,
+        pane_node: NodeId,
+        ui: &Ui,
+    ) -> bool {
+        (self.focused_bare_panes.get(&surface) == Some(&pane_node)
+            || self.focused_nodes.get(&surface) == Some(&pane_node))
+            && self.owns_keyboard(surface, ui.ctx())
+            && allows_workspace_interaction(ui)
+            && Self::os_viewport_focused(ui)
     }
 
     pub(super) fn queue_item_focus(&mut self, surface: SurfaceId, item: ItemId) {
@@ -260,6 +320,7 @@ impl EguiDockWorkspace {
                     .find(|&tabs| self.dockspace.items_in_node(tabs).contains(&item))
                     .unwrap_or(loc.node);
                 self.focused_nodes.insert(surface, focus_node);
+                self.focused_bare_panes.insert(surface, loc.node);
             }
             if let Some(fid) = loc.floating {
                 let _ = self.dockspace.bring_floating_to_front(surface, fid);
@@ -269,6 +330,7 @@ impl EguiDockWorkspace {
 
     pub(super) fn focus_tab(&mut self, surface: SurfaceId, node: NodeId, key: TabKey) {
         self.focused_nodes.insert(surface, node);
+        self.focused_bare_panes.remove(&surface);
         self.pending_tab_reveals.insert((surface, node), key);
     }
 
@@ -405,7 +467,7 @@ pub(super) fn allows_workspace_interaction(ui: &Ui) -> bool {
             .memory(|memory| memory.allows_interaction(ui.layer_id()))
 }
 
-fn focus_at(tree: &SolvedTree, point: LogicalPoint) -> Option<NodeId> {
+fn focus_at(tree: &SolvedTree, point: LogicalPoint) -> Option<FocusTarget> {
     tree.tabs
         .iter()
         .rev()
@@ -415,24 +477,33 @@ fn focus_at(tree: &SolvedTree, point: LogicalPoint) -> Option<NodeId> {
                     .header_bounds
                     .is_some_and(|bounds| bounds.contains(point))
         })
-        .map(|tabs| tabs.node)
+        .map(|tabs| FocusTarget {
+            node: tabs.node,
+            bare_pane: None,
+        })
         .or_else(|| {
             tree.panes
                 .iter()
                 .find(|pane| pane.clip_bounds.contains(point))
-                .and_then(|pane| pane.tabs_node)
+                .map(|pane| match pane.tabs_node {
+                    Some(tabs_node) => FocusTarget {
+                        node: tabs_node,
+                        bare_pane: None,
+                    },
+                    None => FocusTarget {
+                        node: pane.node,
+                        bare_pane: Some(pane.node),
+                    },
+                })
         })
         .or_else(|| {
             tree.tabs
                 .iter()
                 .rev()
                 .find(|tabs| tabs.selected.is_some() && tabs.content_clip.contains(point))
-                .map(|tabs| tabs.node)
-        })
-        .or_else(|| {
-            tree.panes
-                .iter()
-                .find(|pane| pane.clip_bounds.contains(point))
-                .map(|pane| pane.node)
+                .map(|tabs| FocusTarget {
+                    node: tabs.node,
+                    bare_pane: None,
+                })
         })
 }

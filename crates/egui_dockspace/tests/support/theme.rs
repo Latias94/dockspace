@@ -366,3 +366,417 @@ fn localized_empty_surface_and_floating_fallback() {
     assert!(text_center(&frame, "浮窗 7").is_some());
     assert!(painted_rects(&frame).all(|shape| shape.rect.width() < 750.0 || shape.fill.a() == 0));
 }
+
+#[test]
+fn dynamic_metrics_change_on_press_frame_preserves_presented_middle_click_target() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let layout = DockLayout::single(DockNode::tabs([FIRST, SECOND]));
+    let mut workspace = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let widen = Arc::new(AtomicBool::new(false));
+    let widen_cb = Arc::clone(&widen);
+    workspace.set_style_customizer(move |_, style| {
+        let width = if widen_cb.load(Ordering::Relaxed) {
+            200.0
+        } else {
+            100.0
+        };
+        style.metrics.tab_strip.min_tab_width = width;
+        style.metrics.tab_strip.max_tab_width = width;
+        style.metrics.tab_strip.spacing = 0.0;
+    });
+    let mut viewer = TestViewer::new(&[(FIRST, "First"), (SECOND, "Second")]);
+    let mut harness = HeadlessHarness::new(800.0, 500.0);
+    harness.step_idle(&mut workspace, &mut viewer);
+
+    let node = main_tree(&workspace).tabs[0].node;
+    let second_center = tab_body_center(&workspace, MAIN_SURFACE, node, SECOND.into());
+    assert!(
+        (100.0..200.0).contains(&second_center.x),
+        "expected second tab center inside [100, 200], got {second_center:?}"
+    );
+
+    // Widen tabs 100px -> 200px on the exact frame the user middle-clicks tab #2 at x≈150.
+    // Under the new width, tab #1 covers [0, 200], so resolving against the fresh layout would
+    // wrongly close tab #1 instead of tab #2.
+    widen.store(true, Ordering::Relaxed);
+    harness.step(
+        &mut workspace,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(second_center),
+            Event::PointerButton {
+                pos: second_center,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    harness.step(
+        &mut workspace,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: second_center,
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(
+        workspace.dockspace().is_item_open(FIRST),
+        "tab #1 must NOT be closed when middle-clicking presented tab #2 during a metrics jump"
+    );
+    assert!(
+        !workspace.dockspace().is_item_open(SECOND),
+        "presented tab #2 should be closed"
+    );
+}
+
+#[test]
+fn dynamic_metrics_change_swallows_press_from_previously_empty_strip_space() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let layout = DockLayout::single(DockNode::tabs([FIRST, SECOND]));
+    let mut workspace = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let widen = Arc::new(AtomicBool::new(false));
+    let widen_cb = Arc::clone(&widen);
+    workspace.set_style_customizer(move |_, style| {
+        let width = if widen_cb.load(Ordering::Relaxed) {
+            200.0
+        } else {
+            100.0
+        };
+        style.metrics.tab_strip.min_tab_width = width;
+        style.metrics.tab_strip.max_tab_width = width;
+        style.metrics.tab_strip.spacing = 0.0;
+    });
+    let mut viewer = TestViewer::new(&[(FIRST, "First"), (SECOND, "Second")]);
+    let mut harness = HeadlessHarness::new(800.0, 500.0);
+    harness.step_idle(&mut workspace, &mut viewer);
+
+    let header = main_tree(&workspace).tabs[0].header_bounds.unwrap();
+    let empty_pos = Pos2::new(250.0, header.center().y() as f32);
+
+    // On frame 2, tabs widen so SECOND now covers [200, 400] under empty_pos.
+    widen.store(true, Ordering::Relaxed);
+    harness.step(
+        &mut workspace,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(empty_pos),
+            Event::PointerButton {
+                pos: empty_pos,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    harness.step(
+        &mut workspace,
+        &mut viewer,
+        vec![Event::PointerButton {
+            pos: empty_pos,
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(workspace.dockspace().is_item_open(FIRST));
+    assert!(workspace.dockspace().is_item_open(SECOND));
+}
+
+#[test]
+fn negative_and_extreme_title_heights_sanitize_while_zero_stays_headerless() {
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([FIRST])),
+    )
+    .with_floating(FloatingSpec::new(
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::pane(SECOND)),
+        LogicalRect::new(40.0, 40.0, 240.0, 140.0).unwrap(),
+    ))])
+    .unwrap();
+    let defaults = egui_dockspace::EguiDockMetrics::default();
+    let mut workspace = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(FIRST, "A"), (SECOND, "B")]);
+    let mut harness = HeadlessHarness::new(640.0, 480.0);
+
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.metrics.tab_bar_height = -12.0;
+        style.metrics.floating_title_height = -8.0;
+    }));
+    harness.step_idle(&mut workspace, &mut viewer);
+    let solved = workspace.last_layout(MAIN_SURFACE).unwrap();
+    assert_eq!(
+        solved.main.as_ref().unwrap().tabs[0]
+            .header_bounds
+            .unwrap()
+            .height(),
+        f64::from(defaults.tab_bar_height)
+    );
+    assert_eq!(
+        solved.contained[0].title_bounds.height(),
+        f64::from(defaults.floating_title_height)
+    );
+
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.metrics.floating_title_height = 512.0;
+    }));
+    harness.step_idle(&mut workspace, &mut viewer);
+    let solved = workspace.last_layout(MAIN_SURFACE).unwrap();
+    assert_eq!(solved.contained[0].title_bounds.height(), 96.0);
+    assert!(solved.contained[0].content_bounds.height() > 0.0);
+
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.metrics.floating_title_height = 0.0;
+    }));
+    harness.step_idle(&mut workspace, &mut viewer);
+    let solved = workspace.last_layout(MAIN_SURFACE).unwrap();
+    assert_eq!(solved.contained[0].title_bounds.height(), 0.0);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn full_style_partial_tab_strip_matches_sparse_patch_and_label_aliases() {
+    use serde_json::json;
+
+    let json = r#"{"metrics":{"tab_strip":{"spacing":3.5}}}"#;
+    let full: EguiDockStyle = serde_json::from_str(json).unwrap();
+    let patch: EguiDockStylePatch = serde_json::from_str(json).unwrap();
+    let patched = EguiDockStyle::default().with_patch(&patch);
+    assert_eq!(full.metrics.tab_strip, patched.metrics.tab_strip);
+    assert_eq!(full.metrics.tab_strip.min_tab_width, 76.0);
+    assert_eq!(full.metrics.tab_strip.max_tab_width, 210.0);
+    assert_eq!(full.metrics.tab_strip.overflow_button_extent, 22.0);
+    assert_eq!(full.metrics.tab_strip.spacing, 3.5);
+
+    let aliased_patch: EguiDockStylePatch = serde_json::from_value(json!({
+        "labels": {
+            "tab_list": "All Open Tabs",
+            "maximize_panel": "Expand Container",
+            "restore_layout": "Reset Container"
+        }
+    }))
+    .unwrap();
+    let styled = EguiDockStyle::dark().with_patch(&aliased_patch);
+    assert_eq!(styled.labels.show_all_tabs, "All Open Tabs");
+    assert_eq!(styled.labels.zoom_container, "Expand Container");
+    assert_eq!(styled.labels.restore_container, "Reset Container");
+
+    let alt_patch: EguiDockStylePatch = serde_json::from_value(json!({
+        "labels": {
+            "list_tabs": "List Tabs",
+            "unzoom": "Unzoom Container"
+        }
+    }))
+    .unwrap();
+    let alt = EguiDockStyle::dark().with_patch(&alt_patch);
+    assert_eq!(alt.labels.show_all_tabs, "List Tabs");
+    assert_eq!(alt.labels.restore_container, "Unzoom Container");
+}
+
+#[test]
+fn os_window_blur_hides_active_focus_accents_and_restores_on_refocus() {
+    let layout = DockLayout::single(DockNode::tabs([FIRST, SECOND]));
+    let mut workspace = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let active_color = Color32::from_rgb(254, 2, 203);
+    let unfocused_color = Color32::from_rgb(80, 90, 120);
+    let focus_border = Color32::from_rgb(40, 220, 140);
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.theme.tabs.active_indicator = active_color;
+        style.theme.tabs.unfocused_indicator = unfocused_color;
+        style.theme.surfaces.focused_border = focus_border;
+        style.metrics.show_docked_focus_border = true;
+        style.metrics.show_unfocused_tab_indicator = true;
+    }));
+    let mut viewer = TestViewer::new(&[(FIRST, "One"), (SECOND, "Two")]);
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+
+    let run = |focused: bool,
+               viewport_focused: Option<bool>,
+               ws: &mut EguiDockWorkspace,
+               v: &mut TestViewer| {
+        let mut input = RawInput {
+            screen_rect: Some(screen),
+            focused,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&ViewportId::ROOT).unwrap().focused = viewport_focused;
+        let mut out = ctx.run_ui(input, |ui| ws.show(ui, v));
+        out.textures_delta.clear();
+        out
+    };
+
+    let active_frame = run(true, Some(true), &mut workspace, &mut viewer);
+    assert!(painted_rects(&active_frame).any(|s| s.fill == active_color));
+    assert!(painted_rects(&active_frame).any(|s| s.stroke.color == focus_border));
+
+    for (focused, vp) in [
+        (false, Some(true)),
+        (true, Some(false)),
+        (false, Some(false)),
+    ] {
+        let blurred = run(focused, vp, &mut workspace, &mut viewer);
+        assert!(
+            painted_rects(&blurred).all(|s| s.fill != active_color),
+            "unfocused OS window painted active indicator (focused={focused}, vp={vp:?})"
+        );
+        assert!(
+            painted_rects(&blurred).all(|s| s.stroke.color != focus_border),
+            "unfocused OS window painted focus border (focused={focused}, vp={vp:?})"
+        );
+        assert!(
+            painted_rects(&blurred).any(|s| s.fill == unfocused_color),
+            "expected unfocused indicator when show_unfocused_tab_indicator=true"
+        );
+    }
+
+    let refocused = run(true, Some(true), &mut workspace, &mut viewer);
+    assert!(painted_rects(&refocused).any(|s| s.fill == active_color));
+    assert!(painted_rects(&refocused).any(|s| s.stroke.color == focus_border));
+}
+
+#[test]
+fn nested_layout_tab_bare_pane_receives_headerless_focus_border_while_outer_tabs_keep_indicator() {
+    let split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(FIRST), DockNode::pane(SECOND)],
+    )
+    .unwrap();
+    let layout = DockLayout::single(DockNode::central_composed_tabs([split.named_tab("Pair")]));
+    let mut workspace = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let indicator_color = Color32::from_rgb(254, 2, 203);
+    let focus_border = Color32::from_rgb(40, 220, 140);
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.theme.tabs.active_indicator = indicator_color;
+        style.theme.surfaces.focused_border = focus_border;
+        style.metrics.show_docked_focus_border = false;
+        style.metrics.show_headerless_focus_border = true;
+    }));
+    let mut viewer = TestViewer::new(&[(FIRST, "Left"), (SECOND, "Right")]);
+    let mut harness = HeadlessHarness::new(640.0, 480.0);
+    harness.step_idle(&mut workspace, &mut viewer);
+
+    let second_pane = main_tree(&workspace)
+        .panes
+        .iter()
+        .find(|pane| pane.item == SECOND)
+        .unwrap()
+        .clip_bounds;
+    harness.click(&mut workspace, &mut viewer, rect_center(second_pane));
+    let frame = harness.step_idle(&mut workspace, &mut viewer);
+
+    let expected_rect = Rect::from_min_size(
+        Pos2::new(second_pane.x() as f32, second_pane.y() as f32),
+        Vec2::new(second_pane.width() as f32, second_pane.height() as f32),
+    );
+    assert!(
+        painted_rects(&frame).any(|s| s.fill == indicator_color),
+        "outer tabs must keep active tab indicator"
+    );
+    assert!(
+        painted_rects(&frame).any(|s| s.stroke.color == focus_border && s.rect == expected_rect),
+        "clicked bare pane inside layout tab must receive headerless focus border"
+    );
+}
+
+#[test]
+fn overflowing_bare_pane_clips_background_border_and_focus_outline_to_pane_clip_bounds() {
+    let split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(FIRST), DockNode::pane(SECOND)],
+    )
+    .unwrap();
+    let mut workspace =
+        EguiDockWorkspace::new(DockLayout::single(split), DockPolicy::default()).unwrap();
+    workspace.dockspace_mut().config_mut().pane_gap = 20.0;
+    let bg_color = Color32::from_rgb(33, 140, 85);
+    let border_color = Color32::from_rgb(180, 120, 40);
+    let focus_color = Color32::from_rgb(238, 51, 68);
+    workspace.set_style(EguiDockStyle::dark().customize(|style| {
+        style.theme.surfaces.card = bg_color;
+        style.theme.surfaces.pane = bg_color;
+        style.theme.surfaces.border = border_color;
+        style.theme.surfaces.focused_border = focus_color;
+        style.metrics.show_headerless_focus_border = true;
+    }));
+    let min_sizing = dockspace::PaneSizing::builder()
+        .min_width(180.0)
+        .build()
+        .unwrap();
+    let mut viewer = TestViewer::new(&[(FIRST, "First"), (SECOND, "Second")]);
+    viewer.sizing.insert(FIRST, min_sizing);
+    viewer.sizing.insert(SECOND, min_sizing);
+    let mut harness = HeadlessHarness::new(300.0, 220.0);
+    harness.step_idle(&mut workspace, &mut viewer);
+
+    let second = main_tree(&workspace).panes[1];
+    assert!(
+        second.layout_bounds.width() > second.clip_bounds.width(),
+        "expected bare pane overflow under PaneOverflowPolicy::Clip"
+    );
+    harness.click(&mut workspace, &mut viewer, rect_center(second.clip_bounds));
+    let frame = harness.step_idle(&mut workspace, &mut viewer);
+
+    let expected_layout = Rect::from_min_size(
+        Pos2::new(
+            second.layout_bounds.x() as f32,
+            second.layout_bounds.y() as f32,
+        ),
+        Vec2::new(
+            second.layout_bounds.width() as f32,
+            second.layout_bounds.height() as f32,
+        ),
+    );
+    let expected_clip = Rect::from_min_size(
+        Pos2::new(second.clip_bounds.x() as f32, second.clip_bounds.y() as f32),
+        Vec2::new(
+            second.clip_bounds.width() as f32,
+            second.clip_bounds.height() as f32,
+        ),
+    );
+    let mut saw_fill = false;
+    let mut saw_border = false;
+    let mut saw_focus = false;
+    for clipped in &frame.shapes {
+        let egui::Shape::Rect(shape) = &clipped.shape else {
+            continue;
+        };
+        if shape.rect != expected_layout {
+            continue;
+        }
+        if shape.fill == bg_color {
+            saw_fill = true;
+            assert_eq!(clipped.clip_rect, expected_clip);
+        }
+        if shape.stroke.color == border_color {
+            saw_border = true;
+            assert_eq!(clipped.clip_rect, expected_clip);
+        }
+        if shape.stroke.color == focus_color {
+            saw_focus = true;
+            assert_eq!(clipped.clip_rect, expected_clip);
+        }
+    }
+    assert!(saw_fill, "expected clipped bare-pane fill");
+    assert!(saw_border, "expected clipped bare-pane border");
+    assert!(saw_focus, "expected clipped bare-pane focus outline");
+}

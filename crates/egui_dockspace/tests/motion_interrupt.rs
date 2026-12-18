@@ -251,8 +251,10 @@ impl Harness {
         ws.set_motion_preference(MotionPreference::Full);
         let style = EguiDockStyle::default().customize(|style| {
             style.theme.tabs.active_indicator = Color32::from_rgb(197, 63, 174);
+            style.theme.tabs.unfocused_indicator = Color32::from_rgb(112, 92, 134);
             style.theme.surfaces.focused_border = Color32::from_rgb(77, 166, 209);
-            style.theme.surfaces.focus_ring = style.theme.surfaces.focused_border;
+            style.theme.surfaces.focus_ring = Color32::from_rgb(232, 146, 48);
+            style.theme.floating.border_frontmost = Color32::from_rgb(86, 198, 128);
         });
         ws.set_style(style.clone());
         let ctx = Context::default();

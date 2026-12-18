@@ -40,7 +40,7 @@ pub(super) struct TabPress {
 }
 
 pub(super) struct TabClick {
-    press: TabPress,
+    pub(super) press: TabPress,
     pos: Pos2,
     time: f64,
 }

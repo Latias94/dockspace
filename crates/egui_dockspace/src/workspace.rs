@@ -73,6 +73,7 @@ pub struct EguiDockWorkspace {
     revealed_closes: BTreeMap<(SurfaceId, NodeId), (TabKey, u64)>,
     used_tab_suffixes: BTreeMap<(SurfaceId, NodeId), LogicalRect>,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
+    focused_bare_panes: BTreeMap<SurfaceId, NodeId>,
     tab_press: Option<TabPress>,
     middle_tab_press: Option<TabClickTarget>,
     last_tab_click: Option<TabClick>,
@@ -125,6 +126,7 @@ impl EguiDockWorkspace {
             revealed_closes: BTreeMap::new(),
             used_tab_suffixes: BTreeMap::new(),
             focused_nodes: BTreeMap::new(),
+            focused_bare_panes: BTreeMap::new(),
             tab_press: None,
             middle_tab_press: None,
             last_tab_click: None,
@@ -366,6 +368,7 @@ impl EguiDockWorkspace {
         self.revealed_closes.clear();
         self.used_tab_suffixes.clear();
         self.focused_nodes.clear();
+        self.focused_bare_panes.clear();
         self.pending_focus_items.clear();
         self.tab_press = None;
         self.middle_tab_press = None;
@@ -586,16 +589,21 @@ impl EguiDockWorkspace {
         style
     }
 
-    fn prepare_metrics(&mut self, surface: SurfaceId, style: &EguiDockStyle) {
-        if self
+    fn metrics_changed(&self, surface: SurfaceId, style: &EguiDockStyle) -> bool {
+        !self
             .surface_metrics
             .get(&surface)
             .is_some_and(|prior| prior.0 == style.metrics)
-        {
+    }
+
+    fn prepare_metrics(&mut self, surface: SurfaceId, style: &EguiDockStyle) {
+        if !self.metrics_changed(surface, style) {
             return;
         }
         self.surface_metrics
             .insert(surface, ResolvedMetrics(style.metrics.clone()));
+        self.last_tab_click
+            .take_if(|click| click.press.target.surface == surface);
         if let Some(previous) = self.last_layouts.remove(&surface) {
             self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
             self.pending_tab_reveals

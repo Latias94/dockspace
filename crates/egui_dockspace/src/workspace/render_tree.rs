@@ -238,7 +238,7 @@ impl EguiDockWorkspace {
             }
             if pane.tabs_node.is_none() {
                 let (radius, background, _) = self.container_style(surface, pane.root, style);
-                ui.painter().rect_filled(
+                ui.painter_at(clip_rect).rect_filled(
                     layout_rect,
                     crate::ResolvedMetrics::radius(radius, layout_rect, 0.0),
                     background,
@@ -311,7 +311,7 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
     ) {
         let painter = ui.painter();
-        let paint_border = |root, bounds, focused| {
+        let paint_border = |painter: &egui::Painter, root, bounds, focused| {
             let rect = to_egui_rect(bounds, avail);
             let (radius, _, border) = self.container_style(surface, root, style);
             let radius = crate::ResolvedMetrics::radius(radius, rect, 0.0);
@@ -349,16 +349,18 @@ impl EguiDockWorkspace {
             let focused = tabs.selected.is_some()
                 && show_outline
                 && self.node_has_focus(surface, tabs.node, ui);
-            paint_border(tabs.root, tabs.bounds, focused);
+            paint_border(painter, tabs.root, tabs.bounds, focused);
         }
         for pane in tree.panes.iter().filter(|pane| pane.tabs_node.is_none()) {
             let clip = to_egui_rect(pane.clip_bounds, avail).intersect(ui.clip_rect());
             if clip.width() >= 1.0 && clip.height() >= 1.0 {
+                let pane_painter = ui.painter_at(clip);
                 paint_border(
+                    &pane_painter,
                     pane.root,
                     pane.layout_bounds,
                     style.metrics.show_headerless_focus_border
-                        && self.node_has_focus(surface, pane.node, ui),
+                        && self.bare_pane_has_focus(surface, pane.node, ui),
                 );
             }
         }

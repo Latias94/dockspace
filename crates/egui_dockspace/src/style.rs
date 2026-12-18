@@ -7,13 +7,14 @@ use egui::{Color32, CornerRadius, Stroke, Visuals};
 mod wire;
 
 macro_rules! fields {
-    ($(#[$attr:meta])* $name:ident, $patch:ident { $( $field:ident: $ty:ty $(=> $adapter:literal, $optional:literal)? , )* } ) => {
+    ($(#[$attr:meta])* $name:ident, $patch:ident { $( $field:ident $(($($alias:literal),+))?: $ty:ty $(=> $adapter:literal, $optional:literal)? , )* } ) => {
         $(#[$attr])*
         #[derive(Clone, Debug, PartialEq)]
         #[non_exhaustive]
 #[cfg_attr(feature="serde", derive(serde::Serialize, serde::Deserialize), serde(default))]
         pub struct $name {
             $(#[doc = stringify!($field)]
+            $($(#[cfg_attr(feature = "serde", serde(alias = $alias))])+)?
             $(#[cfg_attr(feature="serde", serde(with=$adapter))])?
             pub $field: $ty,)*
         }
@@ -24,6 +25,7 @@ macro_rules! fields {
 #[cfg_attr(feature="serde", derive(serde::Serialize, serde::Deserialize), serde(default, deny_unknown_fields))]
         pub struct $patch {
             $(#[doc = concat!("Overrides ", stringify!($field), ".")]
+            $($(#[cfg_attr(feature = "serde", serde(alias = $alias))])+)?
             #[cfg_attr(feature="serde", serde(skip_serializing_if="Option::is_none"))]
             $(#[cfg_attr(feature="serde", serde(with=$optional))])?
             pub $field: Option<$ty>,)*
@@ -440,6 +442,12 @@ impl EguiDockStyle {
         edit(&mut self);
         self
     }
+    /// Applies a patch inline.
+    #[must_use]
+    pub fn with_patch(mut self, patch: &EguiDockStylePatch) -> Self {
+        self.apply_patch(patch);
+        self
+    }
     /// Standard pane border.
     pub fn border_stroke(&self) -> Stroke {
         Stroke::new(self.metrics.border_width, self.theme.surfaces.border)
@@ -447,12 +455,12 @@ impl EguiDockStyle {
 }
 
 macro_rules! labels {
-    ($($field:ident: $text:literal,)*) => {
+    ($($field:ident $(($($alias:literal),+))?: $text:literal,)*) => {
         fields! {
             /// Localized chrome strings. Empty hints suppress the default text.
             #[derive(Eq)]
             EguiDockLabels, EguiDockLabelsPatch {
-                $($field: String,)*
+                $($field $(($($alias),+))?: String,)*
             }
         }
         impl Default for EguiDockLabels {
@@ -477,12 +485,12 @@ labels! {
     temporarily_collapsed: "Temporarily collapsed while window is narrow",
     previous_tabs: "Scroll to previous tabs",
     next_tabs: "Scroll to next tabs",
-    show_all_tabs: "Show all tabs",
+    show_all_tabs("tab_list", "list_tabs"): "Show all tabs",
     dock_window: "Dock window back into main workspace",
     float_active_tab: "Float active tab in window",
     pop_out_active_tab: "Pop out active tab to OS window",
-    restore_container: "Restore container",
-    zoom_container: "Zoom container",
+    restore_container("unzoom", "restore_layout"): "Restore container",
+    zoom_container("maximize_panel"): "Zoom container",
     panel_actions: "Panel actions",
     split_right: "Split Right",
     split_down: "Split Down",

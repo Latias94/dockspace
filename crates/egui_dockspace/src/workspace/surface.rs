@@ -1,7 +1,7 @@
 //! Surface frame orchestration, layout solving, and presented hit testing.
 
 use super::EguiDockWorkspace;
-use super::focus::allows_workspace_interaction;
+use super::focus::{FocusTarget, allows_workspace_interaction};
 use super::gestures::{Gesture, PointerSample, any_pointer_press};
 use super::paint::{logical_bounds, to_egui_pos, to_local_point};
 use super::tab_bar::{TabBar, drawer_for_tabs};
@@ -42,7 +42,7 @@ pub(super) struct SurfaceMount {
 pub(super) struct PresentedPress {
     pub(super) accessible: bool,
     pub(super) floating: Option<FloatingId>,
-    pub(super) focus: Option<NodeId>,
+    pub(super) focus: Option<FocusTarget>,
     pub(super) tab_hit: Option<(NodeId, TabStripHit)>,
     pub(super) owner: Option<SurfaceHitOwner>,
 }
@@ -99,12 +99,13 @@ impl EguiDockWorkspace {
     ) {
         let ctx = ui.ctx().clone();
         let style = self.resolve_style(surface, ui.visuals());
-        self.prepare_metrics(surface, &style);
         let avail = ui.available_rect_before_wrap();
         let interactive = allows_workspace_interaction(ui);
         let any_press = any_pointer_press(&ctx);
-        let presented_press =
-            any_press.and_then(|pos| self.presented_press(surface, pos, avail, ui));
+        let metrics_changed = self.metrics_changed(surface, &style);
+        let presented_press = any_press
+            .and_then(|pos| self.presented_press(surface, pos, avail, ui, metrics_changed));
+        self.prepare_metrics(surface, &style);
         self.remember_surface_mount(surface, viewport, ui);
         if self
             .tab_press
@@ -662,10 +663,11 @@ impl EguiDockWorkspace {
         pos: Pos2,
         avail: Rect,
         ui: &Ui,
+        metrics_changed: bool,
     ) -> Option<PresentedPress> {
         let layout = self.last_layouts.get(&surface)?;
         let mount = self.surface_mounts.get(&surface)?;
-        if !layout.motion_active
+        if (!layout.motion_active && !metrics_changed)
             || layout.direction != self.direction
             || mount.rect != avail
             || mount.clip != avail.intersect(ui.clip_rect())

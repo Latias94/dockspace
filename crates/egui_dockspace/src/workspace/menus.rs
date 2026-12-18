@@ -703,6 +703,7 @@ impl EguiDockWorkspace {
         if !already_open {
             self.claim_keyboard(surface, ctx);
             self.focused_nodes.insert(surface, tabs_node);
+            self.focused_bare_panes.remove(&surface);
             self.overflow_menu = Some(OverflowMenuState {
                 surface,
                 tabs_node,
@@ -745,6 +746,7 @@ impl EguiDockWorkspace {
         self.dismiss_context_menu(ctx);
         self.claim_keyboard(menu.surface, ctx);
         self.focused_nodes.insert(menu.surface, menu.tabs_node);
+        self.focused_bare_panes.remove(&menu.surface);
         menu.previous_focus = ctx.memory(egui::Memory::focused);
         self.context_menu = Some(menu);
         ctx.request_repaint();

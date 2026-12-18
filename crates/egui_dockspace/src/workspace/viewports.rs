@@ -444,6 +444,7 @@ impl EguiDockWorkspace {
                         self.render_passes.remove(&viewport);
                     }
                     self.focused_nodes.remove(&surface);
+                    self.focused_bare_panes.remove(&surface);
                     self.divider_hovers.remove(&surface);
                     self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
                     self.pending_tab_reveals

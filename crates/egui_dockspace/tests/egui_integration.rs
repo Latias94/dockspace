@@ -1386,7 +1386,12 @@ fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills()
     let bare = ItemId::const_new::<3>();
     let bounds = LogicalRect::new(123.35, 87.65, 244.4, 150.7).unwrap();
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 520.0));
-    let style = EguiDockStyle::default();
+    let style = EguiDockStyle::default().customize(|style| {
+        style.theme.surfaces.focus_ring = Color32::from_rgb(0xee, 0x33, 0xaa);
+        style.theme.surfaces.focused_border = Color32::from_rgb(0x33, 0xdd, 0x88);
+        style.theme.floating.border_frontmost = Color32::from_rgb(0x44, 0x99, 0xff);
+        style.theme.floating.border_inactive = Color32::from_rgb(0x77, 0x77, 0x88);
+    });
     let to_rect = |rect: LogicalRect| {
         Rect::from_min_size(
             Pos2::new(rect.x() as f32, rect.y() as f32),
@@ -1396,105 +1401,139 @@ fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills()
     let outer = to_rect(bounds);
 
     for scale in [1.25, 1.5, 1.75] {
-        let body = DockNode::equal_split(
-            Axis::Horizontal,
-            [DockNode::tabs([tabbed]), DockNode::pane(bare)],
-        )
-        .unwrap();
-        let layout = DockLayout::new([DockSurface::new(
-            MAIN_SURFACE,
-            DockRoot::new(MAIN_ROOT, DockNode::tabs([main])),
-        )
-        .with_floating(FloatingSpec::new(
-            FloatingId::const_new::<1>(),
-            DockRoot::new(RootId::const_new::<2>(), body),
-            bounds,
-        ))])
-        .unwrap();
-        let policy = DockPolicy::default().with_auto_hide_single_floating_tab_bar(false);
-        let mut ws = EguiDockWorkspace::new(layout, policy).unwrap();
-        ws.set_style(style.clone());
-        ws.dockspace_mut().activate_item(tabbed).unwrap();
-        let mut viewer = TestViewer::new(&[(main, "Main"), (tabbed, "Tabbed"), (bare, "Bare")]);
-        let mut input = RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-        input
-            .viewports
-            .get_mut(&ViewportId::ROOT)
-            .unwrap()
-            .native_pixels_per_point = Some(scale);
-        let mut output = Context::default().run_ui(input, |ui| ws.show(ui, &mut viewer));
-        output.textures_delta.clear();
-        assert!((output.pixels_per_point - scale).abs() < f32::EPSILON);
-
-        let frame = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
-        let tabs = &frame.tree.tabs[0];
-        let bare_pane = frame
-            .tree
-            .panes
-            .iter()
-            .find(|pane| pane.item == bare)
+        for focus_bare in [false, true] {
+            let body = DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::tabs([tabbed]), DockNode::pane(bare)],
+            )
             .unwrap();
-        let title = to_rect(frame.title_bounds);
-        let outline_index = |stroke| {
-            output
+            let layout = DockLayout::new([DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(MAIN_ROOT, DockNode::tabs([main])),
+            )
+            .with_floating(FloatingSpec::new(
+                FloatingId::const_new::<1>(),
+                DockRoot::new(RootId::const_new::<2>(), body),
+                bounds,
+            ))])
+            .unwrap();
+            let policy = DockPolicy::default().with_auto_hide_single_floating_tab_bar(false);
+            let mut ws = EguiDockWorkspace::new(layout, policy).unwrap();
+            ws.set_style(style.clone());
+            ws.dockspace_mut()
+                .activate_item(if focus_bare { bare } else { tabbed })
+                .unwrap();
+            let mut viewer = TestViewer::new(&[(main, "Main"), (tabbed, "Tabbed"), (bare, "Bare")]);
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut output = Context::default().run_ui(input, |ui| ws.show(ui, &mut viewer));
+            output.textures_delta.clear();
+            assert!((output.pixels_per_point - scale).abs() < f32::EPSILON);
+
+            let frame = &ws.last_layout(MAIN_SURFACE).unwrap().contained[0];
+            let tabs = &frame.tree.tabs[0];
+            let bare_pane = frame
+                .tree
+                .panes
+                .iter()
+                .find(|pane| pane.item == bare)
+                .unwrap();
+            let title = to_rect(frame.title_bounds);
+            let outline_index = |rect, stroke| {
+                output
+                    .shapes
+                    .iter()
+                    .position(|paint| {
+                        matches!(&paint.shape, egui::Shape::Rect(shape)
+                        if shape.rect == rect && shape.stroke == stroke
+                            && shape.fill == egui::Color32::TRANSPARENT
+                            && shape.stroke_kind == egui::StrokeKind::Inside)
+                    })
+                    .expect("floating outline")
+            };
+            let border = outline_index(
+                outer,
+                egui::Stroke::new(
+                    style.metrics.border_width,
+                    style.theme.floating.border_frontmost,
+                ),
+            );
+            assert_eq!(
+                painted_rects(&output)
+                    .filter(|shape| shape.rect == outer && !shape.stroke.is_empty())
+                    .count(),
+                1
+            );
+            let hairline = output
                 .shapes
                 .iter()
                 .position(|paint| {
-                    matches!(&paint.shape, egui::Shape::Rect(shape)
-                    if shape.rect == outer && shape.stroke == stroke
-                        && shape.fill == egui::Color32::TRANSPARENT
-                        && shape.stroke_kind == egui::StrokeKind::Inside)
+                    matches!(&paint.shape, egui::Shape::LineSegment { points, stroke }
+                    if *points == [title.left_bottom(), title.right_bottom()]
+                        && *stroke == style.border_stroke())
                 })
-                .expect("floating outline")
-        };
-        let border = outline_index(egui::Stroke::new(
-            style.metrics.border_width,
-            style.theme.floating.border_frontmost,
-        ));
-        assert_eq!(
-            painted_rects(&output)
-                .filter(|shape| shape.rect == outer && !shape.stroke.is_empty())
-                .count(),
-            1
-        );
-        let hairline = output
-            .shapes
-            .iter()
-            .position(|paint| {
-                matches!(&paint.shape, egui::Shape::LineSegment { points, stroke }
-                if *points == [title.left_bottom(), title.right_bottom()]
-                    && *stroke == style.border_stroke())
-            })
-            .expect("title bar hairline");
-        for (rect, color) in [
-            (outer, style.theme.floating.bg),
-            (title, style.theme.floating.title_bg_frontmost),
-            (to_rect(tabs.bounds), style.theme.surfaces.pane),
-            (
-                to_rect(tabs.header_bounds.unwrap()),
-                style.theme.tabs.bar_bg,
-            ),
-            (to_rect(bare_pane.layout_bounds), style.theme.surfaces.pane),
-        ] {
-            let fill = output
-                .shapes
-                .iter()
-                .rposition(|paint| {
-                    matches!(&paint.shape, egui::Shape::Rect(shape)
-                    if shape.rect == rect && shape.fill == color)
-                })
-                .expect("floating fill");
-            assert!(fill < border, "fill {rect:?} covers the border at {scale}x");
+                .expect("title bar hairline");
+            for (rect, color) in [
+                (outer, style.theme.floating.bg),
+                (title, style.theme.floating.title_bg_frontmost),
+                (to_rect(tabs.bounds), style.theme.surfaces.pane),
+                (
+                    to_rect(tabs.header_bounds.unwrap()),
+                    style.theme.tabs.bar_bg,
+                ),
+                (to_rect(bare_pane.layout_bounds), style.theme.surfaces.pane),
+            ] {
+                let fill = output
+                    .shapes
+                    .iter()
+                    .rposition(|paint| {
+                        matches!(&paint.shape, egui::Shape::Rect(shape)
+                        if shape.rect == rect && shape.fill == color)
+                    })
+                    .expect("floating fill");
+                assert!(fill < border, "fill {rect:?} covers the border at {scale}x");
+                assert!(
+                    fill < hairline,
+                    "fill {rect:?} covers the hairline at {scale}x"
+                );
+            }
+            assert!(hairline < border, "at {scale}x");
+            assert_eq!(output.shapes[border].clip_rect, screen);
             assert!(
-                fill < hairline,
-                "fill {rect:?} covers the hairline at {scale}x"
+                painted_rects(&output)
+                    .all(|shape| shape.stroke.color != style.theme.surfaces.focused_border),
+                "floating frame should use focus_ring rather than docked focused_border"
             );
+            let focus_ring_stroke = egui::Stroke::new(
+                style.metrics.focus_border_width,
+                style.theme.surfaces.focus_ring,
+            );
+            if focus_bare {
+                let bare_rect = to_rect(bare_pane.layout_bounds);
+                let ring = outline_index(bare_rect, focus_ring_stroke);
+                let normal_border = outline_index(bare_rect, style.border_stroke());
+                assert!(
+                    normal_border < ring && ring < hairline && hairline < border,
+                    "expected floating focus ring order normal < ring < hairline < border at {scale}x"
+                );
+                let expected_clip = to_rect(bare_pane.clip_bounds)
+                    .intersect(to_rect(frame.clip_bounds))
+                    .intersect(screen);
+                assert_eq!(output.shapes[ring].clip_rect, expected_clip);
+            } else {
+                assert!(
+                    painted_rects(&output).all(|shape| shape.stroke != focus_ring_stroke),
+                    "unfocused bare pane must not paint floating focus ring"
+                );
+            }
         }
-        assert!(hairline < border, "at {scale}x");
-        assert_eq!(output.shapes[border].clip_rect, screen);
     }
 }
 

@@ -295,8 +295,10 @@ impl<'a> Workbench<'a> {
         });
         let style = EguiDockStyle::default().customize(|style| {
             style.theme.tabs.active_indicator = Color32::from_rgb(197, 63, 174);
+            style.theme.tabs.unfocused_indicator = Color32::from_rgb(112, 92, 134);
             style.theme.surfaces.focused_border = Color32::from_rgb(77, 166, 209);
-            style.theme.surfaces.focus_ring = style.theme.surfaces.focused_border;
+            style.theme.surfaces.focus_ring = Color32::from_rgb(232, 146, 48);
+            style.theme.floating.border_frontmost = Color32::from_rgb(86, 198, 128);
         });
         ws.set_style(style.clone());
         let ctx = Context::default();
@@ -747,18 +749,52 @@ impl<'a> Workbench<'a> {
             .filter_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape)
                     if shape.fill == Color32::TRANSPARENT
-                        && shape.stroke.color == self.style.theme.surfaces.focused_border
+                        && [
+                            self.style.theme.surfaces.focused_border,
+                            self.style.theme.surfaces.focus_ring,
+                        ]
+                        .contains(&shape.stroke.color)
                         && shape.rect.intersect(clipped.clip_rect).is_positive() =>
                 {
                     Some(shape.rect)
                 }
                 _ => None,
             })
-            .filter(|frame| !tabs.iter().any(|tab| frame.contains_rect(*tab)))
+            .collect::<Vec<_>>();
+        if !self.focused {
+            assert!(
+                tabs.is_empty() && frames.is_empty(),
+                "unfocused OS window painted active focus accents: tabs={tabs:?}, frames={frames:?}"
+            );
+            return;
+        }
+        assert!(tabs.len() <= 1, "multiple focused tab indicators: {tabs:?}");
+        assert!(
+            frames.len() <= 1,
+            "multiple focused container outlines: {frames:?}"
+        );
+        let focused_tabs_bounds: Vec<Rect> = self
+            .layout()
+            .all_tabs()
+            .filter_map(|container| {
+                let header = rect(container.header_bounds?, self.origin);
+                tabs.iter()
+                    .any(|accent| header.expand(0.5).contains_rect(*accent))
+                    .then(|| rect(container.bounds, self.origin))
+            })
+            .collect();
+        let independent_frames = frames
+            .iter()
+            .filter(|frame| {
+                !tabs.iter().any(|tab| frame.contains_rect(*tab))
+                    && !focused_tabs_bounds
+                        .iter()
+                        .any(|bounds| bounds.expand(0.5).contains_rect(**frame))
+            })
             .count();
         assert!(
-            tabs.len() + frames <= 1,
-            "multiple focused containers: {tabs:?}, {frames} floating outlines"
+            tabs.len() + independent_frames <= 1,
+            "multiple focused containers: {tabs:?}, {independent_frames} independent outlines"
         );
     }
 
@@ -768,11 +804,7 @@ impl<'a> Workbench<'a> {
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape)
-                    if [
-                        self.style.theme.tabs.active_indicator,
-                        self.style.theme.tabs.active_indicator.gamma_multiply(0.42),
-                    ]
-                    .contains(&shape.fill)
+                    if shape.fill == self.style.theme.tabs.active_indicator
                         && shape.rect.height() <= 2.01 =>
                 {
                     let visible = shape.rect.intersect(clipped.clip_rect);
