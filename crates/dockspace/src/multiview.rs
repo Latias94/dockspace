@@ -1,11 +1,12 @@
 //! Lightweight Dear ImGui-style desktop multiviewport types for cross-window docking and live tear-off.
 
+use crate::error::DockError;
 use crate::geometry::{
     EdgeInsets, GeometryError, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect,
     ScaleFactor,
 };
 use crate::ids::SurfaceId;
-use crate::model::ViewportCoordinateSpace;
+use crate::model::{ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState};
 
 /// Desktop work area and DPI scale of one OS display monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,9 +62,157 @@ impl MonitorWorkArea {
             bounds,
             coordinate_space: ViewportCoordinateSpace::Logical,
             scale_factor: backing_scale_factor,
-            desktop_unit_scale: ScaleFactor::new(1.0).expect("1.0 is a valid scale factor"),
+            desktop_unit_scale: ScaleFactor::ONE,
             is_primary,
         }
+    }
+}
+
+/// Host constraints for restoring a saved viewport onto the current desktop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementOptions {
+    /// Coordinate convention of the supplied monitors.
+    pub target_coordinate_space: ViewportCoordinateSpace,
+    /// Requested minimum logical width, capped by the work area.
+    pub min_logical_width: f64,
+    /// Requested minimum logical height, capped by the work area.
+    pub min_logical_height: f64,
+    /// Backing scale when monitor enumeration is unavailable.
+    pub default_scale: ScaleFactor,
+}
+
+impl PlacementOptions {
+    /// Uses a 240 by 180 logical minimum and a unit fallback scale.
+    #[must_use]
+    pub const fn new(target_coordinate_space: ViewportCoordinateSpace) -> Self {
+        Self {
+            target_coordinate_space,
+            min_logical_width: 240.0,
+            min_logical_height: 180.0,
+            default_scale: ScaleFactor::ONE,
+        }
+    }
+
+    /// Sets the logical minimum. Both dimensions must be finite and at least one.
+    #[must_use]
+    pub const fn with_min_size(mut self, width: f64, height: f64) -> Self {
+        self.min_logical_width = width;
+        self.min_logical_height = height;
+        self
+    }
+
+    /// Sets the fallback backing scale.
+    #[must_use]
+    pub const fn with_default_scale(mut self, scale: ScaleFactor) -> Self {
+        self.default_scale = scale;
+        self
+    }
+}
+
+/// Restored outer bounds and scale in the host's desktop coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedPlacement {
+    /// Restored normal frame, clamped to the selected work area when available.
+    pub bounds: PhysicalRect,
+    /// Desktop unit convention for the frame.
+    pub coordinate_space: ViewportCoordinateSpace,
+    /// Backing pixel density.
+    pub scale_factor: ScaleFactor,
+    /// Desktop units per logical point.
+    pub desktop_unit_scale: ScaleFactor,
+    /// Index in the supplied monitor list, or None for an empty list.
+    pub monitor_index: Option<usize>,
+    /// Saved presentation state to apply after positioning.
+    pub state: ViewportWindowState,
+}
+
+impl ViewportPlacement {
+    /// Restores logical size on the monitor containing or nearest the converted center.
+    /// With monitors, coordinates in the target space retain their desktop origin.
+    /// Without monitors, the fallback scale converts both logical size and origin.
+    pub fn resolve_for_monitors(
+        &self,
+        monitors: &[MonitorWorkArea],
+        options: PlacementOptions,
+    ) -> Result<ResolvedPlacement, DockError> {
+        self.validate()?;
+        if [options.min_logical_width, options.min_logical_height]
+            .iter()
+            .any(|&n| !n.is_finite() || n < 1.0)
+        {
+            return Err(DockError::InvalidLayout(
+                "minimum viewport dimensions must be finite and at least one",
+            ));
+        }
+        let coordinate_space = options.target_coordinate_space;
+        let units = |space, scale| match space {
+            ViewportCoordinateSpace::Logical => ScaleFactor::ONE,
+            ViewportCoordinateSpace::Physical => scale,
+        };
+        let saved = units(self.coordinate_space, ScaleFactor::new(self.scale_factor)?).get();
+        let logical_width = self.bounds.width() / saved;
+        let logical_height = self.bounds.height() / saved;
+        let cross_space = coordinate_space != self.coordinate_space;
+        let monitor_index =
+            if let Some(primary) = monitors.iter().find(|m| m.is_primary).or(monitors.first()) {
+                let probe = if cross_space {
+                    let ratio = units(coordinate_space, primary.scale_factor).get() / saved;
+                    PhysicalRect::new(
+                        self.bounds.x() * ratio,
+                        self.bounds.y() * ratio,
+                        self.bounds.width() * ratio,
+                        self.bounds.height() * ratio,
+                    )?
+                } else {
+                    self.bounds
+                };
+                let center = probe.center();
+                // A seam has distance zero to both displays, but belongs to only one.
+                monitors
+                    .iter()
+                    .position(|m| m.work_area.contains(center))
+                    .or_else(|| {
+                        monitors
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                a.work_area
+                                    .distance_to_point(center)
+                                    .total_cmp(&b.work_area.distance_to_point(center))
+                            })
+                            .map(|(index, _)| index)
+                    })
+            } else {
+                None
+            };
+        let monitor = monitor_index.map(|index| &monitors[index]);
+        let scale_factor = monitor.map_or(options.default_scale, |m| m.scale_factor);
+        let desktop_unit_scale = units(coordinate_space, scale_factor);
+        let unit = desktop_unit_scale.get();
+        let ratio = if cross_space || monitor.is_none() {
+            unit / saved
+        } else {
+            1.0
+        };
+        let mut x = self.bounds.x() * ratio;
+        let mut y = self.bounds.y() * ratio;
+        let mut width = logical_width.max(options.min_logical_width) * unit;
+        let mut height = logical_height.max(options.min_logical_height) * unit;
+        if let Some(monitor) = monitor {
+            let area = monitor.work_area;
+            width = width.min(area.width());
+            height = height.min(area.height());
+            x = x.clamp(area.x(), (area.max().x() - width).max(area.x()));
+            y = y.clamp(area.y(), (area.max().y() - height).max(area.y()));
+        }
+        Ok(ResolvedPlacement {
+            bounds: PhysicalRect::new(x, y, width, height)?,
+            coordinate_space,
+            scale_factor,
+            desktop_unit_scale,
+            monitor_index,
+            state: self.state,
+        })
     }
 }
 
@@ -125,19 +274,43 @@ impl ViewportSnapshot {
     ) -> Result<Self, GeometryError> {
         let logical_bounds = LogicalRect::from_min_size(LogicalPoint::ZERO, window_logical_size)?
             .inset(chrome_insets)?;
+        Self::from_client_origin_and_element(
+            surface,
+            outer_bounds,
+            window_client_bounds.min(),
+            logical_bounds,
+            Some(window_client_bounds),
+            scale_factor,
+            desktop_unit_scale,
+            is_focused,
+        )
+    }
+
+    /// Projects the logical docking element from the OS client origin into desktop units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_client_origin_and_element(
+        surface: SurfaceId,
+        outer_bounds: PhysicalRect,
+        client_origin: PhysicalPoint,
+        element_bounds: LogicalRect,
+        window_client_bounds: Option<PhysicalRect>,
+        scale_factor: ScaleFactor,
+        desktop_unit_scale: ScaleFactor,
+        is_focused: bool,
+    ) -> Result<Self, GeometryError> {
         let units = desktop_unit_scale.get();
         let client_bounds = PhysicalRect::new(
-            window_client_bounds.x() + logical_bounds.x() * units,
-            window_client_bounds.y() + logical_bounds.y() * units,
-            logical_bounds.width() * units,
-            logical_bounds.height() * units,
+            client_origin.x() + element_bounds.x() * units,
+            client_origin.y() + element_bounds.y() * units,
+            element_bounds.width() * units,
+            element_bounds.height() * units,
         )?;
         Ok(Self {
             surface,
             outer_bounds,
             client_bounds,
-            window_client_bounds: Some(window_client_bounds),
-            logical_bounds,
+            window_client_bounds,
+            logical_bounds: element_bounds,
             desktop_unit_scale,
             scale_factor,
             is_focused,

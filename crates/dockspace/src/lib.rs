@@ -98,16 +98,16 @@ pub use interaction::{
 };
 pub use layout::{
     ContainerChromeKind, ContainerChromeQuery, DefaultMetrics, DropGuideButton, DropGuideCluster,
-    FloatingChromeQuery, GuideClusterScope, LayoutMetrics, ResizeEdgeSlot, ResolvedGridShape,
-    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter,
-    SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceLayout, TabDwellIndicator, TabGapIndicator,
-    resolve_grid_shape,
+    FloatingChromeQuery, FloatingTitleTarget, GuideClusterScope, LayoutMetrics, ResizeEdgeSlot,
+    ResolvedGridShape, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane,
+    SolvedSplitter, SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceLayout, TabDwellIndicator,
+    TabGapIndicator, resolve_grid_shape, resolve_tab_gap_index,
 };
 pub use model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockMode, EdgeDockPolicy, EdgeDockSpec,
     FloatingRebaseMode, FloatingSpec, GridShape, ItemLocation, RootAllocation, SurfaceKind,
-    TabDecl, TabMemberInfo, ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState,
-    ZoomTarget,
+    TabDecl, TabMemberInfo, TabSelection, ViewportCoordinateSpace, ViewportPlacement,
+    ViewportWindowState, ZoomTarget, select_tab_keys,
 };
 #[cfg(feature = "motion")]
 pub use motion::{
@@ -115,7 +115,9 @@ pub use motion::{
     RectMotion, RectMotionSample, RectVelocity, Transition,
 };
 #[cfg(feature = "multiview")]
-pub use multiview::{DesktopDragInput, MonitorWorkArea, ViewportSnapshot};
+pub use multiview::{
+    DesktopDragInput, MonitorWorkArea, PlacementOptions, ResolvedPlacement, ViewportSnapshot,
+};
 #[cfg(feature = "serde")]
 pub use persistence::{
     DOCK_DOCUMENT_SCHEMA_VERSION, DockDocument, ExternalKey, ItemKeyMap, RestoreReport,

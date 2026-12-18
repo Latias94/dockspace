@@ -21,7 +21,7 @@ dockspace = { workspace = true, default-features = false, features = ["multiview
 raw-window-handle.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -59,7 +59,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSDate", "NSRunLoop"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-x11rb = { version = "0.13", optional = true, features = ["shape", "randr"] }
+x11rb = { version = "0.14", optional = true, features = ["shape", "randr"] }
 
 [features]
 default = ["x11"]

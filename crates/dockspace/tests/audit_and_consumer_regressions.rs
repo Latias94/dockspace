@@ -2323,36 +2323,32 @@ fn provisional_preview_cannot_receive_persistent_mutations_and_hides_on_probe_dr
     assert!(
         matches!(resumed.target, Some(DragTarget::NativeTearOff { surface, .. }) if surface == preview)
     );
+    let effects = ds.drain_effects();
     assert_eq!(
-        resumed.effects[0],
+        effects[0],
         DockEffect::SetSurfaceVisible {
             surface: preview,
             visible: true
         }
     );
     assert!(
-        resumed
-            .effects
+        effects
             .iter()
             .all(|effect| !matches!(effect, DockEffect::CreateProvisionalSurface { .. }))
     );
-    ds.drain_effects();
     update.desktop = None;
     update.surface = None;
     let after_dropout = ds.update_drag(&update, &DefaultMetrics).unwrap();
     assert_eq!(after_dropout.target, None);
     assert_eq!(
-        after_dropout.effects,
+        ds.drain_effects(),
         [DockEffect::SetSurfaceVisible {
             surface: preview,
             visible: false
         }]
     );
-    assert_eq!(
-        ds.update_drag(&update, &DefaultMetrics).unwrap().effects,
-        [] as [DockEffect; 0]
-    );
-    ds.drain_effects();
+    ds.update_drag(&update, &DefaultMetrics).unwrap();
+    assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
     assert_eq!(ds.commit_drag(), Ok(DragCommitOutcome::NoOp));
     assert_eq!(
         ds.drain_effects(),
@@ -3415,7 +3411,8 @@ fn drag_preview_and_tab_gap_report_their_target_paint_layer() {
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
     drag_item(&mut ds, item(2));
     for (position, layer) in [
-        (pt(400.0, 60.0), None),
+        // Hit the exposed outer pill. The local compass is entirely behind the frames.
+        (pt(12.0, 300.0), None),
         (pt(210.0, 210.0), Some(back)),
         (pt(410.0, 270.0), Some(front)),
     ] {
@@ -3433,7 +3430,7 @@ fn drag_preview_and_tab_gap_report_their_target_paint_layer() {
             .unwrap();
         assert!(overlay.drop_allowed);
         assert!(overlay.drop_preview.is_some());
-        assert_eq!(overlay.target_floating, layer);
+        assert_eq!(overlay.target_floating(), layer);
     }
     let back_node = ds.item_location(item(3)).unwrap().node;
     let mut update = local_drag_update(MAIN_SURFACE, pt(210.0, 145.0), bounds);
@@ -3450,7 +3447,7 @@ fn drag_preview_and_tab_gap_report_their_target_paint_layer() {
         .unwrap()
         .overlay
         .unwrap();
-    assert_eq!(overlay.target_floating, Some(back));
+    assert_eq!(overlay.target_floating(), Some(back));
     assert_eq!(overlay.tab_gap.unwrap().tabs_node, back_node);
     assert!(overlay.drop_preview.is_none());
     ds.cancel_drag();
@@ -3466,7 +3463,7 @@ fn drag_preview_and_tab_gap_report_their_target_paint_layer() {
         )
         .unwrap();
     assert!(preview.overlay.drop_allowed && preview.overlay.is_external_drag);
-    assert_eq!(preview.overlay.target_floating, Some(back));
+    assert_eq!(preview.overlay.target_floating(), Some(back));
     assert_eq!(preview.overlay.tab_gap.unwrap().tabs_node, back_node);
     assert_eq!(
         preview.overlay.hovered_tab_dwell,
@@ -3489,7 +3486,7 @@ fn drag_preview_and_tab_gap_report_their_target_paint_layer() {
             .unwrap();
         assert_eq!(layout.motion_active, motion_active);
         let overlay = layout.overlay.unwrap();
-        assert_eq!(overlay.target_floating, Some(back));
+        assert_eq!(overlay.target_floating(), Some(back));
         assert_eq!(
             overlay.hovered_tab_dwell.unwrap().progress.to_bits(),
             progress.to_bits()
@@ -3528,7 +3525,7 @@ fn drag_overlays_distinguish_rejections_from_valid_floating_and_docking_targets(
     ));
     assert!(overlay(&ds).drop_allowed);
     assert!(overlay(&ds).floating_preview.is_some());
-    assert!(overlay(&ds).target_floating.is_none());
+    assert!(overlay(&ds).target_floating().is_none());
 
     ds.policy_mut()
         .item_rules
@@ -3650,7 +3647,7 @@ fn over_own_chrome_suppresses_tear_off_and_cancels_cleanly() {
     });
     let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
     assert_eq!(status.target, None);
-    assert_eq!(status.effects, [] as [DockEffect; 0]);
+    assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
     assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
     assert_eq!(ds.surfaces(), [MAIN_SURFACE]);
 }
@@ -3680,6 +3677,7 @@ fn desktop_tear_off_hides_an_existing_preview_if_drag_permission_is_revoked() {
     else {
         panic!("expected a provisional tear-off");
     };
+    ds.drain_effects();
     for policy in [
         DockPolicy::new().with_item_rule(item(2), ItemPolicyRule::default().with_draggable(false)),
         DockPolicy {
@@ -3692,19 +3690,14 @@ fn desktop_tear_off_hides_an_existing_preview_if_drag_permission_is_revoked() {
         let status = rejected.update_drag(&update, &DefaultMetrics).unwrap();
         assert_eq!(status.target, None);
         assert_eq!(
-            status.effects,
+            rejected.drain_effects(),
             [DockEffect::SetSurfaceVisible {
                 surface,
                 visible: false
             }]
         );
-        assert_eq!(
-            rejected
-                .update_drag(&update, &DefaultMetrics)
-                .unwrap()
-                .effects,
-            []
-        );
+        rejected.update_drag(&update, &DefaultMetrics).unwrap();
+        assert_eq!(rejected.drain_effects(), []);
         assert_eq!(rejected.commit_drag().unwrap(), DragCommitOutcome::NoOp);
     }
 }

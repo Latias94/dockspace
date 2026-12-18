@@ -34,13 +34,13 @@ codegen-units = 1
 dockspace = { version = "0.7.0", path = "crates/dockspace", default-features = false }
 dockspace_chrome = { version = "0.7.0", path = "crates/dockspace_chrome" }
 dockspace_os = { version = "0.7.0", path = "crates/dockspace_os", default-features = false }
-eframe = { version = "0.38.0", default-features = false }
-egui = { version = "0.38.0", default-features = false }
+eframe = { version = "0.38.1", default-features = false }
+egui = { version = "0.38.1", default-features = false }
 gpui = { version = "0.3.0", default-features = false }
 proptest = "1.12.0"
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 
 [workspace.lints.rust]

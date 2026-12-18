@@ -520,3 +520,17 @@ fn origin_shift_keeps_animated_splitter_centered_in_wide_gap() {
             .unwrap()
     );
 }
+
+#[test]
+fn closing_drawer_uses_model_intent_during_reflow() {
+    let mut ds = workspace(
+        surface().with_edge_dock(drawer(DockSide::Left, 10, 180.0).with_collapsed_strip(20.0)),
+    );
+    assert!(mixed_frame(&mut ds, LTR, 0).edge_docks[0].can_collapse());
+    ds.toggle_edge_dock(MAIN_SURFACE, DockSide::Left).unwrap();
+    mixed_frame(&mut ds, LTR, 10);
+    let mid = mixed_frame(&mut ds, LTR, 110);
+    let dock = &mid.edge_docks[0];
+    assert!(mid.motion_active && dock.open && dock.tree.is_some());
+    assert!(dock.can_expand() && dock.can_toggle() && !dock.can_collapse());
+}

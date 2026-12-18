@@ -973,17 +973,16 @@ fuzz_target!(|input: FuzzInput| {
                             update.over_own_chrome || (use_desktop && desktop_own);
                         let status = ds.update_drag(&update, &m);
                         let effects = ds.drain_effects();
+                        assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
                         if require_ok {
                             let status =
                                 status.expect("valid desktop OwnChrome sample must succeed");
-                            assert_eq!(status.effects, effects);
                             assert_eq!(status.hover_state, DragHoverState::OwnChrome);
                             assert!(status.target.is_none());
                             assert!(status.next_timer.is_none());
                             preview.observe(&ds, effects);
                             assert!(!preview.visible);
                         } else if let Ok(status) = status {
-                            assert_eq!(status.effects, effects);
                             assert_eq!(
                                 status.target.is_some(),
                                 status.hover_state == DragHoverState::Target

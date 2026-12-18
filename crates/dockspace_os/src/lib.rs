@@ -96,6 +96,30 @@ impl NativeWindowKey {
     }
 }
 
+/// Complete desktop geometry of a native window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeWindowGeometry {
+    /// Platform identity for hit testing.
+    pub key: NativeWindowKey,
+    /// Current outer frame in desktop coordinates.
+    pub outer_bounds: PhysicalRect,
+    /// Top-left client point in desktop coordinates.
+    pub client_origin: PhysicalPoint,
+}
+
+/// Returns a complete geometry sample only when every component is available.
+#[must_use]
+pub fn window_geometry(handle: WindowHandle<'_>) -> Option<NativeWindowGeometry> {
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    return x11::DEFAULT_DISPLAY.window_geometry(handle);
+    #[cfg(not(all(unix, not(target_os = "macos"), feature = "x11")))]
+    Some(NativeWindowGeometry {
+        key: NativeWindowKey::from_handle(handle)?,
+        outer_bounds: window_outer_bounds(handle)?,
+        client_origin: window_client_origin(handle)?,
+    })
+}
+
 /// Capabilities actually available on the current runtime platform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -219,7 +243,10 @@ pub struct NativeWindowPlacementSnapshot {
 /// read the state in this case and retain previously saved normal bounds.
 #[must_use]
 pub fn window_placement(handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
-    let snapshot = window_placement_snapshot(handle)?;
+    complete_placement(window_placement_snapshot(handle)?)
+}
+
+fn complete_placement(snapshot: NativeWindowPlacementSnapshot) -> Option<NativeWindowPlacement> {
     Some(NativeWindowPlacement {
         normal_bounds: snapshot.normal_bounds?,
         state: snapshot.state,
@@ -419,11 +446,13 @@ pub fn set_window_dark_mode(handle: WindowHandle<'_>, dark: bool) -> bool {
 #[cfg(test)]
 #[test]
 #[allow(unsafe_code)]
-fn window_dark_mode_rejects_an_unsupported_handle() {
+fn window_probes_and_dark_mode_reject_an_unsupported_handle() {
     use raw_window_handle::{RawWindowHandle, WebWindowHandle};
 
     // SAFETY: A WebWindowHandle contains only an integer ID, not a borrowed pointer.
     let handle = unsafe { WindowHandle::borrow_raw(RawWindowHandle::Web(WebWindowHandle::new(1))) };
+    assert!(window_geometry(handle).is_none());
+    assert!(window_placement(handle).is_none());
     assert!(!set_window_dark_mode(handle, true));
     assert!(!set_window_dark_mode(handle, false));
 }

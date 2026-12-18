@@ -916,3 +916,61 @@ pub struct TabMemberInfo {
     /// Whether this tab is currently selected.
     pub selected: bool,
 }
+
+impl TabMemberInfo {
+    /// Creates a visible, unselected member without a custom title.
+    pub const fn new(key: TabKey) -> Self {
+        Self {
+            key,
+            item: key.item(),
+            visible: true,
+            selected: false,
+            layout_title: None,
+        }
+    }
+}
+
+/// Set of visible tabs to act on in a single container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabSelection {
+    /// All visible members.
+    All,
+    /// Visible members except the anchor.
+    Others(TabKey),
+    /// Visible members physically to the right of the anchor.
+    RightOf(TabKey),
+}
+
+/// Selects visible keys in model order. Missing anchors yield an empty selection.
+#[must_use]
+pub fn select_tab_keys(
+    members: &[TabMemberInfo],
+    selection: TabSelection,
+    direction: crate::LayoutDirection,
+) -> Vec<TabKey> {
+    let anchor = match selection {
+        TabSelection::All => None,
+        TabSelection::Others(key) | TabSelection::RightOf(key) => {
+            let Some(index) = members.iter().position(|m| m.key == key) else {
+                return Vec::new();
+            };
+            Some(index)
+        }
+    };
+    members
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| {
+            m.visible
+                && match selection {
+                    TabSelection::All => true,
+                    TabSelection::Others(_) => Some(*i) != anchor,
+                    TabSelection::RightOf(_) if direction == crate::LayoutDirection::Rtl => {
+                        Some(*i) < anchor
+                    }
+                    TabSelection::RightOf(_) => Some(*i) > anchor,
+                }
+        })
+        .map(|(_, m)| m.key)
+        .collect()
+}

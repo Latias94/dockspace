@@ -869,6 +869,15 @@ pub struct PhysicalRect {
 }
 
 impl PhysicalRect {
+    /// Returns the geometric center in desktop units.
+    #[must_use]
+    pub fn center(self) -> PhysicalPoint {
+        PhysicalPoint {
+            x: self.min.x + self.width() * 0.5,
+            y: self.min.y + self.height() * 0.5,
+        }
+    }
+
     /// Shortest Euclidean distance to this rectangle in desktop units.
     pub fn distance_to_point(self, point: PhysicalPoint) -> f64 {
         (point.x - point.x.clamp(self.min.x, self.max.x))
@@ -985,6 +994,9 @@ impl PhysicalRect {
 pub struct ScaleFactor(f64);
 
 impl ScaleFactor {
+    /// One desktop unit per logical point.
+    pub const ONE: Self = Self(1.0);
+
     /// Constructs a finite, strictly positive target scale factor.
     ///
     /// # Errors

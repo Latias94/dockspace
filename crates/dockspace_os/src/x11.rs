@@ -26,8 +26,8 @@ use crate::coords::x11::{
 };
 use crate::x11_input::InputShapes;
 use crate::{
-    NativeMonitor, NativeWindowKey, NativeWindowPlacementSnapshot, NativeWindowState,
-    PlatformCapabilities,
+    NativeMonitor, NativeWindowGeometry, NativeWindowKey, NativeWindowPlacement,
+    NativeWindowPlacementSnapshot, NativeWindowState, PlatformCapabilities,
 };
 
 const ICCCM_ICONIC_STATE: u32 = 3;
@@ -412,12 +412,12 @@ fn window_state(
     ))
 }
 
-fn raw_outer_bounds(
+fn raw_geometry(
     conn: &RustConnection,
     window: Window,
     geom: &GetGeometryReply,
     override_redirect: bool,
-) -> Result<Option<PhysicalRect>, ReplyError> {
+) -> Result<Option<NativeWindowGeometry>, ReplyError> {
     let Some(origin) = client_origin(conn, window, geom.root)? else {
         return Ok(None);
     };
@@ -430,7 +430,12 @@ fn raw_outer_bounds(
     let extents = frame_extents(conn, window, geom, override_redirect)?;
     Ok(client
         .ok()
-        .and_then(|client| expand_client_bounds(client, extents)))
+        .and_then(|client| expand_client_bounds(client, extents))
+        .map(|outer_bounds| NativeWindowGeometry {
+            key: key_from_xid(window),
+            outer_bounds,
+            client_origin: origin,
+        }))
 }
 
 fn request_window_manager(
@@ -638,15 +643,36 @@ impl X11Display {
     /// Returns the visible outer frame of a window on this X screen.
     #[must_use]
     pub fn window_outer_bounds(&self, handle: WindowHandle<'_>) -> Option<PhysicalRect> {
+        Some(self.window_geometry(handle)?.outer_bounds)
+    }
+
+    /// Samples the key, outer frame and client origin together on this X screen.
+    #[must_use]
+    pub fn window_geometry(&self, handle: WindowHandle<'_>) -> Option<NativeWindowGeometry> {
         self.with_window(handle, |x11, window, geom| {
             let conn = &x11.conn;
             let attrs = conn.get_window_attributes(window)?.reply()?;
             if window_state(conn, window, attrs.map_state)? == NativeWindowState::Minimized {
                 return Ok(None);
             }
-            raw_outer_bounds(conn, window, geom, attrs.override_redirect)
+            raw_geometry(conn, window, geom, attrs.override_redirect)
         })
         .flatten()
+    }
+
+    /// Returns a placement only when restored bounds are available.
+    #[must_use]
+    pub fn window_placement(&self, handle: WindowHandle<'_>) -> Option<NativeWindowPlacement> {
+        crate::complete_placement(self.window_placement_snapshot(handle)?)
+    }
+
+    /// Work areas for all displays on this X screen.
+    #[must_use]
+    pub fn monitor_work_areas(&self) -> Vec<MonitorWorkArea> {
+        self.native_monitors()
+            .into_iter()
+            .map(|monitor| monitor.work_area)
+            .collect()
     }
 
     /// Returns the state and any restored outer bounds of a window on this X screen.
@@ -660,7 +686,8 @@ impl X11Display {
             let attrs = conn.get_window_attributes(window)?.reply()?;
             let state = window_state(conn, window, attrs.map_state)?;
             let normal_bounds = if state == NativeWindowState::Normal {
-                raw_outer_bounds(conn, window, geom, attrs.override_redirect)?
+                raw_geometry(conn, window, geom, attrs.override_redirect)?
+                    .map(|sample| sample.outer_bounds)
             } else {
                 None
             };

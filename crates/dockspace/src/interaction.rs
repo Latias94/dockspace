@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::error::DockError;
+#[cfg(feature = "multiview")]
 use crate::events::DockEffect;
 #[cfg(feature = "multiview")]
 use crate::geometry::PhysicalRect;
@@ -261,6 +262,7 @@ pub enum DragTarget {
 }
 
 /// Summary returned by [`crate::Dockspace::update_drag`].
+/// Effects are delivered through [`crate::Dockspace::drain_effects`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragStatus {
     /// Classification used for cursor feedback.
@@ -269,8 +271,6 @@ pub struct DragStatus {
     pub target: Option<DragTarget>,
     /// Next monotonic timer deadline (for dwell-to-activate-tab), if armed.
     pub next_timer: Option<Duration>,
-    /// Platform/UI effects produced during this update (e.g. provisional tear-off window updates).
-    pub effects: Vec<DockEffect>,
 }
 
 /// Semantic result of committing an active drag via [`crate::Dockspace::commit_drag`].
@@ -380,10 +380,7 @@ impl ActiveDrag {
 
     pub(crate) fn invalidate_target(&mut self) {
         self.target = None;
-        self.overlay = SolvedOverlay {
-            drop_allowed: false,
-            ..SolvedOverlay::default()
-        };
+        self.overlay = SolvedOverlay::rejected();
         self.dwell = None;
     }
 
@@ -413,11 +410,7 @@ pub(crate) struct ExternalDragState {
 impl ExternalDragState {
     pub(crate) fn invalidate_target(&mut self) {
         self.target = None;
-        self.overlay = SolvedOverlay {
-            is_external_drag: true,
-            drop_allowed: false,
-            ..SolvedOverlay::default()
-        };
+        self.overlay = SolvedOverlay::external_rejected();
         self.dwell = None;
     }
 }
@@ -542,6 +535,9 @@ impl DragViewport {
     }
 }
 
+/// Malformed host input must suppress the contained-float fallback too.
+pub(crate) struct InvalidTabSlot;
+
 /// Resolves the drop target and overlay for `point` on `surface`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_surface_drop(
@@ -554,47 +550,44 @@ pub(crate) fn resolve_surface_drop(
     previous_target: Option<DragTarget>,
     excluded_source: Option<DragSource>,
     allow_docking: bool,
-) -> (Option<DragTarget>, SolvedOverlay) {
+) -> Result<(Option<DragTarget>, SolvedOverlay), InvalidTabSlot> {
     let owner = layout.hit_owner_at(point, excluded_source);
-    if !allow_docking || policy.locked || !policy.allow_docking || owner.is_none() {
-        return (
-            None,
-            SolvedOverlay {
-                drop_allowed: false,
-                ..SolvedOverlay::default()
-            },
-        );
+    let slot = tab_slot.filter(|slot| slot.surface == layout.surface);
+    if let Some(slot) = slot
+        && let Some(tabs) = layout.tabs(slot.tabs_node)
+        && slot.index > tabs.members.len()
+    {
+        return Err(InvalidTabSlot);
     }
-
-    let owner = owner.expect("checked hit owner");
+    let Some(owner) = owner.filter(|_| allow_docking && !policy.locked && policy.allow_docking)
+    else {
+        return Ok((None, SolvedOverlay::rejected()));
+    };
     let solved = layout.owner_tree(owner);
 
     // A native TabBar slot takes precedence within the hit-tested paint layer.
-    if let Some(slot) = tab_slot
-        && slot.surface == layout.surface
+    if let Some(slot) = slot
         && let Some(tabs) =
             solved.and_then(|tree| tree.tabs.iter().find(|tabs| tabs.node == slot.tabs_node))
         && can_drop_into_tab_gap(tree, policy, excluded_source, tabs.node)
-        && layout.has_visible_tab_header_excluding(tabs.node, excluded_source)
+        && layout.tab_header_visible(tabs.node, excluded_source)
         && let Some(header_bounds) = tabs.header_bounds
     {
-        return (
+        return Ok((
             Some(DragTarget::TabGap {
                 surface: layout.surface,
                 tabs_node: tabs.node,
                 index: slot.index,
             }),
-            SolvedOverlay {
-                tab_gap: Some(TabGapIndicator {
+            SolvedOverlay::for_tab_gap(
+                owner,
+                TabGapIndicator {
                     tabs_node: tabs.node,
                     index: slot.index,
                     header_bounds,
-                }),
-                target_owner: Some(owner),
-                target_floating: owner.floating(),
-                ..SolvedOverlay::default()
-            },
-        );
+                },
+            ),
+        ));
     }
 
     let hovered_container = solved
@@ -622,6 +615,11 @@ pub(crate) fn resolve_surface_drop(
                 Some(NodeKind::Grid { .. })
             )
     });
+    let occluded = |bounds: LogicalRect| {
+        layout
+            .upper_layer_bounds(owner, excluded_source)
+            .any(|cover| bounds.intersect(cover).is_some())
+    };
     let outer = layout.main.as_ref().and_then(|main| {
         // The grid cell owns its entire visible drop area, including any overlapping root guides.
         if over_dockable_grid_cell {
@@ -646,11 +644,7 @@ pub(crate) fn resolve_surface_drop(
                 &main.tabs,
                 config,
                 layout.direction,
-                |bounds| {
-                    layout
-                        .upper_layer_bounds(owner, excluded_source)
-                        .any(|cover| bounds.intersect(cover).is_some())
-                },
+                occluded,
             )
         })
         .flatten()
@@ -671,11 +665,12 @@ pub(crate) fn resolve_surface_drop(
     let mut best_preview: Option<LogicalRect> = None;
 
     if hovered_container.is_some() || outer.is_some() {
+        let mut occluded_zones = Vec::new();
         let local_cluster_idx = if let Some((root_id, node_id, node_bounds, zones)) =
             hovered_container
             && zones.any()
         {
-            let local = build_local_drop_guides(
+            let mut local = build_local_drop_guides(
                 node_id,
                 root_id,
                 node_bounds,
@@ -685,6 +680,14 @@ pub(crate) fn resolve_surface_drop(
                 layout.direction,
                 zones,
             );
+            // Keep the original compass geometry for polar hits, even when its center
+            // is covered. Disabled buttons cannot win direct, polar or hysteresis hits.
+            for button in &mut local.buttons {
+                if occluded(button.bounds) {
+                    button.enabled = false;
+                    occluded_zones.push(button.zone);
+                }
+            }
             clusters.push(local);
             Some(0usize)
         } else {
@@ -793,7 +796,7 @@ pub(crate) fn resolve_surface_drop(
                 config.edge_drop_fraction,
                 zones,
             );
-            if let Some(z) = zone {
+            if let Some(z) = zone.filter(|z| !occluded_zones.contains(z)) {
                 let mut activated = false;
                 if let Some(local_ci) = local_cluster_idx
                     && let Some(local_cluster) = clusters.get_mut(local_ci)
@@ -825,6 +828,11 @@ pub(crate) fn resolve_surface_drop(
                 }
             }
         }
+        if let Some(index) = local_cluster_idx {
+            clusters[index]
+                .buttons
+                .retain(|button| !occluded_zones.contains(&button.zone));
+        }
     } else if owner == SurfaceHitOwner::Main
         && layout.main.is_none()
         && layout.main_bounds.contains(point)
@@ -854,17 +862,16 @@ pub(crate) fn resolve_surface_drop(
         });
     }
 
-    (
+    Ok((
         best_target,
         SolvedOverlay {
             guide_clusters: clusters,
             drop_preview: best_preview,
             target_owner: best_target.map(|_| owner),
-            target_floating: best_target.and(owner.floating()),
             drop_allowed: best_target.is_some(),
             ..SolvedOverlay::default()
         },
-    )
+    ))
 }
 
 fn find_leaf_in_tree(
@@ -1400,6 +1407,7 @@ fn is_inactive_visible_tab(tree: &WorkspaceTree, tabs_node: NodeId, key: TabKey)
 
 /// Updates an active internal drag with new pointer / desktop observations, producing updated target,
 /// guides, preview rect, dwell deadline, and multiview effects.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_active_drag(
     tree: &mut WorkspaceTree,
     policy: &DockPolicy,
@@ -1408,6 +1416,7 @@ pub(crate) fn step_active_drag(
     update: &DragUpdate,
     metrics: &dyn LayoutMetrics,
     version: u64,
+    #[cfg(feature = "multiview")] effects: &mut Vec<DockEffect>,
 ) -> Result<DragStatus, DockError> {
     let local = drag_local_sample(update);
     #[cfg(feature = "multiview")]
@@ -1417,11 +1426,9 @@ pub(crate) fn step_active_drag(
             Err(DragHoverState::ForeignWindow | DragHoverState::OutsideWorkspace)
         )
     {
-        return step_desktop_tear_off(tree, policy, config, drag, desktop);
+        return step_desktop_tear_off(tree, policy, config, drag, desktop, effects);
     }
 
-    #[cfg_attr(not(feature = "multiview"), allow(unused_mut))]
-    let mut effects = Vec::new();
     let next_timer = if let Ok((surface, point, bounds)) = local {
         tree.persistent_surface(surface)?;
         let (layout, solved_title_heights) = crate::layout::solve_surface_with_title_heights(
@@ -1439,7 +1446,7 @@ pub(crate) fn step_active_drag(
             drag.clear_target();
         }
         let can_drag = can_move_source(tree, policy, drag.source);
-        let (mut target, mut overlay) = resolve_surface_drop(
+        let resolution = resolve_surface_drop(
             tree,
             policy,
             config,
@@ -1450,7 +1457,11 @@ pub(crate) fn step_active_drag(
             Some(drag.source),
             can_drag && !update.modifiers.suppress_docking,
         );
-        if target.is_none()
+        let valid_sample = resolution.is_ok();
+        let (mut target, mut overlay) =
+            resolution.unwrap_or_else(|_| (None, SolvedOverlay::rejected()));
+        if valid_sample
+            && target.is_none()
             && can_drag
             && policy.allow_contained_floating
             && can_float_source(tree, policy, drag.source)
@@ -1520,12 +1531,11 @@ pub(crate) fn step_active_drag(
     };
     // Hide the desktop preview when hovering a host surface or falling back to local sampling.
     #[cfg(feature = "multiview")]
-    drag.hide_provisional(&mut effects);
+    drag.hide_provisional(effects);
     Ok(DragStatus {
         hover_state: drag.hover_state,
         target: drag.target,
         next_timer,
-        effects,
     })
 }
 
@@ -1569,8 +1579,8 @@ fn step_desktop_tear_off(
     config: &LayoutConfig,
     drag: &mut ActiveDrag,
     desktop: &DesktopDragInput,
+    effects: &mut Vec<DockEffect>,
 ) -> Result<DragStatus, DockError> {
-    let mut effects = Vec::new();
     let within_threshold = config.tear_off_threshold > 0.0
         && !drag.provisional.is_some_and(|preview| preview.visible)
         && desktop.viewports.iter().any(|viewport| {
@@ -1657,13 +1667,12 @@ fn step_desktop_tear_off(
             DragHoverState::OutsideWorkspace
         };
         drag.clear_target();
-        drag.hide_provisional(&mut effects);
+        drag.hide_provisional(effects);
     }
     Ok(DragStatus {
         hover_state: drag.hover_state,
         target: drag.target,
         next_timer: None,
-        effects,
     })
 }
 

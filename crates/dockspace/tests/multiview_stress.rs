@@ -565,7 +565,7 @@ fn missing_hover_geometry_cannot_turn_a_known_window_into_empty_desktop() {
         .unwrap();
     assert_eq!(status.target, None);
     assert_eq!(
-        status.effects,
+        ds.drain_effects(),
         [DockEffect::SetSurfaceVisible {
             surface: provisional,
             visible: false
@@ -630,7 +630,7 @@ fn an_occluded_tab_slot_cannot_receive_a_cross_window_drop() {
     );
     let solved = frame(&mut ds, MAIN_SURFACE, bounds, desktop.direction);
     assert_eq!(solved.contained.last().unwrap().id, lower.floating.unwrap());
-    assert_eq!(solved.overlay.unwrap().target_floating, lower.floating);
+    assert_eq!(solved.overlay.unwrap().target_floating(), lower.floating);
     assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
     assert_eq!(ds.item_location(item(2)).unwrap().floating, lower.floating);
     assert_eq!(
@@ -982,7 +982,7 @@ fn desktop_drag_reenters_three_windows_then_retries_and_retires_the_new_pop_out(
             let status = desktop.at(&mut ds, pixel(-200.0, 52.0), None);
             let (first, outer) = preview(&status);
             assert_eq!(
-                status.effects,
+                host.receive(&mut ds),
                 [
                     DockEffect::CreateProvisionalSurface {
                         surface: first,
@@ -995,7 +995,7 @@ fn desktop_drag_reenters_three_windows_then_retries_and_retires_the_new_pop_out(
                     },
                 ]
             );
-            assert_eq!(host.receive(&mut ds), status.effects);
+            assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
             assert_eq!(outer.size(), physical(0.0, 0.0, 540.0, 360.0).size());
             assert_title_reachable(outer, desktop.monitors[1]);
 
@@ -1649,7 +1649,7 @@ fn floating_split_and_grid_exchange_last_tabs_with_a_pop_out() {
         begin(&mut ds, source);
         hover_tab(&mut ds, &mut desktop, &shrunk, grid_cell);
         let overlay = frame(&mut ds, MAIN_SURFACE, bounds, dir).overlay.unwrap();
-        assert_eq!(overlay.target_floating, Some(fid));
+        assert_eq!(overlay.target_floating(), Some(fid));
         assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
         assert_eq!(ds.item_location(item(4)).unwrap().floating, Some(fid));
         assert_painted(&frame(&mut ds, MAIN_SURFACE, bounds, dir), 4);

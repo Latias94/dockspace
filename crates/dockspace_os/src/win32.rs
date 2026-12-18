@@ -892,6 +892,16 @@ mod tests {
         top.show_topmost();
         let point = PhysicalPoint::new(f64::from(x), f64::from(y)).unwrap();
         let top_key = window_key(top.handle()).unwrap();
+        let sample = crate::window_geometry(top.handle()).unwrap();
+        assert_eq!(sample.key, top_key);
+        assert_eq!(
+            Some(sample.outer_bounds),
+            crate::window_outer_bounds(top.handle())
+        );
+        assert_eq!(
+            Some(sample.client_origin),
+            crate::window_client_origin(top.handle())
+        );
         let bottom_key = window_key(bottom.handle()).unwrap();
         assert_eq!(window_at_desktop_point(point, &[]), Some(top_key));
         assert_eq!(window_at_desktop_point(point, &[top_key]), Some(bottom_key));

@@ -9,9 +9,9 @@ use super::measure::{
 };
 use super::tracks::{TrackLayout, grid_track_rects, solve_track_extents, solve_track_extents_two};
 use super::{
-    ContainerChromeKind, FastMap, FloatingChromeQuery, LayoutMetrics, ResizeEdgeSlot,
-    ResolvedGridShape, SolvedEdgeDock, SolvedFloating, SolvedGridEmptyCell, SolvedPane,
-    SolvedSplitter, SolvedTabs, SolvedTree, fast_map_with_capacity, resolve_grid_shape,
+    ContainerChromeKind, FastMap, FloatingChromeQuery, FloatingTitleTarget, LayoutMetrics,
+    ResizeEdgeSlot, ResolvedGridShape, SolvedEdgeDock, SolvedFloating, SolvedGridEmptyCell,
+    SolvedPane, SolvedSplitter, SolvedTabs, SolvedTree, fast_map_with_capacity, resolve_grid_shape,
 };
 use crate::error::DockError;
 use crate::geometry::{
@@ -139,12 +139,26 @@ pub(super) fn solve_floating(
         frozen_grids,
         &mut overflowed,
     )?;
+    let title_target = match tree.nodes.get(&root.node).map(|node| &node.kind) {
+        Some(NodeKind::Pane { item }) => Some(FloatingTitleTarget::Pane(*item)),
+        Some(NodeKind::Tabs { .. }) => solved.tabs.first().and_then(|tabs| {
+            let key = tabs.selected?;
+            chrome
+                .title_replaces_header(policy, tabs.node, tabs.visible_members().count())
+                .then_some(FloatingTitleTarget::Tab {
+                    tabs: tabs.node,
+                    key,
+                })
+        }),
+        _ => None,
+    };
     Ok((
         SolvedFloating {
             id,
             root: root.id,
             z_order,
             is_frontmost,
+            title_target,
             title: root.title.clone(),
             outer_bounds: outer,
             clip_bounds: clip,
@@ -231,6 +245,8 @@ pub(super) fn build_solved_edge_dock(
 
     Ok(SolvedEdgeDock {
         mode: dock.mode,
+        allow_toggle: policy.allow_edge_dock_toggle,
+        model_open: dock.open,
         allow_mode_change: dock.can_change_mode(policy),
         allocated_gap,
         side: dock.side,

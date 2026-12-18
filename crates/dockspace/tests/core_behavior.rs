@@ -925,14 +925,13 @@ fn multiview_pop_out_dock_back_and_live_desktop_tear_off() {
         status.target,
         Some(DragTarget::NativeTearOff { .. })
     ));
+    let effects = ds.drain_effects();
     assert!(
-        status
-            .effects
+        effects
             .iter()
             .any(|e| matches!(e, DockEffect::CreateProvisionalSurface { .. }))
     );
-    let preview = status
-        .effects
+    let preview = effects
         .iter()
         .find_map(|effect| match effect {
             DockEffect::CreateProvisionalSurface { surface, .. } => Some(*surface),

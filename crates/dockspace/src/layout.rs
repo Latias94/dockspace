@@ -188,6 +188,69 @@ pub struct SolvedTabs {
     pub can_zoom: bool,
 }
 
+impl SolvedTabs {
+    /// Visible members in logical order, including inactive tabs.
+    pub fn visible_members(&self) -> impl Iterator<Item = &TabMemberInfo> {
+        self.members.iter().filter(|m| m.visible)
+    }
+
+    /// Whether another visible tab is available.
+    pub fn is_switchable(&self) -> bool {
+        self.visible_members().nth(1).is_some()
+    }
+
+    /// Moves by a signed offset with wraparound, skipping hidden members.
+    /// Returns None when the starting key is absent or hidden.
+    pub fn adjacent_visible_key(&self, current: TabKey, delta: isize) -> Option<TabKey> {
+        let index = self.visible_members().position(|m| m.key == current)?;
+        let count = self.visible_members().count();
+        let offset = delta.unsigned_abs() % count;
+        let next = if delta < 0 {
+            index + count - offset
+        } else {
+            index + offset
+        };
+        self.visible_members().nth(next % count).map(|m| m.key)
+    }
+
+    /// Selects visible members using the same rules as the live model.
+    pub fn matching_keys(
+        &self,
+        selection: crate::TabSelection,
+        direction: LayoutDirection,
+    ) -> Vec<TabKey> {
+        crate::select_tab_keys(&self.members, selection, direction)
+    }
+}
+
+/// Resolves a full-member insertion gap from ascending visible ordinals and a contiguous
+/// measured subset in logical flow order. Flip X for RTL before calling. Equality advances
+/// past a midpoint. After the mounted range the next visible ordinal wins, or the end of
+/// the full list including trailing hidden members. Empty or unmounted strips return
+/// `member_count`. Hosts should estimate or reject unmounted strips before calling.
+#[must_use]
+pub fn resolve_tab_gap_index(
+    member_count: usize,
+    visible_ordinals: &[usize],
+    mounted_midpoints: &[(usize, f64)],
+    position: f64,
+) -> usize {
+    if visible_ordinals.is_empty() || mounted_midpoints.is_empty() {
+        return member_count;
+    }
+    let gap = mounted_midpoints.partition_point(|&(_, midpoint)| midpoint <= position);
+    if let Some(&(ordinal, _)) = mounted_midpoints.get(gap) {
+        return ordinal.min(member_count);
+    }
+    let last = mounted_midpoints[gap - 1].0;
+    let next = visible_ordinals.partition_point(|&ordinal| ordinal <= last);
+    visible_ordinals
+        .get(next)
+        .copied()
+        .unwrap_or(member_count)
+        .min(member_count)
+}
+
 /// Solved layout for one active application pane viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolvedPane {
@@ -268,6 +331,21 @@ pub struct SolvedTree {
     pub(crate) empty_grid_cells: Vec<SolvedGridEmptyCell>,
 }
 
+impl SolvedTree {
+    /// First operable divider at this point in solved order.
+    pub fn splitter_at(&self, point: LogicalPoint) -> Option<&SolvedSplitter> {
+        self.splitters
+            .iter()
+            .find(|s| s.operable && s.hit_bounds.contains(point))
+    }
+    /// First operable junction at this point in solved order.
+    pub fn junction_at(&self, point: LogicalPoint) -> Option<&SolvedJunction> {
+        self.junctions
+            .iter()
+            .find(|j| j.operable && j.hit_bounds.contains(point))
+    }
+}
+
 /// Solved layout for one collapsible edge drawer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolvedEdgeDock {
@@ -275,6 +353,8 @@ pub struct SolvedEdgeDock {
     pub mode: crate::EdgeDockMode,
     /// Whether the current policy permits switching to the opposite mode.
     pub allow_mode_change: bool,
+    pub(crate) allow_toggle: bool,
+    pub(crate) model_open: bool,
     pub(crate) allocated_gap: f64,
     /// Logical edge side.
     pub side: DockSide,
@@ -315,6 +395,20 @@ pub struct ResizeEdgeSlot {
     pub operable: bool,
 }
 
+/// Content represented by the floating frame title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatingTitleTarget {
+    /// The title replaces the sole visible root tab's header.
+    Tab {
+        /// Root tab container.
+        tabs: NodeId,
+        /// Visible member.
+        key: TabKey,
+    },
+    /// A bare root pane.
+    Pane(ItemId),
+}
+
 /// Solved layout for one contained floating window in back-to-front Z-order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolvedFloating {
@@ -332,6 +426,7 @@ pub struct SolvedFloating {
     pub outer_bounds: LogicalRect,
     /// Visible clip bounds intersected with the surface rectangle.
     pub clip_bounds: LogicalRect,
+    pub(crate) title_target: Option<FloatingTitleTarget>,
     /// Draggable title bar rectangle.
     pub title_bounds: LogicalRect,
     /// Inner content rectangle below title bar and inside borders.
@@ -340,6 +435,26 @@ pub struct SolvedFloating {
     pub resize_edges: [ResizeEdgeSlot; 8],
     /// Solved root tree inside `content_bounds`.
     pub tree: SolvedTree,
+}
+
+impl SolvedFloating {
+    /// Portion of the title inside the visible frame.
+    pub fn visible_title_bounds(&self) -> Option<LogicalRect> {
+        self.title_bounds.intersect(self.clip_bounds)
+    }
+
+    /// First operable resize edge, with corners taking priority.
+    pub fn resize_edge_at(&self, point: LogicalPoint) -> Option<ResizeEdge> {
+        self.resize_edges
+            .iter()
+            .find(|slot| slot.operable && slot.hit_bounds.contains(point))
+            .map(|slot| slot.edge)
+    }
+
+    /// Content represented by this frame's title, if any.
+    pub const fn title_target(&self) -> Option<FloatingTitleTarget> {
+        self.title_target
+    }
 }
 
 /// Scope of a drop-guide button cluster.
@@ -394,11 +509,27 @@ pub struct TabGapIndicator {
 
 impl SolvedEdgeDock {
     /// Whether this drawer overlays the main tree.
-    pub fn is_island(&self) -> bool {
-        self.mode == crate::EdgeDockMode::Island
+    pub const fn is_island(&self) -> bool {
+        matches!(self.mode, crate::EdgeDockMode::Island)
     }
 
-    fn owner(&self) -> SurfaceHitOwner {
+    /// Whether a toggle would request an open drawer.
+    pub const fn can_expand(&self) -> bool {
+        !self.model_open && !self.auto_collapsed && self.allow_toggle
+    }
+
+    /// Whether a toggle would request a closed drawer, independent of animation.
+    pub const fn can_collapse(&self) -> bool {
+        self.model_open && self.collapsible && self.allow_toggle
+    }
+
+    /// Whether a toggle can change the model's open intent.
+    pub const fn can_toggle(&self) -> bool {
+        self.can_expand() || self.can_collapse()
+    }
+
+    /// Paint layer used by this drawer in the current frame.
+    pub const fn owner(&self) -> SurfaceHitOwner {
         if self.is_island() {
             SurfaceHitOwner::IslandEdge(self.root)
         } else {
@@ -421,7 +552,8 @@ pub enum SurfaceHitOwner {
 }
 
 impl SurfaceHitOwner {
-    pub(crate) fn floating(self) -> Option<FloatingId> {
+    /// Floating frame identity for a floating layer.
+    pub const fn floating(self) -> Option<FloatingId> {
         if let Self::Floating(id) = self {
             Some(id)
         } else {
@@ -445,12 +577,45 @@ pub struct SolvedOverlay {
     pub tab_gap: Option<TabGapIndicator>,
     /// Whether the current drag originates from an external data drag (`AnyDrag`).
     pub is_external_drag: bool,
-    /// Contained floating frame owning the drop preview or tab gap, when applicable.
-    pub target_floating: Option<FloatingId>,
     /// Whether the active drag has a resolved drop target.
     pub drop_allowed: bool,
     /// Progress toward selecting the hovered inactive tab.
     pub hovered_tab_dwell: Option<TabDwellIndicator>,
+}
+
+impl SolvedOverlay {
+    /// Floating frame owning the preview or gap.
+    pub const fn target_floating(&self) -> Option<FloatingId> {
+        match self.target_owner {
+            Some(owner) => owner.floating(),
+            None => None,
+        }
+    }
+
+    /// Empty feedback for an invalid drop.
+    pub fn rejected() -> Self {
+        Self {
+            drop_allowed: false,
+            ..Self::default()
+        }
+    }
+
+    /// Empty feedback for an invalid external drop.
+    pub fn external_rejected() -> Self {
+        Self {
+            is_external_drag: true,
+            ..Self::rejected()
+        }
+    }
+
+    /// Feedback for a validated insertion gap on the given layer.
+    pub fn for_tab_gap(owner: SurfaceHitOwner, gap: TabGapIndicator) -> Self {
+        Self {
+            target_owner: Some(owner),
+            tab_gap: Some(gap),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for SolvedOverlay {
@@ -461,7 +626,6 @@ impl Default for SolvedOverlay {
             floating_preview: None,
             tab_gap: None,
             is_external_drag: false,
-            target_floating: None,
             target_owner: None,
             drop_allowed: true,
             hovered_tab_dwell: None,
@@ -497,6 +661,7 @@ pub struct SurfaceLayout {
     pub zoomed: Option<ZoomTarget>,
     /// Solved collapsible edge drawers.
     pub edge_docks: Vec<SolvedEdgeDock>,
+    pub(crate) main_root: Option<RootId>,
     /// Solved main root tree (or zoomed subtree filling `main_bounds`).
     pub main: Option<SolvedTree>,
     /// Solved contained floating frames in back-to-front Z-order.
@@ -571,7 +736,45 @@ impl SurfaceLayout {
             .then_some(SurfaceHitOwner::Main)
     }
 
-    pub(crate) fn owner_tree(&self, owner: SurfaceHitOwner) -> Option<&SolvedTree> {
+    /// Frontmost layer after removing a dragged frame or drawer from hit testing.
+    pub fn hit_owner_excluding(
+        &self,
+        point: LogicalPoint,
+        excluded: DragSource,
+    ) -> Option<SurfaceHitOwner> {
+        self.hit_owner_at(point, Some(excluded))
+    }
+
+    /// Layer displaying this root. Zoom presents only the zoomed target's root as main.
+    pub fn owner_for_root(&self, root: RootId) -> Option<SurfaceHitOwner> {
+        if let Some(frame) = self.contained.iter().find(|frame| frame.root == root) {
+            return Some(SurfaceHitOwner::Floating(frame.id));
+        }
+        if let Some(dock) = self.edge_docks.iter().find(|dock| dock.root == root) {
+            return Some(dock.owner());
+        }
+        (self.main_root == Some(root)).then_some(SurfaceHitOwner::Main)
+    }
+
+    /// Current clip of this layer, including closed drawer strips.
+    pub fn owner_clip(&self, owner: SurfaceHitOwner) -> Option<LogicalRect> {
+        match owner {
+            SurfaceHitOwner::Main => Some(self.main_bounds),
+            SurfaceHitOwner::Floating(id) => self
+                .contained
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.clip_bounds),
+            SurfaceHitOwner::IslandEdge(_) | SurfaceHitOwner::DockedEdge(_) => self
+                .edge_docks
+                .iter()
+                .find(|dock| dock.owner() == owner)
+                .map(|dock| dock.bounds),
+        }
+    }
+
+    /// Tree on the exact requested layer. Closed strips have no tree.
+    pub fn owner_tree(&self, owner: SurfaceHitOwner) -> Option<&SolvedTree> {
         match owner {
             SurfaceHitOwner::Main => self.main.as_ref(),
             SurfaceHitOwner::Floating(id) => self
@@ -579,10 +782,10 @@ impl SurfaceLayout {
                 .iter()
                 .find(|frame| frame.id == id)
                 .map(|frame| &frame.tree),
-            SurfaceHitOwner::IslandEdge(root) | SurfaceHitOwner::DockedEdge(root) => self
+            SurfaceHitOwner::IslandEdge(_) | SurfaceHitOwner::DockedEdge(_) => self
                 .edge_docks
                 .iter()
-                .find(|dock| dock.root == root && dock.open)?
+                .find(|dock| dock.owner() == owner && dock.open)?
                 .tree
                 .as_ref(),
         }
@@ -680,64 +883,116 @@ impl SurfaceLayout {
         self.trees().flat_map(|tree| &tree.tabs)
     }
 
+    /// Active tab container in this frame.
+    pub fn tabs(&self, node: NodeId) -> Option<&SolvedTabs> {
+        self.all_tabs().find(|tabs| tabs.node == node)
+    }
+
+    /// Active pane in this frame.
+    pub fn pane(&self, item: ItemId) -> Option<&SolvedPane> {
+        self.all_panes().find(|pane| pane.item == item)
+    }
+
+    /// Source allocation used to size a drag preview.
+    pub fn drag_source_bounds(&self, source: DragSource) -> Option<LogicalRect> {
+        match source {
+            DragSource::Floating(id) => self
+                .contained
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.outer_bounds),
+            DragSource::Root(root) => self.owner_clip(self.owner_for_root(root)?),
+            DragSource::Tab { tabs, .. } | DragSource::Tabs(tabs) => {
+                self.tabs(tabs).map(|t| t.bounds)
+            }
+            DragSource::Pane(node) => self
+                .all_panes()
+                .find(|p| p.node == node && p.tabs_node.is_none())
+                .map(|p| p.layout_bounds),
+        }
+    }
+
     fn visible_in_root(
         &self,
         root: RootId,
         rect: LogicalRect,
         excluded_source: Option<DragSource>,
     ) -> bool {
-        let (owner, clip) =
-            if let Some(frame) = self.contained.iter().find(|frame| frame.root == root) {
-                (SurfaceHitOwner::Floating(frame.id), frame.clip_bounds)
-            } else if let Some(dock) = self.edge_docks.iter().find(|dock| dock.root == root) {
-                (dock.owner(), dock.bounds)
-            } else {
-                (SurfaceHitOwner::Main, self.main_bounds)
-            };
-        rect.intersect(clip).is_some_and(|visible| {
-            !self.is_rect_fully_occluded_by_upper_layers_excluding(visible, owner, excluded_source)
+        if self
+            .edge_docks
+            .iter()
+            .any(|dock| dock.root == root && (!dock.open || dock.auto_collapsed))
+        {
+            return false;
+        }
+        let Some(owner) = self.owner_for_root(root) else {
+            return false;
+        };
+        self.owner_clip(owner)
+            .and_then(|clip| rect.intersect(clip))
+            .is_some_and(|visible| {
+                visible.width() > 0.5
+                    && visible.height() > 0.5
+                    && !self.is_rect_fully_occluded_by_upper_layers_excluding(
+                        visible,
+                        owner,
+                        excluded_source,
+                    )
+            })
+    }
+
+    /// Whether an active pane has unoccluded content with both clipped dimensions
+    /// greater than half a logical unit.
+    pub fn is_pane_content_visible(&self, item: ItemId) -> bool {
+        self.pane(item)
+            .is_some_and(|pane| self.visible_in_root(pane.root, pane.clip_bounds, None))
+    }
+
+    fn tabs_focusable(&self, tabs: &SolvedTabs) -> bool {
+        tabs.selected.is_some()
+            && (tabs
+                .header_bounds
+                .is_some_and(|header| self.visible_in_root(tabs.root, header, None))
+                || self.visible_in_root(tabs.root, tabs.content_clip, None))
+    }
+
+    /// Whether the selected group exposes a header or content area.
+    pub fn is_tabs_focusable(&self, node: NodeId) -> bool {
+        self.tabs(node)
+            .is_some_and(|tabs| self.tabs_focusable(tabs))
+    }
+
+    /// Whether this active pane can receive focus through its group or bare content.
+    pub fn is_pane_focusable(&self, item: ItemId) -> bool {
+        self.pane(item).is_some_and(|pane| match pane.tabs_node {
+            Some(node) => self.is_tabs_focusable(node),
+            None => self.visible_in_root(pane.root, pane.clip_bounds, None),
         })
     }
 
-    /// Returns the tab groups with a visible member and on-screen bounds in solved paint order.
-    ///
-    /// Unlike [`crate::Dockspace::focusable_tabs_nodes`], this excludes edge drawers
-    /// auto-collapsed in this frame.
+    /// Focusable groups in solved paint order, accounting for clipping and upper layers.
     pub fn focusable_tabs_nodes(&self) -> Vec<NodeId> {
         self.all_tabs()
-            .filter(|tabs| {
-                tabs.selected.is_some()
-                    && self.visible_in_root(tabs.root, tabs.bounds, None)
-                    && !self
-                        .edge_docks
-                        .iter()
-                        .any(|dock| dock.root == tabs.root && (!dock.open || dock.auto_collapsed))
-            })
+            .filter(|tabs| self.tabs_focusable(tabs))
             .map(|tabs| tabs.node)
             .collect()
     }
 
-    pub(crate) fn has_visible_tab_header(&self, node: NodeId) -> bool {
-        self.has_visible_tab_header_excluding(node, None)
+    /// Whether the header is visible on its layer.
+    pub fn has_visible_tab_header(&self, node: NodeId) -> bool {
+        self.tab_header_visible(node, None)
     }
 
-    pub(crate) fn has_visible_tab_header_excluding(
-        &self,
-        node: NodeId,
-        excluded_source: Option<DragSource>,
-    ) -> bool {
-        let Some(tabs) = self.all_tabs().find(|tabs| tabs.node == node) else {
-            return false;
-        };
-        if self
-            .edge_docks
-            .iter()
-            .any(|dock| dock.root == tabs.root && (!dock.open || dock.auto_collapsed))
-        {
-            return false;
-        }
-        tabs.header_bounds
-            .is_some_and(|header| self.visible_in_root(tabs.root, header, excluded_source))
+    /// Header visibility with the dragged layer removed.
+    pub fn has_visible_tab_header_excluding(&self, node: NodeId, excluded: DragSource) -> bool {
+        self.tab_header_visible(node, Some(excluded))
+    }
+
+    pub(crate) fn tab_header_visible(&self, node: NodeId, excluded: Option<DragSource>) -> bool {
+        self.tabs(node).is_some_and(|tabs| {
+            tabs.header_bounds
+                .is_some_and(|header| self.visible_in_root(tabs.root, header, excluded))
+        })
     }
 
     /// Iterates every [`SolvedSplitter`] across edge docks, main tree, and contained floats.
@@ -812,6 +1067,7 @@ pub(crate) fn solve_surface_with_title_heights(
     let offered = bounds;
     let bounds = offered.inset(config.surface_padding)?;
     if let Some(zoom) = surface.zoomed {
+        let mut main_root = None;
         let mut solved_main = SolvedTree {
             bounds: Some(bounds),
             ..SolvedTree::default()
@@ -824,6 +1080,7 @@ pub(crate) fn solve_surface_with_title_heights(
                 if let Some((_, root_id)) = tree.find_surface_and_root_of_node(node_id)
                     && let Some(root) = tree.roots.get(&root_id)
                 {
+                    main_root = Some(root_id);
                     let chrome = RootChrome::new(surface, root);
                     let has_any_grid = tree
                         .nodes
@@ -868,6 +1125,7 @@ pub(crate) fn solve_surface_with_title_heights(
                     && loc.surface == surface.id
                     && loc.visible
                 {
+                    main_root = Some(loc.root);
                     let chrome = RootChrome::new(surface, &tree.roots[&loc.root]);
                     let insets = metrics.chrome_insets(
                         chrome.query(loc.node, ContainerChromeKind::Pane, Some(item_id), 1, false),
@@ -895,6 +1153,7 @@ pub(crate) fn solve_surface_with_title_heights(
             }
             ZoomTarget::Root(root_id) => {
                 if let Some(root) = tree.roots.get(&root_id) {
+                    main_root = Some(root_id);
                     let chrome = RootChrome::new(surface, root);
                     let has_any_grid = tree
                         .nodes
@@ -952,6 +1211,7 @@ pub(crate) fn solve_surface_with_title_heights(
                 main_bounds: bounds,
                 zoomed: Some(zoom),
                 edge_docks: Vec::new(),
+                main_root,
                 main: Some(solved_main),
                 contained: Vec::new(),
                 overlay: None,
@@ -1057,6 +1317,7 @@ pub(crate) fn solve_surface_with_title_heights(
             bounds: offered,
             padded_bounds: bounds,
             direction,
+            main_root: surface.main_root,
             main_bounds,
             zoomed: None,
             edge_docks: solved_edge_docks,

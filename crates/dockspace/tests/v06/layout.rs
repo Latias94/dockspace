@@ -24,6 +24,14 @@ fn separator_budget_is_shared_by_measurement_resize_and_accessibility() {
                 .solve(MAIN_SURFACE, work(), direction, &DefaultMetrics)
                 .unwrap();
             let divider = before.all_splitters().next().unwrap();
+            assert_eq!(
+                before
+                    .main
+                    .as_ref()
+                    .unwrap()
+                    .splitter_at(divider.hit_bounds.center()),
+                Some(divider)
+            );
             close(divider.draw_bounds.width(), 2.0);
             close(divider.hit_bounds.width(), 40.0);
             assert_eq!(divider.draw_bounds.center(), work().center());
@@ -64,6 +72,13 @@ fn separator_budget_is_shared_by_measurement_resize_and_accessibility() {
                 )
                 .unwrap();
             let compressed = tiny.all_splitters().next().unwrap();
+            assert!(
+                tiny.main
+                    .as_ref()
+                    .unwrap()
+                    .splitter_at(compressed.hit_bounds.center())
+                    .is_none()
+            );
             assert!(!compressed.operable);
             assert_eq!(compressed.hit_bounds, tiny.padded_bounds);
             assert_eq!(compressed.draw_bounds, tiny.padded_bounds);
@@ -82,6 +97,14 @@ fn wide_gap_junction_preserves_all_arms_and_distinct_parallel_boundaries() {
     let junctions: Vec<_> = before.all_junctions().collect();
     assert_eq!(junctions.len(), 2);
     let junction = junctions[0];
+    assert_eq!(
+        before
+            .main
+            .as_ref()
+            .unwrap()
+            .junction_at(junction.hit_bounds.center()),
+        Some(junction)
+    );
     let origin = junction.hit_bounds.center();
     ds.begin_junction_resize(
         MAIN_SURFACE,
@@ -373,6 +396,8 @@ fn resize_is_guarded_and_zero_displacement_restores_stored_size() {
     assert!(
         collapsed.edge_docks[0].auto_collapsed && collapsed.edge_docks[0].resize_handle.is_none()
     );
+    assert!(!collapsed.edge_docks[0].can_expand());
+    assert!(collapsed.edge_docks[0].can_collapse());
     let start = |ds: &mut Dockspace, bounds| {
         ds.begin_edge_dock_resize(
             MAIN_SURFACE,
@@ -497,7 +522,7 @@ fn topmost_owner_blocks_lower_slots_and_empty_surface_even_when_rejected() {
         .update_external_drag_sample(&update, &DefaultMetrics)
         .unwrap();
     assert_eq!(preview.overlay.target_owner, Some(owner));
-    assert!(preview.overlay.tab_gap.is_none() && preview.overlay.target_floating.is_none());
+    assert!(preview.overlay.tab_gap.is_none() && preview.overlay.target_floating().is_none());
     assert_ne!(preview.target.unwrap().node, Some(main));
     ds.policy_mut().item_rules.insert(
         item(10),
@@ -582,5 +607,5 @@ fn union_of_upper_frames_hides_fully_covered_nodes_but_preserves_partial_headers
         overlay.target_owner,
         Some(SurfaceHitOwner::Floating(floating))
     );
-    assert_eq!(overlay.target_floating, Some(floating));
+    assert_eq!(overlay.target_floating(), Some(floating));
 }

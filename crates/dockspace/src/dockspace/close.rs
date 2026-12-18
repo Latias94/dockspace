@@ -100,8 +100,36 @@ impl Dockspace {
         SurfaceCloseBatch::begin(self, surfaces)
     }
 
-    pub(crate) fn close_scope_items(&self, scope: CloseScope) -> Result<Vec<ItemId>, DockError> {
+    /// Expands an existing scope to all its items, including hidden members.
+    pub fn close_scope_items(&self, scope: CloseScope) -> Result<Vec<ItemId>, DockError> {
         collect_scope_items(&self.tree, scope)
+    }
+
+    /// Preflights an interactive close without creating or changing approval plans.
+    /// The primary surface and its main root are persistent. Use a surface close batch
+    /// for application shutdown. Items requiring confirmation are eligible.
+    pub fn can_close_scope(&self, scope: CloseScope) -> Result<(), DockError> {
+        let items = self.close_scope_items(scope)?;
+        if let CloseScope::Surface(surface) = scope {
+            self.tree.persistent_surface(surface)?;
+        }
+        if scope == CloseScope::Surface(self.primary_surface())
+            || matches!(scope, CloseScope::Root(root) if self.main_root(self.primary_surface()) == Some(root))
+        {
+            return Err(DockError::PolicyRejected(
+                "cannot close the primary surface or its main root",
+            ));
+        }
+        if self.policy.locked {
+            return Err(DockError::PolicyRejected("workspace is locked"));
+        }
+        if items
+            .iter()
+            .any(|&item| self.policy.effective_close(item) == crate::ClosePolicy::Disabled)
+        {
+            return Err(DockError::PolicyRejected("close is disabled"));
+        }
+        Ok(())
     }
 
     pub(crate) fn surface_close_members(

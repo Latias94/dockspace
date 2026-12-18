@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::error::DockError;
-use crate::ids::{CloseRequestId, CloseToken, ItemId, NodeId, RootId, SurfaceId};
+use crate::ids::{CloseRequestId, CloseToken, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::policy::{ClosePolicy, DockPolicy};
 use crate::tree::WorkspaceTree;
 
@@ -24,6 +24,22 @@ pub enum CloseScope {
     Root(RootId),
     /// Close all items on a surface, including its edge docks and floating roots.
     Surface(SurfaceId),
+}
+
+impl TabKey {
+    /// Close the direct item or the full subtree of a layout tab.
+    pub const fn close_scope(self) -> CloseScope {
+        match self {
+            Self::Item(item) => CloseScope::Item(item),
+            Self::Layout(node) => CloseScope::Node(node),
+        }
+    }
+}
+
+impl From<TabKey> for CloseScope {
+    fn from(key: TabKey) -> Self {
+        key.close_scope()
+    }
 }
 
 /// One item awaiting host confirmation inside a [`ClosePlan`].

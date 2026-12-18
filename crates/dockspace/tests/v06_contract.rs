@@ -12,6 +12,14 @@ mod layout;
 #[path = "v06/motion.rs"]
 mod motion;
 
+#[path = "v08/guides.rs"]
+mod guides;
+#[cfg(feature = "multiview")]
+#[path = "v08/placement.rs"]
+mod placement;
+#[path = "v08/queries.rs"]
+mod queries;
+
 const LTR: LayoutDirection = LayoutDirection::Ltr;
 
 fn item(id: u64) -> ItemId {
@@ -399,11 +407,9 @@ fn live_single_tab_auto_hide_depends_on_the_measured_floating_title() {
             ds.policy_mut().auto_hide_single_floating_tab_bar = true;
             let visible = height == 0.0;
             assert!(!ds.poll_timers(Duration::from_secs(1)));
-            let overlay = ds
-                .solve(MAIN_SURFACE, work(), LTR, &metrics)
-                .unwrap()
-                .overlay
-                .unwrap();
+            let solved = ds.solve(MAIN_SURFACE, work(), LTR, &metrics).unwrap();
+            assert_eq!(solved.contained[0].title_target().is_none(), visible);
+            let overlay = solved.overlay.unwrap();
             assert_eq!(overlay.tab_gap.is_some(), visible);
             if external {
                 assert_eq!(ds.clear_external_drag().is_some(), visible);
@@ -752,7 +758,7 @@ mod desktop {
                         260.0 * units
                     )
                 );
-                assert!(status.effects.iter().any(|effect| matches!(effect,
+                assert!(ds.drain_effects().iter().any(|effect| matches!(effect,
                     DockEffect::CreateProvisionalSurface { bounds, .. } | DockEffect::MoveSurface { bounds, .. }
                         if *bounds == outer_bounds)));
             }
@@ -774,23 +780,26 @@ mod desktop {
         };
         let near = step(&mut ds, &desktop);
         assert_eq!(near.hover_state, DragHoverState::OutsideWorkspace);
-        assert_eq!(near.effects, [] as [DockEffect; 0]);
+        assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
         desktop.cursor = PhysicalPoint::new(60.0, 100.0).unwrap();
         assert!(matches!(
             step(&mut ds, &desktop).target,
             Some(DragTarget::NativeTearOff { .. })
         ));
+        ds.drain_effects();
         desktop.cursor = PhysicalPoint::new(99.0, 100.0).unwrap();
         assert_eq!(step(&mut ds, &desktop).hover_state, DragHoverState::Target);
+        ds.drain_effects();
         desktop.over_foreign_window = true;
         ds.policy_mut().allow_multiview = false;
         let hidden = step(&mut ds, &desktop);
         assert_eq!(hidden.hover_state, DragHoverState::ForeignWindow);
         assert!(matches!(
-            hidden.effects.as_slice(),
+            ds.drain_effects().as_slice(),
             [DockEffect::SetSurfaceVisible { visible: false, .. }]
         ));
-        assert_eq!(step(&mut ds, &desktop).effects, [] as [DockEffect; 0]);
+        step(&mut ds, &desktop);
+        assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
         ds.policy_mut().allow_multiview = true;
         desktop.over_foreign_window = false;
         assert_eq!(step(&mut ds, &desktop).target, None);
@@ -828,7 +837,7 @@ mod desktop {
                 let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
                 assert_eq!(status.hover_state, DragHoverState::OwnChrome);
                 assert!(
-                    status.effects.is_empty()
+                    ds.drain_effects().is_empty()
                         && status.target.is_none()
                         && status.next_timer.is_none()
                 );

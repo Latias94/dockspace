@@ -184,6 +184,44 @@ impl Dockspace {
         self.tree.active_items_on_surface(surface)
     }
 
+    /// Enclosing active layout tabs, nearest ancestor first, confined to the solved tree.
+    pub fn enclosing_tabs(&self, layout: &SurfaceLayout, node: NodeId) -> Vec<NodeId> {
+        let mut ancestors = Vec::new();
+        if layout.node_bounds(node).is_none() {
+            return ancestors;
+        }
+        let mut child = node;
+        while let Some(parent) = self.tree.parent_node(child) {
+            if layout.node_bounds(parent).is_none() {
+                break;
+            }
+            if let Some(tabs) = layout.tabs(parent) {
+                if tabs.selected != Some(crate::TabKey::Layout(child)) {
+                    break;
+                }
+                ancestors.push(parent);
+            }
+            child = parent;
+        }
+        ancestors
+    }
+
+    /// Finds the nearest focusable group with multiple visible members, starting at focus.
+    pub fn cyclable_tabs_node(&self, layout: &SurfaceLayout, focused: NodeId) -> Option<NodeId> {
+        let cyclable = |node| {
+            layout
+                .tabs(node)
+                .is_some_and(crate::SolvedTabs::is_switchable)
+                && layout.is_tabs_focusable(node)
+        };
+        if cyclable(focused) {
+            return Some(focused);
+        }
+        self.enclosing_tabs(layout, focused)
+            .into_iter()
+            .find(|&node| cyclable(node))
+    }
+
     /// Returns tab groups with visible members in model layout order for pane cycling.
     ///
     /// Traverses open `Docked` edge docks, the main tree, open `Island` edge docks,
@@ -495,9 +533,10 @@ impl Dockspace {
         }
         if let Some(drag) = &mut self.active_drag
             && drag.viewport.as_ref() == Some(&viewport)
-            && drag.overlay.tab_gap.is_some_and(|gap| {
-                !layout.has_visible_tab_header_excluding(gap.tabs_node, Some(drag.source))
-            })
+            && drag
+                .overlay
+                .tab_gap
+                .is_some_and(|gap| !layout.tab_header_visible(gap.tabs_node, Some(drag.source)))
         {
             drag.invalidate_target();
         }

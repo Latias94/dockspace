@@ -76,6 +76,19 @@ impl RootChrome {
         }
     }
 
+    pub(super) fn title_replaces_header(
+        self,
+        policy: &DockPolicy,
+        node: NodeId,
+        visible_count: usize,
+    ) -> bool {
+        self.zoom != Some(ZoomTarget::Node(node))
+            && self.has_floating_title_bar
+            && policy.auto_hide_single_floating_tab_bar
+            && node == self.root_node
+            && visible_count <= 1
+    }
+
     pub(crate) fn show_tab_bar(
         self,
         policy: &DockPolicy,
@@ -86,11 +99,7 @@ impl RootChrome {
         if self.zoom == Some(ZoomTarget::Node(node)) {
             return true;
         }
-        if self.has_floating_title_bar
-            && policy.auto_hide_single_floating_tab_bar
-            && node == self.root_node
-            && visible_count <= 1
-        {
+        if self.title_replaces_header(policy, node, visible_count) {
             return false;
         }
         should_show_tab_bar(
