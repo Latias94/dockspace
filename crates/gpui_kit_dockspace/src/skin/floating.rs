@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -18,34 +18,39 @@ use crate::workspace::DockWorkspace;
 
 use super::tab_bar::tab_plain_title;
 use super::{
-    DOCK_BACK_SVG, DockChromeSkin, DockSkinLabels, FloatingChromeContext, GpuiKitDockSkin,
-    ProvisionalGhostContext, dock_accent_color,
+    DOCK_BACK_SVG, DockSkinLabels, FloatingChromeContext, ProvisionalGhostContext, ResolvedMetrics,
 };
 
 pub(super) fn render_frame(
+    skin: &ResolvedMetrics,
     ctx: &FloatingChromeContext<'_>,
     content: AnyElement,
-    cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
+    let theme = skin.theme.floating;
+    let bounds = ctx.floating.outer_bounds;
+    let radius = ResolvedMetrics::radius_for(
+        skin.metrics.floating_radius,
+        px(bounds.width() as f32),
+        px(bounds.height() as f32),
+    );
     div()
         .size_full()
         .relative()
-        .rounded(theme.radius_lg)
-        .bg(theme.background)
-        .when(theme.shadow, gpui::Styled::shadow_lg)
+        .rounded(radius)
+        .bg(theme.bg)
+        .when(skin.shadows, gpui::Styled::shadow_lg)
         .child(content)
         .when(ctx.border_width > px(0.0), |el| {
             el.child(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(theme.radius_lg)
+                    .rounded(radius)
                     .border(ctx.border_width)
                     .border_color(if ctx.floating.is_frontmost {
-                        theme.primary.opacity(0.65)
+                        theme.border_frontmost
                     } else {
-                        theme.border
+                        theme.border_inactive
                     }),
             )
         })
@@ -53,14 +58,14 @@ pub(super) fn render_frame(
 }
 
 pub(super) fn render_title_bar(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
     ctx: &FloatingChromeContext<'_>,
     cx: &mut App,
 ) -> AnyElement {
     let Some(visible) = ctx.visible_title_bounds() else {
         return div().into_any_element();
     };
-    let theme = cx.theme();
+    let theme = skin.theme.floating;
     let fl_id = ctx.floating.id;
     let surface = ctx.surface;
     let sole_tab = ctx.floating.tree.tabs.first().and_then(|tabs| {
@@ -121,7 +126,7 @@ pub(super) fn render_title_bar(
         .controls
         .into_iter()
         .filter(|(action, enabled)| *enabled || matches!(action, FloatingAction::Close));
-    let panel_menu = panel.is_some() && skin.show_default_actions_menu;
+    let panel_menu = panel.is_some() && skin.metrics.show_default_actions_menu;
     let visible_width = visible.width();
     let full_width = 24.0 + 20.0 * (individual.clone().count() + usize::from(panel_menu)) as f64;
     let compact = visible_width < full_width;
@@ -158,7 +163,7 @@ pub(super) fn render_title_bar(
                     .size(px(7.0))
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(theme.warning)
+                    .bg(skin.theme.tabs.dirty_dot)
                     .test_support(),
             )
         })
@@ -168,9 +173,9 @@ pub(super) fn render_title_bar(
                 .text_xs()
                 .font_semibold()
                 .text_color(if ctx.floating.is_frontmost {
-                    theme.foreground
+                    theme.title_ink_frontmost
                 } else {
-                    theme.muted_foreground
+                    theme.title_ink_inactive
                 })
                 .truncate()
                 .child(title),
@@ -210,12 +215,12 @@ pub(super) fn render_title_bar(
         .when(rtl, Styled::flex_row_reverse)
         .items_center()
         .bg(if ctx.floating.is_frontmost {
-            theme.title_bar
+            theme.title_bg_frontmost
         } else {
-            theme.tab_bar
+            theme.title_bg_inactive
         })
         .border_b_1()
-        .border_color(theme.border)
+        .border_color(theme.title_border)
         .test_support()
         .child(drag_handle)
         .child(controls)
@@ -332,38 +337,41 @@ impl FloatingActions {
 }
 
 pub(super) fn render_provisional_ghost(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
     ctx: ProvisionalGhostContext<'_>,
-    cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
-    let accent = dock_accent_color(theme, skin.accent_color);
-    let use_shadow = theme.shadow;
+    let theme = skin.theme.floating;
+    let radius = px(skin.metrics.floating_radius.unwrap_or_default());
+    let use_shadow = skin.shadows;
     let mut root = v_flex()
         .size_full()
         .relative()
-        .rounded(theme.radius_lg)
+        .rounded(radius)
         .p(px(2.0))
-        .bg(theme.background.opacity(0.92))
+        .bg(theme.bg.opacity(0.92))
         .when(use_shadow, gpui::Styled::shadow_lg)
         .overflow_hidden()
         .child(
             h_flex()
-                .h(skin.floating_title_bar_height(cx))
+                .h(px(skin.metrics.floating_title_height))
                 .px_3()
                 .gap_2()
                 .items_center()
-                .bg(theme.title_bar.opacity(0.94))
+                .bg(theme.title_bg_frontmost.opacity(0.94))
                 .border_b_1()
-                .border_color(theme.border)
+                .border_color(theme.title_border)
                 .child(Icon::new(IconName::ExternalLink).xsmall())
                 .child(
                     div()
                         .text_xs()
                         .font_semibold()
-                        .text_color(theme.foreground)
+                        .text_color(theme.title_ink_frontmost)
                         .truncate()
-                        .child(ctx.title.to_owned()),
+                        .child(if ctx.title.is_empty() {
+                            skin.labels.floating_window_fallback.clone()
+                        } else {
+                            ctx.title.to_owned().into()
+                        }),
                 ),
         );
 
@@ -383,11 +391,11 @@ pub(super) fn render_provisional_ghost(
                     .px_3()
                     .items_center()
                     .justify_center()
-                    .bg(theme.title_bar.opacity(0.90))
+                    .bg(theme.title_bg_frontmost.opacity(0.90))
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(theme.title_border)
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(theme.title_ink_inactive)
                     .truncate()
                     .child(skin.labels.provisional_ghost_hint.clone()),
             );
@@ -401,7 +409,7 @@ pub(super) fn render_provisional_ghost(
                 .justify_center()
                 .px_4()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(theme.title_ink_inactive)
                 .child(skin.labels.provisional_ghost_hint.clone()),
         );
     }
@@ -410,9 +418,9 @@ pub(super) fn render_provisional_ghost(
         div()
             .absolute()
             .inset_0()
-            .rounded(theme.radius_lg)
+            .rounded(radius)
             .border_2()
-            .border_color(accent.opacity(0.92)),
+            .border_color(theme.border_frontmost),
     )
     .into_any_element()
 }

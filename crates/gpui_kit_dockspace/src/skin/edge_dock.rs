@@ -5,20 +5,20 @@ use dockspace::{
     SolvedTabs, SurfaceId,
 };
 use gpui::{
-    AnyElement, App, CursorStyle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, App, CursorStyle, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     tooltip::Tooltip,
     v_flex,
 };
 
-use super::{EdgeDockStripContext, GpuiKitDockSkin, dock_accent_color};
+use super::{EdgeDockStripContext, ResolvedMetrics};
 
 pub(super) fn mode_action(
     labels: &super::DockSkinLabels,
@@ -58,7 +58,7 @@ pub(super) fn mode_button(
 }
 
 pub(super) fn mode_pill(
-    labels: &super::DockSkinLabels,
+    skin: &ResolvedMetrics,
     workspace: gpui::Entity<crate::DockWorkspace>,
     surface: SurfaceId,
     dock: &SolvedEdgeDock,
@@ -75,11 +75,13 @@ pub(super) fn mode_pill(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(cx.theme().radius)
-        .bg(cx.theme().popover)
-        .shadow_sm()
+        .rounded(skin.radius)
+        .bg(skin.theme.drawers.mode_pill_bg)
+        .border_1()
+        .border_color(skin.theme.drawers.mode_pill_border)
+        .when(skin.shadows, Styled::shadow_sm)
         .child(mode_button(
-            labels,
+            &skin.labels,
             workspace,
             surface,
             (dock.side, committed_mode),
@@ -89,7 +91,7 @@ pub(super) fn mode_pill(
 }
 
 pub(super) fn render_strip(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
     ctx: EdgeDockStripContext<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -100,7 +102,7 @@ pub(super) fn render_strip(
         items,
         lookup_panel,
     } = ctx;
-    let theme = cx.theme();
+    let theme = skin.theme.drawers;
     let side = dock.side;
     let physical_side = dock.physical_side;
     let icon = match physical_side {
@@ -168,15 +170,17 @@ pub(super) fn render_strip(
         });
     };
     container
-        .bg(theme.tab_bar)
-        .border_color(theme.border)
+        .bg(theme.strip_bg)
+        .border_color(theme.strip_border)
+        .text_color(theme.strip_ink)
         .test_support()
         .when(is_horizontal, |container| {
             container.child(
                 Button::new(("dockspace-edge-strip", side as u64))
                     .ghost()
                     .xsmall()
-                    .icon(icon.clone())
+                    .icon(Icon::new(icon.clone()).text_color(theme.strip_ink))
+                    .text_color(theme.strip_ink)
                     .label(display_label)
                     .tooltip(tooltip.clone())
                     .disabled(auto_collapsed)
@@ -195,7 +199,7 @@ pub(super) fn render_strip(
             };
             container
                 .gap_1()
-                .child(Icon::new(icon).xsmall())
+                .child(Icon::new(icon).xsmall().text_color(theme.strip_ink))
                 .when_some(badge, |rail, badge| {
                     rail.child(
                         div()
@@ -206,8 +210,8 @@ pub(super) fn render_strip(
                             .items_center()
                             .justify_center()
                             .rounded(px(4.0))
-                            .bg(theme.secondary)
-                            .text_color(theme.secondary_foreground)
+                            .bg(theme.strip_badge_bg)
+                            .text_color(theme.strip_badge_ink)
                             .text_xs()
                             .font_semibold()
                             .test_support()
@@ -221,27 +225,31 @@ pub(super) fn render_strip(
         .when(!is_horizontal && !auto_collapsed, |container| {
             container
                 .cursor_pointer()
-                .hover(|style| style.bg(theme.secondary.opacity(0.5)))
+                .hover(move |style| style.bg(theme.strip_badge_bg.opacity(0.5)))
                 .on_click(expand)
         })
         .into_any_element()
 }
 
-pub(super) fn render_edge_dock_handle_with_accent(
+pub(super) fn render_edge_dock_handle(
+    skin: &ResolvedMetrics,
     dock: &SolvedEdgeDock,
     hovered: bool,
     active: bool,
-    accent_override: Option<Hsla>,
-    cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
+    let theme = skin.theme.splitters;
     let is_vertical_bar = matches!(dock.physical_side, DockSide::Left | DockSide::Right);
     let cursor = if is_vertical_bar {
         CursorStyle::ResizeLeftRight
     } else {
         CursorStyle::ResizeUpDown
     };
-    let pill_len = if active { px(44.0) } else { px(28.0) };
+    let pill_len = px(if active {
+        skin.metrics.splitter_pill_active_length
+    } else {
+        skin.metrics.splitter_pill_hover_length
+    });
+    let thickness = px(skin.metrics.splitter_pill_thickness);
 
     div()
         .id(("dockspace-edge-handle", dock.side as u64))
@@ -254,32 +262,31 @@ pub(super) fn render_edge_dock_handle_with_accent(
         .test_support()
         .child(
             div()
-                .bg(theme.border)
+                .bg(theme.idle)
                 .when(is_vertical_bar, |d| d.w(px(1.0)).h_full())
                 .when(!is_vertical_bar, |d| d.h(px(1.0)).w_full()),
         )
         .when(dock.resize_handle.is_some() && (hovered || active), |d| {
-            let accent = dock_accent_color(theme, accent_override);
+            let accent = if active { theme.active } else { theme.hover };
             d.child(
                 div()
                     .absolute()
                     .rounded(px(2.0))
                     .bg(accent)
-                    .when(is_vertical_bar, |p| p.w(px(3.0)).h(pill_len))
-                    .when(!is_vertical_bar, |p| p.h(px(3.0)).w(pill_len)),
+                    .when(is_vertical_bar, |p| p.w(thickness).h(pill_len))
+                    .when(!is_vertical_bar, |p| p.h(thickness).w(pill_len)),
             )
         })
         .into_any_element()
 }
 
 pub(super) fn render_splitter(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
     splitter: &SolvedSplitter,
     hovered: bool,
     active: bool,
-    cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
+    let theme = skin.theme.splitters;
     let cursor = match splitter.axis {
         Axis::Horizontal => CursorStyle::ResizeLeftRight,
         Axis::Vertical => CursorStyle::ResizeUpDown,
@@ -290,7 +297,12 @@ pub(super) fn render_splitter(
             (node.get() << 17) ^ ((axis as u64) << 16) ^ (index as u64)
         }
     };
-    let pill_len = if active { px(44.0) } else { px(28.0) };
+    let pill_len = px(if active {
+        skin.metrics.splitter_pill_active_length
+    } else {
+        skin.metrics.splitter_pill_hover_length
+    });
+    let thickness = px(skin.metrics.splitter_pill_thickness);
     div()
         .id(("dockspace-splitter", uid))
         .size_full()
@@ -311,22 +323,22 @@ pub(super) fn render_splitter(
                         .top(px((draw.y() - splitter.hit_bounds.y()) as f32))
                         .w(px(draw.width() as f32))
                         .h(px(draw.height() as f32))
-                        .bg(theme.border),
+                        .bg(theme.idle),
                 )
             },
         )
         .when(splitter.operable && (hovered || active), |d| {
-            let accent = dock_accent_color(theme, skin.accent_color);
+            let accent = if active { theme.active } else { theme.hover };
             d.child(
                 div()
                     .absolute()
                     .rounded(px(2.0))
                     .bg(accent)
                     .when(splitter.axis == Axis::Horizontal, |p| {
-                        p.w(px(3.0)).h(pill_len)
+                        p.w(thickness).h(pill_len)
                     })
                     .when(splitter.axis == Axis::Vertical, |p| {
-                        p.h(px(3.0)).w(pill_len)
+                        p.h(thickness).w(pill_len)
                     }),
             )
         })
@@ -334,13 +346,12 @@ pub(super) fn render_splitter(
 }
 
 pub(super) fn render_junction(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
     junction: &SolvedJunction,
     hovered: bool,
     active: bool,
-    cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
+    let theme = skin.theme.splitters;
     let uid = junction
         .id
         .arms
@@ -351,7 +362,11 @@ pub(super) fn render_junction(
                 (node.get() << 17) ^ ((axis as u64) << 16) ^ (index as u64)
             }
         });
-    let color = dock_accent_color(theme, skin.accent_color);
+    let color = if active {
+        theme.junction_active
+    } else {
+        theme.junction_hover
+    };
     div()
         .id(("dockspace-junction", uid))
         .w_full()
@@ -384,7 +399,7 @@ pub(super) fn render_junction(
         .into_any_element()
 }
 
-pub(super) fn render_empty_central(tabs: &SolvedTabs, cx: &App) -> AnyElement {
+pub(super) fn render_empty_central(tabs: &SolvedTabs, skin: &ResolvedMetrics) -> AnyElement {
     div()
         .id(("dockspace-empty-central", tabs.node.get()))
         .test_support()
@@ -393,34 +408,38 @@ pub(super) fn render_empty_central(tabs: &SolvedTabs, cx: &App) -> AnyElement {
         .items_center()
         .justify_center()
         .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child("Central Area — drag a tab here")
+        .text_color(skin.theme.surfaces.empty_hint_ink)
+        .when(!skin.labels.empty_central.is_empty(), |element| {
+            element.child(skin.labels.empty_central.clone())
+        })
         .into_any_element()
 }
 
-pub(super) fn render_empty_surface(cx: &App) -> AnyElement {
+pub(super) fn render_empty_surface(skin: &ResolvedMetrics) -> AnyElement {
     div()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
         .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child("Drag a panel here to dock")
+        .text_color(skin.theme.surfaces.empty_hint_ink)
+        .when(!skin.labels.empty_surface.is_empty(), |element| {
+            element.child(skin.labels.empty_surface.clone())
+        })
         .into_any_element()
 }
 
-pub(super) fn render_missing_panel(skin: &GpuiKitDockSkin, item: ItemId, cx: &App) -> AnyElement {
+pub(super) fn render_missing_panel(skin: &ResolvedMetrics, item: ItemId) -> AnyElement {
     div()
         .id(("dockspace-missing-panel", item.get()))
         .w_full()
         .h_full()
-        .bg(cx.theme().background)
+        .bg(skin.theme.surfaces.pane)
         .flex()
         .items_center()
         .justify_center()
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(skin.theme.surfaces.empty_hint_ink)
         .test_support()
         .child(format!(
             "{}{}",

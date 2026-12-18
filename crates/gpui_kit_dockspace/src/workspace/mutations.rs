@@ -600,7 +600,15 @@ impl DockWorkspace {
 
     fn title_for_item(&self, item: ItemId, cx: &App) -> String {
         self.panels.get(&item).map_or_else(
-            || format!("Panel {}", item.get()),
+            || {
+                format!(
+                    "{}{}",
+                    crate::skin::frame_style(self.skin.as_ref(), cx)
+                        .labels
+                        .default_panel_prefix,
+                    item.get()
+                )
+            },
             |panel| panel.title_text(cx).to_string(),
         )
     }
@@ -620,7 +628,13 @@ impl DockWorkspace {
                 }
             }
         }
-        SharedString::from(format!("Floating #{}", floating.get()))
+        SharedString::from(format!(
+            "{}{}",
+            crate::skin::frame_style(self.skin.as_ref(), cx)
+                .labels
+                .default_floating_prefix,
+            floating.get()
+        ))
     }
 
     /// Captures a durable [`DockDocument`] using external item keys (`feature = "serde"`).

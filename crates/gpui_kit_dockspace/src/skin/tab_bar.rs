@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+    Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -23,8 +23,8 @@ use crate::panel::DockPanelHandle;
 use crate::workspace::TabPressPart;
 
 use super::{
-    DOCK_BACK_SVG, GpuiKitDockSkin, MeasuredTabSlot, TabBarRenderContext, TabSlotRecorder,
-    dock_accent_color,
+    DOCK_BACK_SVG, MeasuredTabSlot, ResolvedMetrics, TabBarRenderContext, TabBarTrailingSlot,
+    TabIndicatorPlacement, TabIndicatorScope, TabSlotRecorder,
 };
 
 mod menu;
@@ -33,15 +33,15 @@ use menu::TabActions;
 const CHEVRONS_UP_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 6 3-3 3 3"/><path d="m5 10 3 3 3-3"/></svg>"#;
 
 pub(super) fn render(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
+    trailing: Option<&TabBarTrailingSlot>,
     ctx: &TabBarRenderContext<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let tab_bar_bg = cx.theme().tab_bar;
-    let muted_fg = cx.theme().muted_foreground;
-    let dirty_color = cx.theme().warning;
-    let focus_accent = dock_accent_color(cx.theme(), skin.accent_color);
+    let colors = skin.theme.tabs;
+    let metrics = &skin.metrics;
+    let focused = ctx.is_focused_container && window.is_window_active();
     let node_id = ctx.tabs.node;
     let surface = ctx.surface;
     let visible_members: Vec<(usize, &TabMemberInfo)> = ctx
@@ -60,14 +60,14 @@ pub(super) fn render(
         .record_layout_direction(gpui_rtl, usize::from(gpui_rtl));
 
     let mut bar = TabBar::new(("dockspace-tabbar", node_id.get()))
-        .with_variant(skin.tab_variant)
+        .with_variant(metrics.tab_variant)
         .menu(false)
-        .when_some(skin.tab_max_width, |bar, w| bar.max_width(px(w)))
+        .when_some(metrics.tab_max_width, |bar, w| bar.max_width(px(w)))
         .track_scroll(&ctx.scroll_handle)
         .selected_index(selected_idx)
         .h_full()
         .w_full()
-        .bg(tab_bar_bg);
+        .bg(colors.bar_bg);
 
     // Precompute per-tab metadata for native right-click context menus & named tab list.
     let tab_metas: Vec<(TabKey, SharedString, bool, Option<DockPanelHandle>)> = visible_members
@@ -130,7 +130,9 @@ pub(super) fn render(
         );
         let tab_icon = match key {
             TabKey::Item(_) => panel_handle.as_ref().and_then(|h| h.tab_icon(cx)),
-            TabKey::Layout(_) => Some(Icon::new(IconName::LayoutDashboard).text_color(muted_fg)),
+            TabKey::Layout(_) => {
+                Some(Icon::new(IconName::LayoutDashboard).text_color(colors.inactive_ink))
+            }
         };
         let tab_tooltip = panel_handle.as_ref().and_then(|h| h.tab_tooltip(cx));
         let layout_tooltip = member.layout_title.clone().map(SharedString::from);
@@ -150,7 +152,7 @@ pub(super) fn render(
         let close_tooltip = format!("{} — {}", skin.labels.close_tab, plain_title);
         let drag_title = plain_title.clone();
 
-        let expand_tab_padding = !matches!(skin.tab_variant, TabVariant::Underline);
+        let expand_tab_padding = !matches!(metrics.tab_variant, TabVariant::Underline);
         let tab_content = h_flex()
             .id(("dockspace-tab-item", item_uid))
             .relative()
@@ -172,7 +174,7 @@ pub(super) fn render(
                 })
             })
             .when(can_drag, Styled::cursor_pointer)
-            .when(is_being_dragged, |d| d.opacity(0.45))
+            .when(is_being_dragged, |d| d.opacity(colors.dragging_opacity))
             .test_support()
             .when_some(tab_icon, |d, icon| d.child(icon.xsmall()))
             .child(
@@ -180,8 +182,12 @@ pub(super) fn render(
                     .id(("dockspace-tab-drag", item_uid))
                     .min_w_0()
                     .truncate()
-                    .when(is_selected && !ctx.is_focused_container, |d| {
-                        d.text_color(muted_fg)
+                    .text_color(if !is_selected {
+                        colors.inactive_ink
+                    } else if focused {
+                        colors.active_ink
+                    } else {
+                        colors.unfocused_active_ink
                     })
                     .test_support()
                     .child(title_el),
@@ -200,7 +206,7 @@ pub(super) fn render(
                                 .id(("dockspace-tab-dirty", item_uid))
                                 .size(px(7.0))
                                 .rounded_full()
-                                .bg(dirty_color)
+                                .bg(colors.dirty_dot)
                                 .test_support(),
                         )
                     })
@@ -274,7 +280,7 @@ pub(super) fn render(
                         .w(gpui::relative(progress))
                         .h(px(2.0))
                         .rounded_full()
-                        .bg(focus_accent.opacity(0.65))
+                        .bg(skin.theme.overlays.tab_dwell_bar)
                         .test_support(),
                 )
             });
@@ -331,12 +337,12 @@ pub(super) fn render(
 
     // Right-side suffix: container trailing slot (e.g. `+` button) + named Tab List + panel toolbar + Edge Dock collapse + Zoom + Actions menu.
     let mut suffix = h_flex().items_center().gap_0p5().pr_1p5();
-    if let Some(trailing) = &skin.tab_bar_trailing
+    if let Some(trailing) = trailing
         && let Some(el) = (trailing.0)(ctx, window, cx)
     {
         suffix = suffix.child(el);
     }
-    if skin.show_tab_list_button && visible_members.len() > 1 {
+    if metrics.show_tab_list_button && visible_members.len() > 1 {
         let ws_list = ctx.workspace.clone();
         let items_list: Vec<(TabKey, SharedString, bool)> = tab_metas
             .iter()
@@ -424,7 +430,7 @@ pub(super) fn render(
         );
     }
 
-    if (skin.show_zoom_button || ctx.can_unzoom) && ctx.can_zoom_container {
+    if (metrics.show_zoom_button || ctx.can_unzoom) && ctx.can_zoom_container {
         let ws_zoom = ctx.workspace.clone();
         let is_zoomed = ctx.can_unzoom;
         let tooltip = if is_zoomed {
@@ -451,7 +457,7 @@ pub(super) fn render(
         );
     }
 
-    if skin.show_default_actions_menu
+    if metrics.show_default_actions_menu
         && let Some(key) = ctx.tabs.selected
     {
         suffix = suffix.child(actions.button(key));
@@ -503,18 +509,71 @@ pub(super) fn render(
         .test_support()
         .child(bar)
         .when(
-            skin.show_focus_accent_bar && ctx.is_focused_container,
+            (focused || metrics.show_unfocused_tab_indicator)
+                && metrics.tab_indicator_placement != TabIndicatorPlacement::None
+                && !(metrics.tab_variant == TabVariant::Underline
+                    && metrics.tab_indicator_placement == TabIndicatorPlacement::Bottom),
             |wrap| {
+                let ink = if focused {
+                    colors.active_indicator
+                } else {
+                    colors.unfocused_indicator
+                };
+                let scroll = ctx.scroll_handle.clone();
+                let placement = metrics.tab_indicator_placement;
+                let inset = px(metrics.tab_indicator_inset_x);
+                let thickness = px(metrics.tab_indicator_thickness);
+                let active_only = metrics.tab_indicator_scope == TabIndicatorScope::ActiveTab;
+                let (rendered_rtl, leading_children) =
+                    ctx.tab_slot_recorder.scroll_order().unwrap_or_default();
+                let count = visible_members.len();
                 wrap.child(
-                    div()
-                        .id(("dockspace-focus-bar", node_id.get()))
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.0))
-                        .bg(focus_accent)
-                        .test_support(),
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |header, (), window, _| {
+                            let (left, right) = if active_only {
+                                if count == 0 {
+                                    return;
+                                }
+                                let child = leading_children
+                                    + if rendered_rtl {
+                                        count - 1 - selected_idx
+                                    } else {
+                                        selected_idx
+                                    };
+                                let Some(tab) = scroll.bounds_for_item(child) else {
+                                    return;
+                                };
+                                let viewport = scroll.bounds();
+                                let offset = scroll.offset().x;
+                                (
+                                    (tab.left() + offset + inset)
+                                        .max(viewport.left())
+                                        .max(header.left()),
+                                    (tab.right() + offset - inset)
+                                        .min(viewport.right())
+                                        .min(header.right()),
+                                )
+                            } else {
+                                (header.left() + inset, header.right() - inset)
+                            };
+                            let height = thickness.min(header.size.height);
+                            if right > left && height > px(0.) {
+                                let top = if placement == TabIndicatorPlacement::Top {
+                                    header.top()
+                                } else {
+                                    header.bottom() - height
+                                };
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(left, top), size(right - left, height)),
+                                    ink,
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
                 )
             },
         )
@@ -522,7 +581,7 @@ pub(super) fn render(
 }
 
 pub(super) fn tab_plain_title(
-    skin: &GpuiKitDockSkin,
+    skin: &ResolvedMetrics,
     member: &TabMemberInfo,
     panel: Option<&DockPanelHandle>,
     detached: Option<&(ItemId, SharedString)>,

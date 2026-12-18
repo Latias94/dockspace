@@ -338,6 +338,325 @@ fn named_layout_tab_keeps_its_title_in_floating_and_os_windows(cx: &mut TestAppC
     }
 }
 
+mod themed_chrome {
+    use super::*;
+    use gpui_kit::component::tab::TabVariant;
+    use gpui_kit_dockspace::{
+        DockStyle, GpuiKitDockSkin, TabBarRenderContext, TabIndicatorPlacement, TabIndicatorScope,
+    };
+
+    fn mount(
+        cx: &mut TestAppContext,
+        root: DockNode,
+        skin: impl DockChromeSkin,
+    ) -> (Entity<DockWorkspace>, VisualTestContext) {
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let workspace =
+                DockWorkspace::new(DockLayout::single(root), DockPolicy::default(), cx).unwrap();
+            workspace.update(cx, |ws, cx| ws.set_skin(skin, cx));
+            workspace
+        });
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.update(|window, _| window.activate_window());
+        redraw(&mut ui);
+        (workspace, ui)
+    }
+
+    struct CountingSkin(Rc<Cell<usize>>);
+
+    impl DockChromeSkin for CountingSkin {
+        fn resolve_style(&self, _: &App) -> DockStyle {
+            self.0.set(self.0.get() + 1);
+            DockStyle::light().customize(|style| {
+                style.metrics.tab_bar_height = 43.;
+                style.metrics.show_unfocused_tab_indicator = true;
+                style.metrics.tab_indicator_placement = TabIndicatorPlacement::Bottom;
+                style.theme.tabs.unfocused_indicator = gpui::hsla(0.48, 0.66, 0.29, 1.);
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn one_snapshot_supplies_layout_and_unfocused_header_paint(cx: &mut TestAppContext) {
+        let calls = Rc::new(Cell::new(0));
+        let root = DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::tabs([ItemId::const_new::<1>()]),
+                DockNode::tabs([ItemId::const_new::<2>()]),
+            ],
+        )
+        .unwrap();
+        let (workspace, mut ui) = mount(cx, root, CountingSkin(calls.clone()));
+        ui.deactivate_window();
+        ui.run_until_parked();
+        ui.update(|window, cx| {
+            calls.set(0);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), 1);
+            let ws = workspace.read(cx);
+            let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+            let ink = gpui::hsla(0.48, 0.66, 0.29, 1.);
+            let quads = window.painted_quads();
+            let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+            assert_eq!(layout.all_tabs().count(), 2);
+            for tabs in layout.all_tabs() {
+                let header = tabs.header_bounds.unwrap();
+                assert!((header.height() - 43.).abs() < 0.01);
+                let sample = origin
+                    + point(
+                        px(header.center().x() as f32),
+                        px(header.max().y() as f32 - 1.),
+                    );
+                assert!(quads.iter().any(|quad| quad.background == ink.into()
+                    && quad.bounds.contains(&sample.scale(window.scale_factor()))));
+            }
+        });
+    }
+
+    struct ObserveStrip {
+        handle: Rc<RefCell<Option<gpui::ScrollHandle>>>,
+        skin: GpuiKitDockSkin,
+    }
+
+    impl DockChromeSkin for ObserveStrip {
+        fn render_tab_bar(
+            &self,
+            ctx: TabBarRenderContext<'_>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> AnyElement {
+            self.handle.replace(Some(ctx.scroll_handle.clone()));
+            self.skin.render_tab_bar(ctx, window, cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_paint_tracks_native_scrolled_child_in_both_directions(cx: &mut TestAppContext) {
+        let items = [1, 2, 3, 4, 5, 6, 7, 8].map(|id| ItemId::try_new(id).unwrap());
+        let (workspace, mut ui) = mount(
+            cx,
+            DockNode::central_tabs(items),
+            GpuiKitDockSkin::default(),
+        );
+        ui.simulate_resize(gpui::size(px(270.), px(260.)));
+        let handle = Rc::new(RefCell::new(None));
+        let ink = gpui::hsla(0.311, 0.89, 0.43, 1.);
+        for rtl in [false, true] {
+            for variant in [
+                TabVariant::Tab,
+                TabVariant::Outline,
+                TabVariant::Pill,
+                TabVariant::Segmented,
+                TabVariant::Underline,
+                TabVariant::Folder,
+            ] {
+                let mut style = DockStyle::dark();
+                style.theme.tabs.active_indicator = ink;
+                style.metrics.tab_variant = variant;
+                style.metrics.tab_indicator_scope = TabIndicatorScope::ActiveTab;
+                style.metrics.tab_indicator_inset_x = 3.;
+                ui.update(|window, cx| {
+                    window.set_rem_size(px(19.));
+                    let direction = if rtl {
+                        gpui::base::LayoutDirection::Rtl
+                    } else {
+                        gpui::base::LayoutDirection::Ltr
+                    };
+                    direction.set_global(cx);
+                    workspace.update(cx, |ws, cx| {
+                        ws.set_skin(
+                            ObserveStrip {
+                                handle: handle.clone(),
+                                skin: GpuiKitDockSkin::default().with_style(style.clone()),
+                            },
+                            cx,
+                        );
+                        ws.activate_item(items[4], cx).unwrap();
+                    });
+                });
+                redraw(&mut ui);
+                redraw(&mut ui);
+                let scroll = handle.borrow().clone().unwrap();
+                let index = if rtl { items.len() - 4 } else { 4 };
+                let tab = scroll.bounds_for_item(index).unwrap();
+                scroll.set_offset(point(scroll.bounds().left() - tab.left() - px(8.), px(0.)));
+                redraw(&mut ui);
+                ui.update(|window, _| {
+                    let tab = scroll.bounds_for_item(index).unwrap();
+                    let viewport = scroll.bounds();
+                    let offset = scroll.offset().x;
+                    assert!(offset < px(0.));
+                    let left = (tab.left() + offset + px(3.)).max(viewport.left());
+                    let right = (tab.right() + offset - px(3.)).min(viewport.right());
+                    let quad = window
+                        .painted_quads()
+                        .into_iter()
+                        .find(|quad| quad.background == ink.into())
+                        .unwrap_or_else(|| panic!("missing indicator for {variant:?}, rtl={rtl}"));
+                    let expected = gpui::Bounds::new(
+                        point(left, viewport.top()),
+                        gpui::size(right - left, px(2.)),
+                    )
+                    .scale(window.scale_factor());
+                    assert!(
+                        (f64::from(quad.bounds.left()) - f64::from(expected.left())).abs() < 1.1
+                    );
+                    assert!(
+                        (f64::from(quad.bounds.right()) - f64::from(expected.right())).abs() < 1.1
+                    );
+                });
+                if variant == TabVariant::Underline {
+                    style.metrics.tab_indicator_placement = TabIndicatorPlacement::Bottom;
+                    ui.update(|_, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.set_skin(GpuiKitDockSkin::default().with_style(style), cx);
+                        });
+                    });
+                    redraw(&mut ui);
+                    ui.update(|window, _| {
+                        assert!(
+                            !window
+                                .painted_quads()
+                                .iter()
+                                .any(|quad| quad.background == ink.into())
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn transparent_anchor_skips_all_surface_fills_and_hint(cx: &mut TestAppContext) {
+        let mut style = DockStyle::dark();
+        style.theme.surfaces.backdrop.a = 0.;
+        style.theme.surfaces.empty_central.a = 0.;
+        style.labels.empty_central = SharedString::default();
+        let pane = style.theme.surfaces.pane;
+        let (workspace, mut ui) = mount(
+            cx,
+            DockNode::central_tabs([]),
+            GpuiKitDockSkin::default().with_style(style),
+        );
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.dockspace_mut().config_mut().pane_gap = 16.;
+                cx.notify();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let anchor = ws
+                .last_layout(MAIN_SURFACE)
+                .unwrap()
+                .all_tabs()
+                .next()
+                .unwrap();
+            let center = logical_center(
+                anchor.content_bounds,
+                ws.surface_origin(MAIN_SURFACE).unwrap(),
+            )
+            .scale(window.scale_factor());
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.bounds.contains(&center) && quad.background == pane.into())
+            );
+            assert!(
+                !test_support::texts(window)
+                    .iter()
+                    .any(|snapshot| snapshot.text().contains("Central Area"))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn bare_and_nested_focus_outline_tracks_the_pane_and_window(cx: &mut TestAppContext) {
+        let [bare, nested, sibling, other] = [1, 2, 3, 4].map(|id| ItemId::try_new(id).unwrap());
+        let group = DockNode::equal_split(
+            Axis::Vertical,
+            [DockNode::pane(nested), DockNode::pane(sibling)],
+        )
+        .unwrap();
+        let root = DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::pane(bare),
+                DockNode::composed_tabs([
+                    group.named_tab("Nested"),
+                    dockspace::TabDecl::Item(other),
+                ]),
+            ],
+        )
+        .unwrap();
+        let mut style = DockStyle::dark();
+        let ink = gpui::hsla(0.924, 0.87, 0.54, 1.);
+        style.theme.surfaces.focused_border = ink;
+        let (workspace, mut ui) = mount(cx, root, GpuiKitDockSkin::default().with_style(style));
+        for item in [bare, nested, sibling] {
+            let target = ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let pane = ws
+                    .last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .all_panes()
+                    .find(|pane| pane.item == item)
+                    .unwrap();
+                let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+                let rect = pane.layout_bounds;
+                gpui::Bounds::new(
+                    origin + point(px(rect.x() as f32), px(rect.y() as f32)),
+                    gpui::size(px(rect.width() as f32), px(rect.height() as f32)),
+                )
+            });
+            let center = target.center();
+            ui.simulate_mouse_down(center, MouseButton::Left, Modifiers::none());
+            ui.simulate_mouse_up(center, MouseButton::Left, Modifiers::none());
+            redraw(&mut ui);
+            ui.update(|window, _| {
+                let outline = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.border_color == ink)
+                    .map(|quad| quad.bounds)
+                    .reduce(|bounds, next| bounds.union(&next))
+                    .unwrap();
+                let expected = target.scale(window.scale_factor());
+                for (actual, edge) in [
+                    (outline.left(), expected.left()),
+                    (outline.right(), expected.right()),
+                    (outline.top(), expected.top()),
+                    (outline.bottom(), expected.bottom()),
+                ] {
+                    assert!(
+                        (f64::from(actual) - f64::from(edge)).abs() <= 1.,
+                        "{item:?}: {outline:?} vs {expected:?}"
+                    );
+                }
+            });
+        }
+        ui.deactivate_window();
+        redraw(&mut ui);
+        ui.update(|window, _| {
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.border_color == ink)
+            );
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn cycling_skips_single_visible_nested_tabs_and_bubbles_without_an_ancestor(
     cx: &mut TestAppContext,
@@ -2884,7 +3203,7 @@ fn fractional_floating_frame_border_paints_above_content_and_preserves_input(
         assert_eq!(floating.outer_bounds, bounds);
         let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
         let theme = cx.theme();
-        let border_color = theme.primary.opacity(0.65);
+        let border_color = ws.skin().resolve_style(cx).theme.floating.border_frontmost;
         let quads = window.painted_quads();
         for (inner, fill) in [
             (floating.title_bounds, theme.title_bar),
@@ -6596,7 +6915,9 @@ mod island {
             let border = window
                 .painted_quads()
                 .into_iter()
-                .find(|q| q.border_color == cx.theme().primary.opacity(0.65))
+                .find(|q| {
+                    q.border_color == ws.skin().resolve_style(cx).theme.floating.border_frontmost
+                })
                 .unwrap();
             assert!(border.bounds.contains(&sample.scale(window.scale_factor())));
             assert!(
@@ -6628,7 +6949,17 @@ mod island {
             let fill = window
                 .painted_quads()
                 .into_iter()
-                .find(|q| q.background == cx.theme().popover.opacity(0.84).into())
+                .find(|q| {
+                    q.background
+                        == workspace
+                            .read(cx)
+                            .skin()
+                            .resolve_style(cx)
+                            .theme
+                            .overlays
+                            .floating_preview_fill
+                            .into()
+                })
                 .unwrap();
             assert!(fill.bounds.contains(&sample));
             assert!(!fill.content_mask.bounds.contains(&sample));
