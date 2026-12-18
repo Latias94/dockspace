@@ -134,9 +134,7 @@ impl FloatingChromeContext<'_> {
     /// The portion of the title bar visible inside the containing surface, in logical pixels.
     #[must_use]
     pub fn visible_title_bounds(&self) -> Option<dockspace::LogicalRect> {
-        self.floating
-            .title_bounds
-            .intersect(self.floating.clip_bounds)
+        self.floating.visible_title_bounds()
     }
 }
 
@@ -371,7 +369,11 @@ pub trait DockChromeSkin: std::any::Any + 'static {
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        overlay::render(&frame_style(self, cx), &ctx)
+        overlay::render(
+            &frame_style(self, cx),
+            &ctx,
+            gpui_kit::base::LayoutDirection::global(cx).is_rtl(),
+        )
     }
 
     /// Renders the pane slot while its live view is mounted in a tear-off window.
@@ -381,7 +383,11 @@ pub trait DockChromeSkin: std::any::Any + 'static {
 
     /// Renders the translucent content of a provisional tear-off window.
     fn render_provisional_ghost(&self, ctx: ProvisionalGhostContext<'_>, cx: &App) -> AnyElement {
-        floating::render_provisional_ghost(&frame_style(self, cx), ctx)
+        floating::render_provisional_ghost(
+            &frame_style(self, cx),
+            ctx,
+            gpui_kit::base::LayoutDirection::global(cx).is_rtl(),
+        )
     }
 }
 

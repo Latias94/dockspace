@@ -2,25 +2,18 @@
 
 use dockspace::{
     CloseDecision, CloseOutcome, ClosePolicy, CloseResolution, CloseScope, CloseToken, DockError,
-    ItemId, NodeId, RootId, SurfaceId, TabKey,
+    ItemId, LayoutDirection, NodeId, RootId, SurfaceId, TabKey, TabSelection,
 };
 use gpui::{App, Context, Window};
 
 use super::DockWorkspace;
-
-#[derive(Clone, Copy)]
-pub(crate) enum TabBatchClose {
-    All,
-    Others(TabKey),
-    RightOf(TabKey),
-}
 
 impl DockWorkspace {
     /// Returns whether `key` can be closed by the user, unifying core [`ClosePolicy`] with
     /// [`DockPanel::closable`](crate::DockPanel::closable).
     #[must_use]
     pub fn can_close_tab_key(&self, key: TabKey, cx: &App) -> bool {
-        self.can_close_scope(tab_close_scope(key), cx)
+        self.can_close_scope(key.close_scope(), cx)
     }
 
     pub(crate) fn can_close_scope(&self, scope: CloseScope, cx: &App) -> bool {
@@ -45,28 +38,28 @@ impl DockWorkspace {
     }
 
     fn can_close_scope_with(&self, scope: CloseScope, closable: impl Fn(ItemId) -> bool) -> bool {
+        // Explicit primary close requests close the contents of persistent containers.
+        // Core's interactive preflight excludes these scopes, including during shutdown.
+        let primary = self.dockspace.primary_surface();
+        let persistent = scope == CloseScope::Surface(primary)
+            || matches!(scope, CloseScope::Root(root) if self.dockspace.main_root(primary) == Some(root));
+        if !persistent && self.dockspace.can_close_scope(scope).is_err() {
+            return false;
+        }
         let policy = self.dockspace.policy();
         !policy.locked
-            && self
-                .close_scope_items(scope)
-                .into_iter()
-                .all(|item| policy.effective_close(item) != ClosePolicy::Disabled && closable(item))
-    }
-
-    pub(super) fn close_scope_items(&self, scope: CloseScope) -> Vec<ItemId> {
-        match scope {
-            CloseScope::Item(item) => self
-                .dockspace
-                .item_location(item)
-                .map_or_else(Vec::new, |_| vec![item]),
-            CloseScope::Node(node) => self.dockspace.items_in_node(node),
-            CloseScope::Root(root) => self.dockspace.items_in_root(root),
-            CloseScope::Surface(surface) => self.dockspace.items_in_surface(surface),
-        }
+            && self.dockspace.close_scope_items(scope).is_ok_and(|items| {
+                items.into_iter().all(|item| {
+                    (!persistent || policy.effective_close(item) != ClosePolicy::Disabled)
+                        && closable(item)
+                })
+            })
     }
 
     pub(crate) fn tab_is_dirty(&self, key: TabKey, cx: &App) -> bool {
-        self.close_scope_items(tab_close_scope(key))
+        self.dockspace
+            .close_scope_items(key.close_scope())
+            .unwrap_or_default()
             .into_iter()
             .any(|item| {
                 self.detached_panel(item).map_or_else(
@@ -88,7 +81,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_batch(tabs_node, TabBatchClose::Others(keep), window, cx);
+        self.close_tab_batch(tabs_node, TabSelection::Others(keep), window, cx);
     }
 
     /// Requests closing every visible closable tab physically to the right of `anchor`.
@@ -99,7 +92,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_batch(tabs_node, TabBatchClose::RightOf(anchor), window, cx);
+        self.close_tab_batch(tabs_node, TabSelection::RightOf(anchor), window, cx);
     }
 
     /// Requests closing every visible closable tab in `tabs_node`.
@@ -109,13 +102,13 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_batch(tabs_node, TabBatchClose::All, window, cx);
+        self.close_tab_batch(tabs_node, TabSelection::All, window, cx);
     }
 
     fn close_tab_batch(
         &mut self,
         tabs_node: NodeId,
-        batch: TabBatchClose,
+        batch: TabSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -127,7 +120,7 @@ impl DockWorkspace {
     pub(crate) fn can_close_tab_batch(
         &self,
         tabs_node: NodeId,
-        batch: TabBatchClose,
+        batch: TabSelection,
         cx: &App,
     ) -> bool {
         self.primary_close.is_none()
@@ -140,35 +133,21 @@ impl DockWorkspace {
     fn tab_batch_scopes(
         &self,
         tabs_node: NodeId,
-        batch: TabBatchClose,
+        batch: TabSelection,
         cx: &App,
     ) -> Vec<CloseScope> {
         let Some(members) = self.dockspace.tabs_members(tabs_node) else {
             return Vec::new();
         };
-        let anchor_index = match batch {
-            TabBatchClose::All => None,
-            TabBatchClose::Others(key) | TabBatchClose::RightOf(key) => {
-                let Some(index) = members.iter().position(|member| member.key == key) else {
-                    return Vec::new();
-                };
-                Some(index)
-            }
-        };
-        let rtl = matches!(batch, TabBatchClose::RightOf(_)) && self.tab_bar_is_rtl(tabs_node, cx);
-        members
+        let direction =
+            if matches!(batch, TabSelection::RightOf(_)) && self.tab_bar_is_rtl(tabs_node, cx) {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            };
+        dockspace::select_tab_keys(&members, batch, direction)
             .into_iter()
-            .enumerate()
-            .filter(|(index, member)| {
-                member.visible
-                    && match batch {
-                        TabBatchClose::All => true,
-                        TabBatchClose::Others(_) => Some(*index) != anchor_index,
-                        TabBatchClose::RightOf(_) if rtl => Some(*index) < anchor_index,
-                        TabBatchClose::RightOf(_) => Some(*index) > anchor_index,
-                    }
-            })
-            .map(|(_, member)| tab_close_scope(member.key))
+            .map(TabKey::close_scope)
             .collect()
     }
 
@@ -181,7 +160,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.request_close(tab_close_scope(key), window, cx);
+        let _ = self.request_close(key.close_scope(), window, cx);
     }
 
     /// Requests closing an entire docking root (e.g. a contained floating frame).
@@ -273,12 +252,5 @@ impl DockWorkspace {
         let res = self.dockspace.resolve_close(token, decision);
         self.sync_and_notify(cx);
         res
-    }
-}
-
-pub(crate) const fn tab_close_scope(key: TabKey) -> CloseScope {
-    match key {
-        TabKey::Item(item) => CloseScope::Item(item),
-        TabKey::Layout(node) => CloseScope::Node(node),
     }
 }

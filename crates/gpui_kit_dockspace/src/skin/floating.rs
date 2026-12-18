@@ -1,6 +1,8 @@
 //! Contained floating frames, title controls, and provisional window chrome.
 
-use dockspace::{FloatingId, LayoutDirection, RootId, SurfaceId, TabKey, ZoomTarget};
+use dockspace::{
+    FloatingId, FloatingTitleTarget, LayoutDirection, RootId, SurfaceId, TabKey, ZoomTarget,
+};
 use gpui::{
     AnyElement, App, CursorStyle, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
@@ -69,22 +71,10 @@ pub(super) fn render_title_bar(
     let theme = skin.theme.floating;
     let fl_id = ctx.floating.id;
     let surface = ctx.surface;
-    let sole_tab = ctx.floating.tree.tabs.first().and_then(|tabs| {
-        if tabs.header_bounds.is_some() || Some(tabs.bounds) != ctx.floating.tree.bounds {
-            return None;
-        }
-        let mut visible = tabs.members.iter().filter(|member| member.visible);
-        let member = visible.next()?;
-        visible.next().is_none().then_some((tabs.node, member))
+    let panel = ctx.floating.title_target().map(|target| match target {
+        FloatingTitleTarget::Tab { tabs, key } => (key, ZoomTarget::Node(tabs)),
+        FloatingTitleTarget::Pane(item) => (TabKey::Item(item), ZoomTarget::Item(item)),
     });
-    let panel = sole_tab
-        .map(|(node, member)| (member.key, ZoomTarget::Node(node)))
-        .or(match ctx.floating.tree.panes.as_slice() {
-            [pane] if ctx.floating.tree.tabs.is_empty() => {
-                Some((TabKey::Item(pane.item), ZoomTarget::Item(pane.item)))
-            }
-            _ => None,
-        });
     let ws = ctx.workspace.read(cx);
     let rtl = ws.direction() == LayoutDirection::Rtl;
     let is_dirty = panel.is_some_and(|(key, _)| ws.tab_is_dirty(key, cx));
@@ -92,21 +82,15 @@ pub(super) fn render_title_bar(
         title.clone().into()
     } else if let Some((key, _)) = panel {
         let handle = key.item().and_then(ctx.lookup_panel);
-        if let Some((_, member)) = sole_tab {
-            tab_plain_title(skin, member, handle.as_ref(), None, cx)
-        } else {
-            handle.map_or_else(
-                || {
-                    format!(
-                        "{}{}",
-                        skin.labels.default_panel_prefix,
-                        key.item().expect("bare pane").get()
-                    )
-                    .into()
-                },
-                |panel| panel.title_text(cx),
-            )
-        }
+        let fallback = dockspace::TabMemberInfo::new(key);
+        let member = ctx
+            .floating
+            .tree
+            .tabs
+            .first()
+            .and_then(|tabs| tabs.members.iter().find(|member| member.key == key))
+            .unwrap_or(&fallback);
+        tab_plain_title(skin, member, handle.as_ref(), None, cx)
     } else {
         format!("{}{}", skin.labels.default_floating_prefix, fl_id.get()).into()
     };
@@ -353,6 +337,7 @@ impl FloatingActions {
 pub(super) fn render_provisional_ghost(
     skin: &ResolvedMetrics,
     ctx: ProvisionalGhostContext<'_>,
+    rtl: bool,
 ) -> AnyElement {
     let theme = skin.theme.floating;
     let radius = px(skin.metrics.floating_radius.unwrap_or_default());
@@ -368,6 +353,7 @@ pub(super) fn render_provisional_ghost(
         .when(skin.metrics.floating_title_height > 0.0, |root| {
             root.child(
                 h_flex()
+                    .when(rtl, Styled::flex_row_reverse)
                     .h(px(skin.metrics.floating_title_height))
                     .px_3()
                     .gap_2()

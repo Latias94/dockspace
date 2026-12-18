@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use dockspace::{
-    CloseScope, DockEffect, DragSource, ItemId, PaneSizing, PhysicalRect, SurfaceId, SurfaceKind,
+    DockEffect, DragSource, ItemId, PaneSizing, PhysicalRect, SurfaceId, SurfaceKind,
     ViewportPlacement,
 };
 use gpui::{
@@ -13,7 +13,7 @@ use gpui::{
     WindowId, WindowOptions, div,
 };
 
-use super::{DockWorkspace, tab_close_scope};
+use super::DockWorkspace;
 use crate::multiview_bridge::{
     SurfaceWindowRecord, apply_window_placement, pop_out_window_options,
     provisional_window_options, viewport_placement,
@@ -671,30 +671,8 @@ impl DockWorkspace {
         Some(instance)
     }
 
-    pub(super) fn drag_source_items(
-        &self,
-        source: DragSource,
-        origin: Option<SurfaceId>,
-    ) -> Vec<ItemId> {
-        let scope = match source {
-            DragSource::Tab { key, .. } => tab_close_scope(key),
-            DragSource::Pane(node) | DragSource::Tabs(node) => CloseScope::Node(node),
-            DragSource::Root(root) => CloseScope::Root(root),
-            DragSource::Floating(floating) => {
-                let Some(root) =
-                    origin.and_then(|surface| self.dockspace.floating_root(surface, floating))
-                else {
-                    return Vec::new();
-                };
-                CloseScope::Root(root)
-            }
-        };
-        self.close_scope_items(scope)
-    }
-
     fn single_drag_panel(&self, source: DragSource) -> Option<(ItemId, DockPanelHandle)> {
-        let origin = self.active_gesture_surface.map(|instance| instance.surface);
-        match self.drag_source_items(source, origin).as_slice() {
+        match self.dockspace.items_in_drag_source(source).ok()?.as_slice() {
             [item] => Some((*item, self.panel(*item)?)),
             _ => None,
         }

@@ -35,7 +35,7 @@ dockspace_os = { version = "0.7.0", path = "../dockspace_os", optional = true }
 gpui-kit = { version = "1.0.0", default-features = false, features = ["component"] }
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"], optional = true }
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", default-features = false, features = ["component", "assets", "test-support"] }

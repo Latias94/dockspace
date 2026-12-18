@@ -29,6 +29,9 @@ use gpui_kit_dockspace::{
     DockChromeSkin, DockPanel, DockSurfaceView, DockWorkspace, PopOutWindowCustomizer,
 };
 
+#[path = "gpui_integration/v08.rs"]
+mod v08;
+
 struct DemoPanel {
     title: SharedString,
     body: SharedString,
@@ -2650,7 +2653,8 @@ fn target_feedback_paints_above_its_target_but_below_higher_floats(cx: &mut Test
                 ],
             ),
             (
-                190.0,
+                // The front frame covers the rear center guide. Target its exposed left arm.
+                135.0,
                 Some(rear),
                 [
                     Layer::Float(rear),
@@ -2709,7 +2713,7 @@ fn target_feedback_paints_above_its_target_but_below_higher_floats(cx: &mut Test
             window.refresh();
             window.draw(cx).clear(cx);
             let layout = workspace.read(cx).last_layout(MAIN_SURFACE).unwrap();
-            assert_eq!(layout.overlay.as_ref().unwrap().target_floating, expected);
+            assert_eq!(layout.overlay.as_ref().unwrap().target_floating(), expected);
             assert_eq!(*order.borrow(), expected_order);
         }
     });
@@ -7892,7 +7896,7 @@ mod island {
                     preview.overlay.target_owner,
                     Some(SurfaceHitOwner::Floating(id))
                 );
-                assert_eq!(preview.overlay.target_floating, Some(id));
+                assert_eq!(preview.overlay.target_floating(), Some(id));
                 ws.finish_external_drag(false, window, cx);
                 ws.dockspace_mut()
                     .set_floating_bounds(

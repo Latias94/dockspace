@@ -14,7 +14,8 @@ use gpui_kit::component::{
 use crate::skin::{
     DOCK_BACK_SVG, DockSkinLabels, FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG,
 };
-use crate::workspace::{DockWorkspace, TabBatchClose};
+use crate::workspace::DockWorkspace;
+use dockspace::TabSelection;
 
 const SPLIT_RIGHT_SVG: &[u8] = GUIDE_SPLIT_RIGHT_SVG;
 const SPLIT_DOWN_SVG: &[u8] = GUIDE_SPLIT_BOTTOM_SVG;
@@ -124,10 +125,10 @@ impl TabActions {
         let can_pop_out = dockspace.can_pop_out(source).is_ok();
         let can_restore = dockspace.can_unzoom(surface);
         let can_zoom = can_restore || ws.can_zoom_tab_key(surface, node, key, cx);
-        let can_close = ws.can_close_scope_in_chrome(crate::workspace::tab_close_scope(key), cx);
-        let can_close_all = ws.can_close_tab_batch(node, TabBatchClose::All, cx);
-        let can_close_other = ws.can_close_tab_batch(node, TabBatchClose::Others(key), cx);
-        let can_close_right = ws.can_close_tab_batch(node, TabBatchClose::RightOf(key), cx);
+        let can_close = ws.can_close_scope_in_chrome(key.close_scope(), cx);
+        let can_close_all = ws.can_close_tab_batch(node, TabSelection::All, cx);
+        let can_close_other = ws.can_close_tab_batch(node, TabSelection::Others(key), cx);
+        let can_close_right = ws.can_close_tab_batch(node, TabSelection::RightOf(key), cx);
         let panel = key.item().and_then(|item| ws.panel(item));
         let dock_back =
             *dock_back && !dockspace.policy().locked && dockspace.policy().allow_docking;
