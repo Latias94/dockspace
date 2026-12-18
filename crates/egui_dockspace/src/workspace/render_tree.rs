@@ -557,10 +557,7 @@ impl EguiDockWorkspace {
             }
         } else if let Some(strip) = self.collapsed_strip(dock) {
             let r = to_egui_rect(strip.bounds, avail);
-            let interactive = dock.can_expand()
-                && !self.dockspace.policy().locked
-                && !occluded
-                && !self.gesture.blocks_widgets();
+            let interactive = dock.can_expand() && !occluded && !self.gesture.blocks_widgets();
             let response = ui.interact(
                 to_egui_rect(strip.expand_bounds, avail),
                 self.widget_id(("edge_strip", surface, dock.side, dock.mode)),

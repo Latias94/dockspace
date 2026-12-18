@@ -72,7 +72,10 @@ pub use egui;
 pub use multiview::EframeRootHandles;
 #[cfg(feature = "native-multiview")]
 pub use multiview::{NativeViewportHandles, NoNativeHandles};
-pub use multiview::{PopOutCloseBehavior, surface_viewport_id, surface_viewport_id_for};
+pub use multiview::{
+    PopOutCloseBehavior, migrate_legacy_egui_placement, surface_viewport_id,
+    surface_viewport_id_for,
+};
 pub use pane::PaneViewer;
 pub use style::*;
 pub use workspace::{EguiDockWorkspace, main_surface};

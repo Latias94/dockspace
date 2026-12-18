@@ -114,11 +114,10 @@ fn restricted_drawers_omit_mode_actions_without_reserving_header_space() {
         let strip = ws.last_tab_strip(MAIN_SURFACE, node).unwrap();
         assert!(strip.action_bounds(HeaderActionId::Pin).is_none());
         assert!(!strip.hidden_actions.contains(&HeaderActionId::Pin));
-        assert_eq!(
+        assert!(
             strip
                 .action_bounds(HeaderActionId::CollapseDrawer)
-                .is_some(),
-            !locked
+                .is_some()
         );
         let used = strip.viewport.width()
             + strip
@@ -134,8 +133,34 @@ fn restricted_drawers_omit_mode_actions_without_reserving_header_space() {
         assert!(text_center(&output, "Float as Island").is_none());
         assert!(text_center(&output, "Dock to Edge").is_none());
         assert!(text_center(&output, "Zoom").is_some());
-        assert_eq!(text_center(&output, "Collapse drawer").is_some(), !locked);
+        assert!(text_center(&output, "Collapse drawer").is_some());
     }
+}
+
+#[test]
+fn locked_drawer_can_be_dragged_closed_and_reopened_from_the_strip() {
+    let (mut ws, mut viewer, mut h) = restricted_drawer(DockNode::tabs([D]), true);
+    let handle = rect_center(drawer(&ws).resize_handle.unwrap());
+    let end = Pos2::new(1.0, handle.y);
+    press(&mut h, &mut ws, &mut viewer, handle);
+    for event in [
+        Event::PointerMoved(end),
+        primary_button(end, false, Modifiers::NONE),
+    ] {
+        h.step(&mut ws, &mut viewer, vec![event], Modifiers::NONE, 0.016);
+    }
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.5);
+    assert!(drawer(&ws).can_expand());
+    let rail = rect_center(drawer(&ws).collapsed_strip_bounds.unwrap());
+    h.click(&mut ws, &mut viewer, rail);
+    h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.5);
+    assert!(drawer(&ws).open && drawer(&ws).can_collapse());
+    let collapse = action(&ws, HeaderActionId::CollapseDrawer);
+    h.click(&mut ws, &mut viewer, collapse);
+    assert!(
+        !ws.dockspace()
+            .is_edge_dock_open(MAIN_SURFACE, DockSide::Left)
+    );
 }
 
 #[test]
@@ -153,7 +178,8 @@ fn restricted_drawer(
     node: DockNode,
     locked: bool,
 ) -> (EguiDockWorkspace, TestViewer, HeadlessHarness) {
-    let edge = EdgeDockSpec::new(DockSide::Left, DockRoot::new(DRAWER, node), 140.0);
+    let edge = EdgeDockSpec::new(DockSide::Left, DockRoot::new(DRAWER, node), 140.0)
+        .with_collapsed_strip(24.0);
     let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, DockNode::tabs([A])))
         .with_edge_dock(edge);
     let mut layout = DockLayout::new([surface]).unwrap();
@@ -172,6 +198,8 @@ fn restricted_drawer(
         layout,
         DockPolicy {
             locked,
+            allow_resizing: true,
+            allow_edge_dock_toggle: true,
             ..Default::default()
         },
     )

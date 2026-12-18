@@ -410,7 +410,6 @@ impl EguiDockWorkspace {
             || menu.key.close_scope(),
             |frame| CloseScope::Root(frame.root),
         );
-        let policy = self.dockspace.policy();
         let can_split = tabs.is_some()
             && self
                 .dockspace
@@ -432,9 +431,7 @@ impl EguiDockWorkspace {
         } else {
             None
         };
-        let drawer = tabs
-            .and_then(|tabs| drawer_for_tabs(solved, tabs))
-            .filter(|_| !policy.locked);
+        let drawer = tabs.and_then(|tabs| drawer_for_tabs(solved, tabs));
         let layout_actions = [
             can_split.then_some(PanelAction::SplitRight),
             can_split.then_some(PanelAction::SplitDown),
