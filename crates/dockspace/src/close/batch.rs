@@ -1,7 +1,7 @@
 //! Atomic close coordination for hosts managing multiple surfaces.
 
 use crate::WorkspaceInstanceId;
-use crate::dockspace::{TxGate, batch_gate_live};
+use crate::dockspace::{TxGate, gates_live};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ struct SurfaceCloseBatchInner {
     plans: Vec<ClosePlan>,
     instances: BTreeMap<CloseRequestId, Arc<()>>,
     tokens: HashMap<CloseToken, (CloseRequestId, SurfaceId)>,
-    approved: HashSet<CloseToken>,
+    approved: HashMap<CloseToken, Vec<TxGate>>,
     validated_epoch: Option<u64>,
 }
 
@@ -61,6 +61,7 @@ impl SurfaceCloseBatch {
         dockspace: &mut Dockspace,
         surfaces: impl IntoIterator<Item = SurfaceId>,
     ) -> Result<SurfaceCloseStart, DockError> {
+        dockspace.detach_aborted_transaction();
         if dockspace.policy().locked {
             return Err(DockError::PolicyRejected("workspace is locked"));
         }
@@ -96,7 +97,7 @@ impl SurfaceCloseBatch {
                 plans: Vec::new(),
                 instances: BTreeMap::new(),
                 tokens: HashMap::new(),
-                approved: HashSet::new(),
+                approved: HashMap::new(),
                 validated_epoch: None,
             }),
         };
@@ -177,13 +178,30 @@ impl SurfaceCloseBatch {
     /// Returns the number of approvals still needed before the batch can commit.
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.inner.tokens.len() - self.inner.approved.len()
+        self.remaining_in(None)
+    }
+
+    fn remaining_in(&self, active: Option<&[TxGate]>) -> usize {
+        self.inner.tokens.len()
+            - self
+                .inner
+                .approved
+                .values()
+                .filter(|gates| gates_live(gates, active))
+                .count()
     }
 
     /// Returns whether the batch has recorded approval for `token`.
     #[must_use]
     pub fn is_approved(&self, token: CloseToken) -> bool {
-        self.inner.approved.contains(&token)
+        self.approved_in(token, None)
+    }
+
+    fn approved_in(&self, token: CloseToken, active: Option<&[TxGate]>) -> bool {
+        self.inner
+            .approved
+            .get(&token)
+            .is_some_and(|gates| gates_live(gates, active))
     }
 
     /// Returns whether `token` belongs to a plan captured by this batch.
@@ -229,7 +247,7 @@ impl SurfaceCloseBatch {
                 continue;
             }
             plan.pending_items
-                .retain(|approval| !self.is_approved(approval.token));
+                .retain(|approval| !self.approved_in(approval.token, Some(&dockspace.tx_gates)));
         }
         plans.retain(|plan| !plan.pending_items.is_empty());
         plans
@@ -258,7 +276,7 @@ impl SurfaceCloseBatch {
 
     fn session_live(&self, dockspace: &Dockspace) -> bool {
         self.inner.workspace == dockspace.instance_id()
-            && batch_gate_live(&self.inner.tx_gates, &dockspace.tx_gates)
+            && gates_live(&self.inner.tx_gates, Some(&dockspace.tx_gates))
     }
 
     /// Checks the ordered surface list, exact item instances, live plans, and close policy.
@@ -301,7 +319,13 @@ impl SurfaceCloseBatch {
     /// Records a staged approval for an owned token once, without changing the workspace.
     /// Hosts with synchronous confirmation callbacks can use this before [`Self::commit`].
     pub fn approve_token(&mut self, token: CloseToken) -> bool {
-        self.owns_token(token) && self.inner.approved.insert(token)
+        if !self.owns_token(token) || self.is_approved(token) {
+            return false;
+        }
+        self.inner
+            .approved
+            .insert(token, self.inner.tx_gates.clone());
+        true
     }
 
     /// Atomically closes items on the participating surfaces and returns them in surface order.
@@ -311,7 +335,7 @@ impl SurfaceCloseBatch {
         dockspace: &mut Dockspace,
         expected_surfaces: &[SurfaceId],
     ) -> Result<Vec<ItemId>, DockError> {
-        if self.remaining() != 0 {
+        if self.remaining_in(Some(&dockspace.tx_gates)) != 0 {
             return Err(DockError::PolicyRejected(
                 "surface close batch is awaiting approvals",
             ));
@@ -349,7 +373,7 @@ impl SurfaceCloseBatch {
         can_close_all: bool,
     ) -> Option<CloseResolution> {
         let &(request_id, surface) = self.inner.tokens.get(&token)?;
-        if self.is_approved(token) {
+        if self.approved_in(token, Some(&dockspace.tx_gates)) {
             return Some(CloseResolution::Stale);
         }
         if !self.is_current(dockspace, expected_surfaces) {
@@ -361,8 +385,12 @@ impl SurfaceCloseBatch {
             self.cancel(dockspace);
             return Some(CloseResolution::Cancelled { request_id });
         }
-        self.inner.approved.insert(token);
-        let remaining = self.remaining();
+        // The batch may predate this transaction. Each approval follows its own
+        // ancestry, so rollback restores the prompt without invalidating the batch.
+        self.inner
+            .approved
+            .insert(token, dockspace.tx_gates.clone());
+        let remaining = self.remaining_in(Some(&dockspace.tx_gates));
         if remaining != 0 {
             return Some(CloseResolution::Waiting {
                 request_id,

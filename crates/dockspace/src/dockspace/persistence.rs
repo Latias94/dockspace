@@ -26,6 +26,7 @@ impl Dockspace {
     /// Replaces the workspace layout atomically, cancelling active gestures and pending closes,
     /// preserving monotonic node IDs, and emitting minimal diff effects for durable pop-out surfaces.
     pub fn reset_layout(&mut self, layout: DockLayout) -> Result<(), DockError> {
+        self.detach_aborted_transaction();
         if layout
             .surfaces
             .first()
@@ -44,6 +45,16 @@ impl Dockspace {
             .reset_generation
             .checked_add(1)
             .ok_or(DockError::InvalidLayout("reset generation exhausted"))?;
+        // Pending window lifecycle commands still describe the base of the reset diff.
+        self.effects.retain(|effect| {
+            matches!(
+                effect,
+                DockEffect::OpenSurface { .. }
+                    | DockEffect::CloseSurface { .. }
+                    | DockEffect::UpdateSurfacePlacement { .. }
+                    | DockEffect::UpdateSurfaceTitle { .. }
+            )
+        });
         // Gesture cancellation exclusively closes any active provisional ghost surface once.
         self.cancel_all_gestures();
         self.last_surface_bounds.clear();

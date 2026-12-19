@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::close::CloseManager;
 use crate::error::DockError;
@@ -102,12 +102,14 @@ impl Drop for TxCommitGuard {
     }
 }
 
-pub(crate) fn batch_gate_live(captured: &[TxGate], active: &[TxGate]) -> bool {
+pub(crate) fn gates_live(captured: &[TxGate], active: Option<&[TxGate]>) -> bool {
     captured
         .iter()
         .all(|gate| match gate.load(Ordering::Acquire) {
             COMMITTED => true,
-            STAGED => active.iter().any(|current| Arc::ptr_eq(current, gate)),
+            STAGED => {
+                active.is_none_or(|gates| gates.iter().any(|current| Arc::ptr_eq(current, gate)))
+            }
             _ => false,
         })
 }
@@ -121,6 +123,7 @@ pub(crate) fn batch_gate_live(captured: &[TxGate], active: &[TxGate]) -> bool {
 #[derive(Debug)]
 pub struct Dockspace {
     instance_id: WorkspaceInstanceId,
+    staged_fallback_id: WorkspaceInstanceId,
     reset_generation: u64,
     pub(crate) tx_gates: Vec<TxGate>,
     revision: WorkspaceRevision,
@@ -128,6 +131,7 @@ pub struct Dockspace {
     policy: DockPolicy,
     config: LayoutConfig,
     close: CloseManager,
+    next_drag_id: Arc<AtomicU64>,
     active_drag: Option<ActiveDrag>,
     active_resize: Option<ActiveResize>,
     external_drag: Option<ExternalDragState>,
@@ -146,12 +150,7 @@ impl Clone for Dockspace {
         let events = self
             .events
             .iter()
-            .filter(|event| {
-                !matches!(
-                    event,
-                    DockEvent::ClosePending { .. } | DockEvent::CloseCancelled { .. }
-                )
-            })
+            .filter(|event| keep_session_event(event))
             .cloned()
             .collect();
         self.clone_with_session(
@@ -163,14 +162,23 @@ impl Clone for Dockspace {
     }
 }
 
+fn keep_session_event(event: &DockEvent) -> bool {
+    !matches!(
+        event,
+        DockEvent::ClosePending { .. } | DockEvent::CloseCancelled { .. }
+    )
+}
+
 impl Dockspace {
     fn clone_for_transaction(&self) -> Self {
-        self.clone_with_session(
+        let mut staged = self.clone_with_session(
             self.instance_id,
             self.tx_gates.clone(),
             self.close.clone(),
             self.events.clone(),
-        )
+        );
+        staged.staged_fallback_id = WorkspaceInstanceId::allocate();
+        staged
     }
 
     fn clone_with_session(
@@ -182,6 +190,7 @@ impl Dockspace {
     ) -> Self {
         Self {
             instance_id,
+            staged_fallback_id: instance_id,
             reset_generation: self.reset_generation,
             tx_gates,
             revision: self.revision,
@@ -189,6 +198,7 @@ impl Dockspace {
             policy: self.policy.clone(),
             config: self.config.clone(),
             close,
+            next_drag_id: Arc::clone(&self.next_drag_id),
             active_drag: self.active_drag.clone(),
             active_resize: self.active_resize.clone(),
             external_drag: self.external_drag.clone(),
@@ -203,8 +213,31 @@ impl Dockspace {
     }
 
     /// Returns the runtime identity shared by this workspace and its transaction stages.
-    pub const fn instance_id(&self) -> WorkspaceInstanceId {
-        self.instance_id
+    /// A displaced stage acquires its own identity as soon as its transaction aborts.
+    #[must_use]
+    pub fn instance_id(&self) -> WorkspaceInstanceId {
+        if self.has_aborted_tx_gate() {
+            self.staged_fallback_id
+        } else {
+            self.instance_id
+        }
+    }
+
+    fn has_aborted_tx_gate(&self) -> bool {
+        self.tx_gates
+            .iter()
+            .any(|gate| gate.load(Ordering::Acquire) == ABORTED)
+    }
+
+    // A stage can escape via mem::replace. Retire its inherited close session lazily,
+    // since the guard that observes rollback no longer owns the displaced value.
+    pub(crate) fn detach_aborted_transaction(&mut self) {
+        if self.has_aborted_tx_gate() {
+            self.instance_id = self.staged_fallback_id;
+            self.tx_gates.clear();
+            self.close = CloseManager::default();
+            self.events.retain(keep_session_event);
+        }
     }
 
     /// Starts at one and advances on each successful layout reset or document load.
@@ -224,8 +257,10 @@ impl Dockspace {
         config: LayoutConfig,
     ) -> Result<Self, DockError> {
         let tree = WorkspaceTree::from_layout(layout)?;
+        let instance_id = WorkspaceInstanceId::allocate();
         Ok(Self {
-            instance_id: WorkspaceInstanceId::allocate(),
+            instance_id,
+            staged_fallback_id: instance_id,
             reset_generation: 1,
             tx_gates: Vec::new(),
             revision: WorkspaceRevision {
@@ -238,6 +273,7 @@ impl Dockspace {
             policy,
             config,
             close: CloseManager::default(),
+            next_drag_id: Arc::new(AtomicU64::new(0)),
             active_drag: None,
             active_resize: None,
             external_drag: None,
@@ -293,6 +329,7 @@ impl Dockspace {
     /// Use [`Self::set_policy`] to replace the policy and discard invalidated close plans immediately.
     /// This external solver input can affect the next solve without advancing [`WorkspaceRevision`].
     pub fn policy_mut(&mut self) -> &mut DockPolicy {
+        self.detach_aborted_transaction();
         self.close.discard_stale(&self.tree, &self.policy);
         self.close.invalidate_validation_cache();
         &mut self.policy
@@ -301,6 +338,7 @@ impl Dockspace {
     /// Replaces the docking policy and discards pending close plans invalidated by it.
     /// This external solver input can affect the next solve without advancing [`WorkspaceRevision`].
     pub fn set_policy(&mut self, policy: DockPolicy) {
+        self.detach_aborted_transaction();
         self.policy = policy;
         self.close.discard_stale(&self.tree, &self.policy);
     }
@@ -321,11 +359,13 @@ impl Dockspace {
 
     /// Drains all committed [`DockEvent`]s since the last drain.
     pub fn drain_events(&mut self) -> Vec<DockEvent> {
+        self.detach_aborted_transaction();
         std::mem::take(&mut self.events)
     }
 
     /// Drains all pending [`DockEffect`]s for the host to execute (e.g. open/close/move OS windows).
     pub fn drain_effects(&mut self) -> Vec<DockEffect> {
+        self.detach_aborted_transaction();
         std::mem::take(&mut self.effects)
     }
 
@@ -336,6 +376,7 @@ impl Dockspace {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, DockError>,
     ) -> Result<T, DockError> {
+        self.detach_aborted_transaction();
         let mut staged = self.clone_for_transaction();
         let guard = TxCommitGuard(Arc::new(AtomicU8::new(STAGED)));
         staged.tx_gates.push(Arc::clone(&guard.0));
@@ -523,6 +564,7 @@ impl Dockspace {
     /// Layout topology, item ID, focus, and ordering remain intact. Returns `false` if `item`
     /// is not currently in the workspace.
     pub fn renew_item_instance(&mut self, item: ItemId) -> bool {
+        self.detach_aborted_transaction();
         if self.tree.item_generation(item).is_none() {
             return false;
         }
@@ -632,7 +674,7 @@ impl Dockspace {
             metrics,
             frozen,
         )?;
-        layout.overlay = self.overlay_for_surface(&layout);
+        layout.overlay = self.overlay_for_surface(&layout, &title_heights, metrics);
         Ok((layout, title_heights))
     }
 
@@ -736,22 +778,21 @@ impl Dockspace {
         }) {
             self.external_drag = None;
         }
-        if let Some(drag) = &self.active_drag
+        // The internal drag owns the static overlay when its viewport matches.
+        // Reuse its measured verdict before motion interpolation or host effects.
+        if let Some(drag) = &mut self.active_drag
             && drag.viewport.as_ref() == Some(&viewport)
-            && !self.target_matches_frame(
-                layout,
-                &viewport,
-                drag.sample,
-                &drag.overlay,
-                Some(drag.source),
-            )
-            && let Some(drag) = &mut self.active_drag
+            && drag.sample.is_some()
+            && !layout
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.drop_allowed)
         {
             drag.invalidate_target();
         }
         if let Some(drag) = &self.external_drag
             && drag.viewport == viewport
-            && !self.target_matches_frame(layout, &viewport, drag.sample, &drag.overlay, None)
+            && !self.target_matches_frame(layout, &viewport, drag.sample, &drag.overlay, None, None)
             && let Some(drag) = &mut self.external_drag
         {
             drag.invalidate_target();
@@ -788,6 +829,7 @@ impl Dockspace {
     }
 
     fn commit_tree(&mut self, mut staged: WorkspaceTree) {
+        self.detach_aborted_transaction();
         self.cancel_all_gestures();
         // The staged tree may still contain the provisional surface just closed by cancellation.
         staged

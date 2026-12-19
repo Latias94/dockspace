@@ -202,7 +202,27 @@ fn replacement_aborts_the_displaced_stage_even_on_success() {
         assert_eq!(outcome.is_ok(), success);
         let leaked = leaked.unwrap();
         assert_inert(&mut ds, &leaked);
-        assert_inert(&mut displaced.unwrap(), &leaked);
+        let mut stolen = displaced.unwrap();
+        let stolen_id = stolen.instance_id();
+        assert_ne!(stolen_id, parent);
+        assert_ne!(stolen_id, new_id);
+        assert!(!stolen.has_pending_closes());
+        assert_eq!(stolen.pending_close_plans(), [] as [ClosePlan; 0]);
+        assert_stale(&mut stolen, &original);
+        assert_eq!(stolen.instance_id(), stolen_id);
+        assert!(!stolen.drain_events().iter().any(|event| matches!(
+            event,
+            DockEvent::ClosePending { .. } | DockEvent::CloseCancelled { .. }
+        )));
+        let mut independent = batch(&mut stolen);
+        assert_inert(&mut stolen, &leaked);
+        let pending = independent.plans()[0].clone();
+        assert_eq!(pending.request_id.workspace(), stolen_id);
+        assert_stale(&mut ds, &pending);
+        for item in pending.pending_items {
+            assert!(independent.approve_token(item.token));
+        }
+        assert_eq!(independent.commit(&mut stolen, &[S]).unwrap(), [A, B]);
         if success {
             assert_eq!(ds.instance_id(), new_id);
             assert_stale(&mut ds, &original);
@@ -213,6 +233,97 @@ fn replacement_aborts_the_displaced_stage_even_on_success() {
             assert_eq!(ds.pending_close_plans(), [original]);
         }
     }
+}
+
+#[test]
+fn parent_batch_forgets_approval_on_error_and_unwind() {
+    for unwind in [false, true] {
+        let mut ds = workspace();
+        let mut batch = batch(&mut ds);
+        let original = batch.plans()[0].clone();
+        let first = original.pending_items[0].token;
+        let second = original.pending_items[1].token;
+        let waiting = Some(CloseResolution::Waiting {
+            request_id: original.request_id,
+            remaining: 1,
+        });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            ds.try_transaction(|stage| {
+                assert_eq!(
+                    batch.resolve(stage, &[S], first, CloseDecision::Approve, true),
+                    waiting
+                );
+                assert_eq!(batch.remaining(), 1);
+                assert!(batch.is_approved(first));
+                assert!(!unwind, "abort after approval");
+                Err::<(), _>(ROLLBACK)
+            })
+        }));
+        if unwind {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"abort after approval")
+            );
+        } else {
+            assert_eq!(result.unwrap(), Err(ROLLBACK));
+        }
+        assert!(batch.is_current(&ds, &[S]));
+        assert!(!batch.is_approved(first));
+        assert_eq!(batch.remaining(), 2);
+        assert_eq!(batch.pending_plans(&ds), [original]);
+        assert_eq!(
+            batch.resolve(&mut ds, &[S], second, CloseDecision::Approve, true),
+            waiting
+        );
+        assert!(batch.commit(&mut ds, &[S]).is_err());
+        assert_eq!(ds.all_items(), [A, B]);
+        assert!(matches!(
+            batch.resolve(&mut ds, &[S], first, CloseDecision::Approve, true),
+            Some(CloseResolution::Completed { .. })
+        ));
+    }
+}
+
+#[test]
+fn nested_approval_requires_commit_of_all_ancestors() {
+    for commit in [false, true] {
+        let mut ds = workspace();
+        let mut batch = batch(&mut ds);
+        let first = batch.plans()[0].pending_items[0].token;
+        let result = ds.try_transaction(|outer| {
+            outer.try_transaction(|inner| {
+                assert!(matches!(
+                    batch.resolve(inner, &[S], first, CloseDecision::Approve, true),
+                    Some(CloseResolution::Waiting { remaining: 1, .. })
+                ));
+                Ok(())
+            })?;
+            assert_eq!(batch.pending_plans(outer)[0].pending_items.len(), 1);
+            if commit { Ok(()) } else { Err(ROLLBACK) }
+        });
+        assert_eq!(result.is_ok(), commit);
+        assert_eq!(batch.is_approved(first), commit);
+        assert_eq!(
+            batch.pending_plans(&ds)[0].pending_items.len(),
+            if commit { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn reset_only_keeps_post_reset_focus() {
+    let mut ds = workspace();
+    ds.activate_item(B).unwrap();
+    let layout = ds.to_layout();
+    ds.reset_layout(layout).unwrap();
+    ds.activate_item(A).unwrap();
+    assert_eq!(
+        ds.drain_effects(),
+        [DockEffect::FocusItem {
+            surface: S,
+            item: A
+        }]
+    );
 }
 
 #[test]

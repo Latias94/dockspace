@@ -1,4 +1,73 @@
 use super::*;
+use std::num::NonZeroUsize;
+
+fn single_row(weights: &[f64]) -> DockNode {
+    DockNode::grid_with_weights(
+        GridShape::Fixed {
+            rows: NonZeroUsize::MIN,
+            columns: NonZeroUsize::new(weights.len()).unwrap(),
+        },
+        [1.0],
+        weights.iter().copied(),
+        (1..=weights.len()).map(|index| DockNode::pane(ItemId::try_new(index as u64).unwrap())),
+    )
+    .unwrap()
+}
+
+#[test]
+fn overflowing_compensated_grid_sum_is_stable() {
+    let value = (f64::MAX / 54.0) * (1.0 + 6.0 * f64::EPSILON);
+    let mut weights = [value; 54];
+    weights[0] *= 0.75;
+    weights[1] *= 1.25;
+    let doc = save_cycles(DockLayout::single(single_row(&weights)), |_| {});
+    assert_eq!(doc["nodes"][0]["col_weights"].as_array().unwrap().len(), 54);
+}
+
+#[test]
+fn underflow_does_not_quantize_other_visible_tracks() {
+    let weights = [1.0, 3.0, 1e-300, 1e100];
+    for (node, field) in [
+        (split(&weights), "weights"),
+        (single_row(&weights), "col_weights"),
+    ] {
+        let layout = DockLayout::single(node).with_hidden_items([C, D]);
+        let bounds = if field == "col_weights" {
+            LogicalRect::new(0., 0., 1e103, 600.).unwrap()
+        } else {
+            rect()
+        };
+        let doc = save_cycles(layout, |ds| {
+            let frame = ds.solve(S, bounds, LTR, &DefaultMetrics).unwrap();
+            let first = frame.pane(A).unwrap().layout_bounds.width();
+            let second = frame.pane(B).unwrap().layout_bounds.width();
+            assert!(
+                (first / (first + second) - 0.25).abs() < 1e-12,
+                "{field}: {first} / {second}"
+            );
+        });
+        assert_eq!(
+            doc["nodes"][0][field][2],
+            serde_json::json!(f64::MIN_POSITIVE)
+        );
+    }
+}
+
+#[test]
+fn uniform_omission_preserves_nearly_equal_tracks() {
+    for weights in [&[1.0, 1.0][..], &[1.0 / 3.0; 3]] {
+        let doc = save_cycles(DockLayout::single(split(weights)), |_| {});
+        assert!(doc["nodes"][0].get("weights").is_none());
+    }
+    let weights = [0.500_000_000_000_4, 0.499_999_999_999_6];
+    for (node, field) in [
+        (split(&weights), "weights"),
+        (single_row(&weights), "col_weights"),
+    ] {
+        let doc = save_cycles(DockLayout::single(node), |_| {});
+        assert_eq!(doc["nodes"][0][field], serde_json::json!(weights));
+    }
+}
 
 #[test]
 fn round_trip_hidden_weight_100_times() {

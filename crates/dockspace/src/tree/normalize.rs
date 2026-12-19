@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::grid::{CompactedGrid, compact_grid};
 use super::{Node, NodeKind, NormalizeReport, SplitChild, TabEntry, WorkspaceTree};
 use crate::error::DockError;
-use crate::geometry::{Axis, canonical_weight_sum, compact_weights, weight_share};
+use crate::geometry::{Axis, WeightNormalizer};
 use crate::ids::{ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::model::{GridShape, SurfaceKind};
 
@@ -477,23 +477,8 @@ pub(super) fn restore_selected_after_removal(
 }
 
 pub(crate) fn normalize_split_weights(children: &mut [SplitChild]) {
-    let sum = canonical_weight_sum(children.iter().map(|c| c.weight));
-    let count = children.len();
-    let mut underflow = false;
-    for child in children.iter_mut() {
-        child.weight = weight_share(child.weight, sum, count);
-        underflow |= child.weight == 0.0;
-    }
-    if underflow {
-        // Preserve the underflow signal until we can reserve a positive share for each track.
-        if let Some(shares) = compact_weights(children.iter().map(|c| c.weight)) {
-            for (child, share) in children.iter_mut().zip(shares) {
-                child.weight = share;
-            }
-        } else {
-            for child in children {
-                child.weight = child.weight.max(f64::from_bits(1));
-            }
-        }
+    let normalizer = WeightNormalizer::new(children.iter().map(|child| child.weight));
+    for child in children {
+        child.weight = normalizer.share(child.weight);
     }
 }

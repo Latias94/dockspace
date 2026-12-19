@@ -297,7 +297,7 @@ impl Dockspace {
             .as_ref()
             .ok_or(DockError::GestureConflict("no active resize session"))?
             .surface();
-        if self.policy.locked || !self.policy.allow_resizing {
+        if !self.policy.allow_resizing {
             return Err(DockError::PolicyRejected("resizing is disabled"));
         }
         self.tree.persistent_surface(surface)?;

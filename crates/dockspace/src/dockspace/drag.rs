@@ -1,5 +1,6 @@
 //! Internal docking drags, external data drags, and tab hover dwell.
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use super::{Dockspace, RevisionChanges};
@@ -8,14 +9,14 @@ use crate::error::DockError;
 use crate::events::DockEffect;
 use crate::events::DockEvent;
 use crate::geometry::{DropZone, LayoutDirection, LogicalPoint, LogicalRect};
-use crate::ids::{ItemId, NodeId, RootId, SurfaceId};
+use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, next_identifier};
 use crate::interaction::{
     ActiveDrag, DragCommitOutcome, DragHoverState, DragModifiers, DragSource, DragStatus,
     DragTarget, DragUpdate, DragViewport, DropSample, DwellTimer, ExternalDragPreview,
     ExternalDragState, ExternalDropTarget, TabDropSlot, can_dock_source_onto_node,
     can_dock_source_onto_root, can_drag_source, can_drop_into_tab_gap, can_split_root,
-    collect_source_items, drag_local_sample, resolve_surface_drop, step_active_drag,
-    to_external_target, update_dwell_timer,
+    collect_source_items, compute_contained_float_rect, drag_local_sample, resolve_surface_drop,
+    step_active_drag, to_external_target, update_dwell_timer,
 };
 use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
 #[cfg(feature = "multiview")]
@@ -29,6 +30,14 @@ impl Dockspace {
     #[must_use]
     pub const fn is_dragging(&self) -> bool {
         self.active_drag.is_some()
+    }
+
+    /// Returns the monotonic session ID of the active internal docking drag.
+    /// Pair it with [`Self::instance_id`] to bind deferred work to one gesture.
+    /// Cancelling and starting another drag always issues a new ID, even for the same source.
+    #[must_use]
+    pub fn active_drag_id(&self) -> Option<NonZeroU64> {
+        self.active_drag.as_ref().map(|drag| drag.drag_id)
     }
 
     /// Returns the active internal drag source, if a drag is in progress.
@@ -74,11 +83,15 @@ impl Dockspace {
                 "drag floating size must be finite and positive",
             ));
         }
+        let drag_id = next_identifier(&self.next_drag_id)
+            .ok_or(DockError::InvalidLayout("drag identifier space exhausted"))?;
         self.cancel_all_gestures();
         // Settle in-flight motion so drag hit-testing and painted geometry agree.
         #[cfg(feature = "motion")]
         self.settle_surface_motion(source_surface);
         self.active_drag = Some(ActiveDrag {
+            drag_id,
+            floating_title_height: None,
             hover_state: DragHoverState::OutsideWorkspace,
             source,
             grab_offset,
@@ -566,6 +579,7 @@ impl Dockspace {
             viewport,
             target: target.and_then(to_external_target),
             sample: target.map(|target| DropSample {
+                tab_slot,
                 point: local_pos,
                 previous: None,
                 target,
@@ -628,11 +642,23 @@ impl Dockspace {
         sample: Option<DropSample>,
         overlay: &SolvedOverlay,
         source: Option<DragSource>,
+        title_height: Option<f64>,
     ) -> bool {
         let Some(sample) = sample else { return true };
-        // Float geometry already incorporates the source-specific measured title height.
-        if matches!(sample.target, DragTarget::ContainedFloat { .. }) {
-            return true;
+        if let DragTarget::ContainedFloat { bounds, .. } = sample.target {
+            let (Some(drag), Some(height)) = (&self.active_drag, title_height) else {
+                return false;
+            };
+            // The viewport comparison already checked the original padded clamping bounds.
+            return drag.floating_title_height == Some(height)
+                || compute_contained_float_rect(
+                    sample.point,
+                    drag.grab_offset,
+                    drag.floating_size,
+                    layout.padded_bounds,
+                    &self.config,
+                    height,
+                ) == bounds;
         }
         let allowed = source.is_none_or(|source| can_drag_source(&self.tree, &self.policy, source));
         if let Some(gap) = overlay.tab_gap {
@@ -655,7 +681,7 @@ impl Dockspace {
             &self.config,
             layout,
             sample.point,
-            None,
+            sample.tab_slot,
             sample.previous,
             source,
             allowed,
@@ -667,7 +693,12 @@ impl Dockspace {
         })
     }
 
-    pub(super) fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
+    pub(super) fn overlay_for_surface(
+        &self,
+        layout: &SurfaceLayout,
+        title_heights: &[(FloatingId, f64)],
+        metrics: &dyn LayoutMetrics,
+    ) -> Option<SolvedOverlay> {
         let viewport = DragViewport::new(layout, &self.config, self.revision.version);
         let (mut overlay, dwell, source, sample) = if let Some(drag) = &self.active_drag
             && drag.viewport.as_ref() == Some(&viewport)
@@ -693,7 +724,20 @@ impl Dockspace {
         } else {
             return None;
         };
-        if !self.target_matches_frame(layout, &viewport, sample, &overlay, source) {
+        let title_height = self
+            .active_drag
+            .as_ref()
+            .filter(|drag| source.is_some() && drag.floating_title_height.is_some())
+            .map(|drag| {
+                drag.measure_title_height(
+                    &self.tree,
+                    layout.surface,
+                    title_heights,
+                    metrics,
+                    &self.config,
+                )
+            });
+        if !self.target_matches_frame(layout, &viewport, sample, &overlay, source, title_height) {
             return Some(SolvedOverlay {
                 is_external_drag: overlay.is_external_drag,
                 ..SolvedOverlay::rejected()

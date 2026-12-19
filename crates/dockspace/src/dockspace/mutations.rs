@@ -435,6 +435,7 @@ impl Dockspace {
     /// Setting visibility explicitly replaces any temporary hide from document restoration.
     /// Returns `true` when effective visibility or its persisted intent changes.
     pub fn set_item_visibility(&mut self, item: ItemId, visible: bool) -> Result<bool, DockError> {
+        self.detach_aborted_transaction();
         let loc = self
             .tree
             .item_location(item)

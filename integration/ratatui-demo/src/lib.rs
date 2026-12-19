@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    Axis, ChromeInsets, CloseDecision, CloseScope, ContainerChromeKind, ContainerChromeQuery,
-    DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace,
-    DragModifiers, DragSource, DragUpdate, EdgeDockSpec, ItemId, LayoutConfig, LayoutDirection,
-    LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize, MAIN_ROOT, MAIN_SURFACE, NodeId, RootId,
-    SolvedTree, SurfaceHitOwner, SurfaceLayout, TabKey, TabMemberInfo,
+    Axis, ChromeInsets, CloseDecision, ContainerChromeKind, ContainerChromeQuery, DockError,
+    DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace, DragModifiers,
+    DragSource, DragUpdate, EdgeDockSpec, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
+    LogicalPoint, LogicalRect, LogicalSize, MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree,
+    SurfaceHitOwner, SurfaceLayout, TabKey, TabMemberInfo,
 };
 use dockspace_chrome::{
     PopupMenuConfig, PopupMenuHit, PopupMenuRequest, SolvedPopupMenu, SolvedTabStrip, TabDropHit,
@@ -700,10 +700,9 @@ impl RatatuiDockApp {
                     return true;
                 }
                 TabStripHit::TabClose(key) => {
-                    let _ = self.dockspace.request_close(match key {
-                        TabKey::Item(id) => CloseScope::Item(id),
-                        TabKey::Layout(node) => CloseScope::Node(node),
-                    });
+                    if self.tab_can_close(key) {
+                        let _ = self.dockspace.request_close(key.close_scope());
+                    }
                     self.redraw_requested = true;
                     return true;
                 }
@@ -806,6 +805,11 @@ impl RatatuiDockApp {
 
     fn resolve_pending_close(&mut self, decision: CloseDecision) {
         if let Some(plan) = self.dockspace.pending_close_plans().into_iter().next() {
+            if decision == CloseDecision::Approve
+                && self.dockspace.can_close_scope(plan.scope).is_err()
+            {
+                return;
+            }
             for item in plan.pending_items {
                 self.dockspace.resolve_close(item.token, decision);
                 if decision == CloseDecision::Veto {

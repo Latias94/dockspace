@@ -15,27 +15,33 @@ impl Dockspace {
     /// Returns whether any asynchronous close approval plan is still pending.
     #[must_use]
     pub fn has_pending_closes(&self) -> bool {
-        self.close
-            .live_plans(&self.tree, &self.policy)
-            .next()
-            .is_some()
+        !self.has_aborted_tx_gate()
+            && self
+                .close
+                .live_plans(&self.tree, &self.policy)
+                .next()
+                .is_some()
     }
 
     /// Returns whether `token` can still be resolved under the current layout and close policy.
     #[must_use]
     pub fn is_close_token_valid(&self, token: CloseToken) -> bool {
-        token.workspace() == self.instance_id
+        token.workspace() == self.instance_id()
             && self.close.is_token_valid(&self.tree, &self.policy, token)
     }
 
     /// Returns the live pending close plans with their outstanding approval tokens.
     #[must_use]
     pub fn pending_close_plans(&self) -> Vec<ClosePlan> {
+        if self.has_aborted_tx_gate() {
+            return Vec::new();
+        }
         self.close.live_plans(&self.tree, &self.policy).collect()
     }
 
     /// Requests closing `scope` (item, tabs node, floating root, or pop-out surface).
     pub fn request_close(&mut self, scope: CloseScope) -> Result<CloseOutcome, DockError> {
+        self.detach_aborted_transaction();
         if let CloseScope::Surface(surface) = scope {
             self.tree.persistent_surface(surface)?;
         }
@@ -61,6 +67,7 @@ impl Dockspace {
 
     /// Resolves one [`CloseToken`] from a pending [`crate::ClosePlan`].
     pub fn resolve_close(&mut self, token: CloseToken, decision: CloseDecision) -> CloseResolution {
+        self.detach_aborted_transaction();
         if token.workspace() != self.instance_id {
             return CloseResolution::Stale;
         }
@@ -77,6 +84,7 @@ impl Dockspace {
         request_id: CloseRequestId,
         decision: CloseDecision,
     ) -> CloseResolution {
+        self.detach_aborted_transaction();
         if request_id.workspace() != self.instance_id {
             return CloseResolution::Stale;
         }
@@ -96,6 +104,7 @@ impl Dockspace {
         &mut self,
         decisions: impl IntoIterator<Item = (CloseToken, CloseDecision)>,
     ) -> CloseResolution {
+        self.detach_aborted_transaction();
         let mut local = Vec::new();
         for (token, decision) in decisions {
             if token.workspace() != self.instance_id {

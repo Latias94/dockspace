@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{DockError, PersistenceError};
 use crate::geometry::{Axis, DockSide, LogicalRect, PhysicalRect};
-use crate::geometry::{canonical_weight_sum, compact_weights, scaled_sum, weight_share};
+use crate::geometry::{WeightNormalizer, compact_weights, scaled_sum, weight_share};
 use crate::ids::{FloatingId, ItemId, RootId, SurfaceId};
 use crate::model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,
@@ -872,12 +872,13 @@ fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
         return weights.to_vec();
     }
     let count = weights.len();
-    let sum = canonical_weight_sum(weights.iter().copied());
-    let shares = weights
-        .iter()
-        .map(|&weight| weight_share(weight, sum, count));
+    let normalizer = WeightNormalizer::new(weights.iter().copied());
+    let shares = weights.iter().map(|&weight| normalizer.share(weight));
     let mean = 1.0 / count as f64;
-    if shares.clone().all(|w| (w - mean).abs() <= mean * 1e-12) {
+    if shares
+        .clone()
+        .all(|w| (w - mean).abs() <= mean * 4.0 * f64::EPSILON)
+    {
         return Vec::new();
     }
     if let Some(compact) = compact_weights(shares.clone()) {
@@ -888,11 +889,11 @@ fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
                 .clone()
                 .zip(&compact)
                 .all(|(w, rounded)| (w - rounded).abs() <= w * 1e-9);
-        if accurate || shares.clone().any(|w| w == 0.0) {
+        if accurate {
             return compact;
         }
     }
-    shares.map(|w| w.max(f64::from_bits(1))).collect()
+    shares.collect()
 }
 
 fn validate_positive_weights(weights: &[f64]) -> Result<(), DockError> {

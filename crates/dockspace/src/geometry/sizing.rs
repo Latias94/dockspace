@@ -311,9 +311,7 @@ pub(crate) fn weight_share(weight: f64, scaled_sum: Option<(f64, f64)>, count: u
 
 /// Use a common scale for split normalization and serialization. A second division
 /// by a near-unit sum can make adjacent binary representations oscillate.
-pub(crate) fn canonical_weight_sum(
-    weights: impl ExactSizeIterator<Item = f64> + Clone,
-) -> Option<(f64, f64)> {
+fn canonical_weight_sum(weights: impl ExactSizeIterator<Item = f64> + Clone) -> Option<(f64, f64)> {
     let (scale, sum) = scaled_sum(weights.clone())?;
     if weights.len() >= 2
         && scale.to_bits() == 1.0_f64.to_bits()
@@ -322,7 +320,18 @@ pub(crate) fn canonical_weight_sum(
     {
         return Some((1.0, 1.0));
     }
-    // Compensate rounding on long track lists.
+    let total = compensated_sum(weights.clone(), scale);
+    if !total.is_finite() {
+        let largest = weights.clone().fold(0.0, f64::max);
+        return Some((largest, compensated_sum(weights, largest)));
+    }
+    if scale.to_bits() == 1.0_f64.to_bits() && (total - 1.0).abs() <= 4.0 * f64::EPSILON {
+        return Some((1.0, 1.0));
+    }
+    Some((scale, total))
+}
+
+fn compensated_sum(weights: impl Iterator<Item = f64>, scale: f64) -> f64 {
     let mut total = 0.0;
     let mut correction = 0.0;
     for weight in weights {
@@ -331,19 +340,44 @@ pub(crate) fn canonical_weight_sum(
         correction = (next - total) - adjusted;
         total = next;
     }
-    // A compensated sum can overflow even when the ordinary sum rounded down.
-    if !total.is_finite() {
-        return Some((scale, sum));
-    }
-    if scale.to_bits() == 1.0_f64.to_bits() && (total - 1.0).abs() <= 4.0 * f64::EPSILON {
-        return Some((1.0, 1.0));
-    }
-    Some((scale, total))
+    total
 }
 
 const UNITS: usize = 1_000_000;
 
+pub(crate) struct WeightNormalizer {
+    sum: Option<(f64, f64)>,
+    count: usize,
+    underflowed_pair: bool,
+}
+
+impl WeightNormalizer {
+    pub(crate) fn new(mut weights: impl ExactSizeIterator<Item = f64> + Clone) -> Self {
+        let count = weights.len();
+        let sum = canonical_weight_sum(weights.clone());
+        let underflowed_pair =
+            count == 2 && weights.any(|weight| weight_share(weight, sum, count) == 0.0);
+        Self {
+            sum,
+            count,
+            underflowed_pair,
+        }
+    }
+
+    pub(crate) fn share(&self, weight: f64) -> f64 {
+        let share = weight_share(weight, self.sum, self.count);
+        if self.underflowed_pair {
+            share.clamp(1.0 / UNITS as f64, (UNITS - 1) as f64 / UNITS as f64)
+        } else if share == 0.0 {
+            f64::MIN_POSITIVE
+        } else {
+            share
+        }
+    }
+}
+
 /// Round cumulative boundaries while reserving at least one unit per track.
+#[cfg(feature = "serde")]
 pub(crate) fn compact_weights(shares: impl ExactSizeIterator<Item = f64>) -> Option<Vec<f64>> {
     let count = shares.len();
     if count > UNITS {

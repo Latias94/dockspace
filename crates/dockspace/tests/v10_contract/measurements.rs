@@ -115,6 +115,8 @@ fn a_new_sample_on_a_moved_header_restarts_dwell_before_recording() {
 fn rejected_resize_preserves_the_last_live_preview() {
     for locked in [false, true] {
         let mut ds = two_stacks();
+        ds.policy_mut().locked = locked;
+        ds.policy_mut().allow_resizing = true;
         let solve = |ds: &Dockspace| ds.solve(S, rect(), LTR, &DefaultMetrics).unwrap();
         let initial = solve(&ds);
         let splitter = initial.all_splitters().next().unwrap();
@@ -138,8 +140,7 @@ fn rejected_resize_preserves_the_last_live_preview() {
             solve(&ds).all_splitters().next().unwrap().draw_bounds,
             preview
         );
-        ds.policy_mut().locked = locked;
-        ds.policy_mut().allow_resizing = locked;
+        ds.policy_mut().allow_resizing = false;
         assert!(matches!(
             ds.update_resize(origin, &DefaultMetrics),
             Err(DockError::PolicyRejected(_))
@@ -149,7 +150,133 @@ fn rejected_resize_preserves_the_last_live_preview() {
             solve(&ds).all_splitters().next().unwrap().draw_bounds,
             preview
         );
+        ds.policy_mut().allow_resizing = true;
+        assert!(ds.commit_resize().unwrap());
+        assert_eq!(
+            solve(&ds).all_splitters().next().unwrap().draw_bounds,
+            preview
+        );
     }
+}
+
+#[test]
+fn drag_id_distinguishes_restarts_even_after_rollback_and_reset() {
+    let mut ds = two_stacks();
+    assert_eq!(ds.active_drag_id(), None);
+    begin_tab_drag(&mut ds);
+    let first = ds.active_drag_id().unwrap();
+    assert_eq!(ds.clone().active_drag_id(), Some(first));
+    let mut discarded = first;
+    let result = ds.try_transaction(|stage| {
+        stage.cancel_drag();
+        begin_tab_drag(stage);
+        discarded = stage.active_drag_id().unwrap();
+        Err::<(), _>(DockError::InvalidLayout("rollback"))
+    });
+    assert!(result.is_err());
+    assert!(discarded > first);
+    assert_eq!(ds.active_drag_id(), Some(first));
+    assert!(ds.cancel_drag());
+    assert_eq!(ds.active_drag_id(), None);
+    begin_tab_drag(&mut ds);
+    let restarted = ds.active_drag_id().unwrap();
+    assert!(restarted > discarded);
+    ds.reset_layout(ds.to_layout()).unwrap();
+    assert_eq!(ds.active_drag_id(), None);
+    begin_tab_drag(&mut ds);
+    assert!(ds.active_drag_id().unwrap() > restarted);
+}
+
+#[test]
+fn changed_title_height_invalidates_only_a_reclamped_float() {
+    struct Title(f64);
+    impl LayoutMetrics for Title {
+        fn floating_title_height(&self, _: FloatingChromeQuery<'_>, _: &LayoutConfig) -> f64 {
+            self.0
+        }
+    }
+    let mut ds = two_stacks();
+    let floating = ds
+        .add_floating_item(
+            ItemId::const_new::<5>(),
+            S,
+            LogicalRect::new(10., 10., 240., 180.).unwrap(),
+            None,
+        )
+        .unwrap();
+    for floating_source in [true, false] {
+        if floating_source {
+            ds.begin_drag(DragSource::Floating(floating), LogicalPoint::ZERO, None)
+                .unwrap();
+        } else {
+            begin_tab_drag(&mut ds);
+        }
+        let mut update = DragUpdate::local(S, point(500., 200.), rect(), LTR, Duration::ZERO);
+        update.modifiers.suppress_docking = true;
+        ds.update_drag(&update, &Title(24.)).unwrap();
+        assert!(
+            ds.solve_frame(S, rect(), LTR, &Title(96.))
+                .unwrap()
+                .overlay
+                .unwrap()
+                .drop_allowed
+        );
+        update.local_pos = Some(point(500., 599.));
+        let Some(DragTarget::ContainedFloat { bounds, .. }) =
+            ds.update_drag(&update, &Title(24.)).unwrap().target
+        else {
+            panic!()
+        };
+        assert!(bounds.y() > 550.);
+        assert!(
+            !ds.solve(S, rect(), LTR, &Title(96.))
+                .unwrap()
+                .overlay
+                .unwrap()
+                .drop_allowed
+        );
+        assert_eq!(
+            ds.solve_frame(S, rect(), LTR, &Title(24.))
+                .unwrap()
+                .overlay
+                .unwrap()
+                .floating_preview,
+            Some(bounds)
+        );
+        let overlay = ds
+            .solve_frame(S, rect(), LTR, &Title(96.))
+            .unwrap()
+            .overlay
+            .unwrap();
+        assert!(!overlay.drop_allowed);
+        assert_eq!(overlay.floating_preview, None);
+        assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+    }
+}
+
+#[test]
+fn newly_allowed_tab_slot_invalidates_split_fallback() {
+    let mut ds = two_stacks();
+    ds.policy_mut().allow_tab_merge = false;
+    begin_tab_drag(&mut ds);
+    let mut update = sample(&ds);
+    update.local_pos = Some(point(750., 12.));
+    assert!(matches!(
+        ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+        Some(DragTarget::Node {
+            zone: DropZone::Top,
+            ..
+        })
+    ));
+    ds.policy_mut().allow_tab_merge = true;
+    let frame = ds.solve_frame(S, rect(), LTR, &DefaultMetrics).unwrap();
+    assert!(!frame.overlay.unwrap().drop_allowed);
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::NoOp);
+    begin_tab_drag(&mut ds);
+    assert!(matches!(
+        ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+        Some(DragTarget::TabGap { .. })
+    ));
 }
 
 #[test]

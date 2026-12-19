@@ -3,6 +3,7 @@
 
 #[cfg(feature = "multiview")]
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use crate::error::DockError;
@@ -361,6 +362,7 @@ impl DwellTimer {
 /// holds the hit owner and exact header or preview bounds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DropSample {
+    pub(crate) tab_slot: Option<TabDropSlot>,
     pub(crate) point: LogicalPoint,
     pub(crate) previous: Option<DragTarget>,
     pub(crate) target: DragTarget,
@@ -369,6 +371,8 @@ pub(crate) struct DropSample {
 /// Internal state of an active internal drag session.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveDrag {
+    pub(crate) drag_id: NonZeroU64,
+    pub(crate) floating_title_height: Option<f64>,
     pub(crate) hover_state: DragHoverState,
     pub(crate) source: DragSource,
     pub(crate) grab_offset: LogicalPoint,
@@ -384,12 +388,53 @@ pub(crate) struct ActiveDrag {
 }
 
 impl ActiveDrag {
+    pub(crate) fn measure_title_height(
+        &self,
+        tree: &WorkspaceTree,
+        surface: SurfaceId,
+        solved_title_heights: &[(FloatingId, f64)],
+        metrics: &dyn LayoutMetrics,
+        config: &LayoutConfig,
+    ) -> f64 {
+        match self.source {
+            DragSource::Floating(floating_id) => solved_title_heights
+                .iter()
+                .find_map(|&(id, height)| (id == floating_id).then_some(height))
+                .or_else(|| {
+                    tree.surfaces.values().find_map(|surf| {
+                        let frame = surf.contained.iter().find(|f| f.id == floating_id)?;
+                        let title = tree
+                            .roots
+                            .get(&frame.root)
+                            .and_then(|root| root.title.as_deref());
+                        Some(sanitize_floating_title_height(
+                            metrics.floating_title_height(
+                                crate::layout::FloatingChromeQuery {
+                                    surface,
+                                    floating: floating_id,
+                                    root: frame.root,
+                                    title,
+                                },
+                                config,
+                            ),
+                            config,
+                        ))
+                    })
+                })
+                .unwrap_or(config.floating_title_height),
+            _ => solved_title_heights
+                .last()
+                .map_or(config.floating_title_height, |&(_, height)| height),
+        }
+    }
+
     pub(crate) fn clear_target(&mut self) {
         self.viewport = None;
         self.invalidate_target();
     }
 
     pub(crate) fn invalidate_target(&mut self) {
+        self.floating_title_height = None;
         self.target = None;
         self.sample = None;
         self.overlay = SolvedOverlay::rejected();
@@ -1489,42 +1534,16 @@ pub(crate) fn step_active_drag(
         let valid_sample = resolution.is_ok();
         let (mut target, mut overlay) =
             resolution.unwrap_or_else(|_| (None, SolvedOverlay::rejected()));
+        drag.floating_title_height = None;
         if valid_sample
             && target.is_none()
             && can_drag
             && policy.allow_contained_floating
             && can_float_source(tree, policy, drag.source)
         {
-            let title_height = match drag.source {
-                DragSource::Floating(floating_id) => solved_title_heights
-                    .iter()
-                    .find_map(|&(id, height)| (id == floating_id).then_some(height))
-                    .or_else(|| {
-                        tree.surfaces.values().find_map(|surf| {
-                            let frame = surf.contained.iter().find(|f| f.id == floating_id)?;
-                            let title = tree
-                                .roots
-                                .get(&frame.root)
-                                .and_then(|root| root.title.as_deref());
-                            Some(sanitize_floating_title_height(
-                                metrics.floating_title_height(
-                                    crate::layout::FloatingChromeQuery {
-                                        surface,
-                                        floating: floating_id,
-                                        root: frame.root,
-                                        title,
-                                    },
-                                    config,
-                                ),
-                                config,
-                            ))
-                        })
-                    })
-                    .unwrap_or(config.floating_title_height),
-                _ => solved_title_heights
-                    .last()
-                    .map_or(config.floating_title_height, |&(_, height)| height),
-            };
+            let title_height =
+                drag.measure_title_height(tree, surface, &solved_title_heights, metrics, config);
+            drag.floating_title_height = Some(title_height);
             let bounds = compute_contained_float_rect(
                 point,
                 drag.grab_offset,
@@ -1544,6 +1563,7 @@ pub(crate) fn step_active_drag(
             DragHoverState::PolicyRejected
         };
         drag.sample = target.map(|target| DropSample {
+            tab_slot: update.tab_slot,
             point,
             previous: drag.target,
             target,
@@ -1772,7 +1792,7 @@ pub(crate) fn constrain_floating_position_with_title_height(
     Ok(bounds)
 }
 
-fn compute_contained_float_rect(
+pub(crate) fn compute_contained_float_rect(
     cursor: LogicalPoint,
     grab_offset: LogicalPoint,
     size: (f64, f64),

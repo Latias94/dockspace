@@ -1188,6 +1188,53 @@ fn escape_focus_loss_and_unpressed_move_cancel_pointer_capture() {
 }
 
 #[test]
+fn locking_after_solve_blocks_a_cached_close_hit() {
+    let item = ItemId::const_new::<1>();
+    let layout = DockLayout::single(DockNode::central_tabs([item, ItemId::const_new::<2>()]));
+    let mut app = RatatuiDockApp::from_layout(layout, BTreeMap::new()).unwrap();
+    app.solve(Rect::new(0, 0, 48, 16)).unwrap();
+    let close = app.last_strips().values().next().unwrap().tabs[0]
+        .close_bounds()
+        .unwrap()
+        .center();
+    app.dockspace_mut().policy_mut().locked = true;
+    click(&mut app, close);
+    assert!(app.dockspace().is_item_open(item));
+    assert!(!app.dockspace().has_pending_closes());
+    app.dockspace_mut().policy_mut().locked = false;
+    click(&mut app, close);
+    assert!(!app.dockspace().is_item_open(item));
+}
+
+#[test]
+fn locking_after_close_prompt_blocks_approval_but_allows_veto() {
+    let item = ItemId::const_new::<1>();
+    let layout = DockLayout::single(DockNode::central_tabs([item, ItemId::const_new::<2>()]));
+    let mut app = RatatuiDockApp::from_layout(layout, BTreeMap::new()).unwrap();
+    let policy = app
+        .dockspace()
+        .policy()
+        .clone()
+        .with_close(ClosePolicy::Confirm);
+    app.dockspace_mut().set_policy(policy);
+    app.solve(Rect::new(0, 0, 48, 16)).unwrap();
+    let close = app.last_strips().values().next().unwrap().tabs[0]
+        .close_bounds()
+        .unwrap()
+        .center();
+    click(&mut app, close);
+    let pending = app.dockspace().pending_close_plans();
+    assert_eq!(pending.len(), 1);
+    app.dockspace_mut().policy_mut().locked = true;
+    app.handle_event(key(KeyCode::Char('y'))).unwrap();
+    assert!(app.dockspace().is_item_open(item));
+    assert_eq!(app.dockspace().pending_close_plans(), pending);
+    app.handle_event(key(KeyCode::Char('n'))).unwrap();
+    assert!(!app.dockspace().has_pending_closes());
+    assert!(app.dockspace().is_item_open(item));
+}
+
+#[test]
 fn close_policy_hides_disabled_buttons_and_confirms_veto_or_approval() {
     let mut terminal = Terminal::new(TestBackend::new(48, 16)).expect("terminal");
     let a = ItemId::const_new::<1>();
