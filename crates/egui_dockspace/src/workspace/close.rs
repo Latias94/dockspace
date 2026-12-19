@@ -40,6 +40,7 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
     ) -> Result<CloseOutcome, DockError> {
         self.reconcile_core_identity();
+        self.prune_primary_close(viewer);
         if self
             .primary_close
             .as_ref()
@@ -169,13 +170,8 @@ impl EguiDockWorkspace {
     ) -> bool {
         self.reconcile_core_identity();
         let requested = ctx.input(|input| input.viewport().close_requested());
-        if let Some(close) = self.primary_close.take() {
-            if self.primary_close_is_valid(&close, viewer) {
-                self.primary_close = Some(close);
-            } else {
-                close.batch.cancel(&mut self.dockspace);
-                self.drain_core_outputs();
-            }
+        if self.primary_close.is_some() {
+            self.prune_primary_close(viewer);
         } else if requested && self.begin_primary_close(ctx, viewer) {
             return true;
         }
@@ -240,12 +236,21 @@ impl EguiDockWorkspace {
         false
     }
 
-    fn primary_close_is_valid(&self, close: &PrimaryClose, viewer: &impl PaneViewer) -> bool {
+    fn prune_primary_close(&mut self, viewer: &impl PaneViewer) {
+        let Some(close) = self.primary_close.as_ref() else {
+            return;
+        };
         let expected = self.primary_close_surfaces();
-        close.batch.is_current(&self.dockspace, &expected)
+        if close.batch.is_current(&self.dockspace, &expected)
             && expected
                 .iter()
                 .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), viewer))
+        {
+            return;
+        }
+        close.batch.cancel(&mut self.dockspace);
+        self.primary_close = None;
+        self.drain_core_outputs();
     }
 
     fn resolve_primary_close(
