@@ -23,6 +23,18 @@ use egui::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+// A raise can reorder floating trees, and viewer sizing can change between solves.
+fn same_tab_geometries(before: &SurfaceLayout, after: &SurfaceLayout) -> bool {
+    if before.all_tabs().eq(after.all_tabs()) {
+        return true;
+    }
+    let mut tabs: BTreeMap<_, _> = before.all_tabs().map(|tabs| (tabs.node, tabs)).collect();
+    after
+        .all_tabs()
+        .all(|current| tabs.remove(&current.node) == Some(current))
+        && tabs.is_empty()
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SurfaceMount {
     pub(super) viewport: Option<ViewportId>,
@@ -231,7 +243,7 @@ impl EguiDockWorkspace {
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
                 return;
             };
-            if solved.all_tabs().eq(current.all_tabs()) {
+            if same_tab_geometries(&solved, &current) {
                 self.sync_elevated_layers(&current, ui);
                 self.last_layouts.insert(surface, current.clone());
             } else {

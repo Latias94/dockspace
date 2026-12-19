@@ -4,6 +4,24 @@ use crate::geometry::{DockSide, LogicalRect, PhysicalRect};
 use crate::ids::{CloseRequestId, FloatingId, ItemId, NodeId, SurfaceId, TabKey};
 use crate::model::{ViewportPlacement, ZoomTarget};
 
+/// Monotonic change counters for a workspace. Each starts at one and saturates at `u64::MAX`.
+/// These counters track committed workspace layout and presentation edits. External solver
+/// input changes via [`crate::Dockspace::config_mut`], [`crate::Dockspace::policy_mut`] and
+/// [`crate::Dockspace::set_policy`] do not advance them.
+/// Compare snapshots from the same workspace. An edit can advance several counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct WorkspaceRevision {
+    /// Layout and presentation changes reported by [`DockEvent::LayoutChanged`].
+    pub version: u64,
+    /// Committed changes affecting layout or visible content, including temporary zoom.
+    pub geometry: u64,
+    /// Changes to the membership or stacking order of contained floating frames.
+    pub z_order: u64,
+    /// Persistent edits, including viewport placement and excluding temporary zoom.
+    pub durable: u64,
+}
+
 /// Observable semantic state change emitted after an accepted workspace edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockEvent {
@@ -73,7 +91,7 @@ pub enum DockEvent {
         /// New zoom target, or `None` when restored.
         target: Option<ZoomTarget>,
     },
-    /// A contained floating frame was created, moved, resized, or raised.
+    /// A contained floating frame was created, moved, resized, or given a new work rectangle.
     FloatingUpdated {
         /// Owning surface.
         surface: SurfaceId,
@@ -81,6 +99,13 @@ pub enum DockEvent {
         floating: FloatingId,
         /// Current surface-local logical bounds.
         bounds: LogicalRect,
+    },
+    /// A frame was raised without changing its bounds or work rectangle.
+    FloatingRaised {
+        /// Owning surface.
+        surface: SurfaceId,
+        /// Frame brought to the front.
+        floating: FloatingId,
     },
     /// A contained floating frame was closed or docked back into a split/tabs container.
     FloatingRetired {

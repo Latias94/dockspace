@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::Dockspace;
+use super::{Dockspace, RevisionChanges};
 use crate::error::DockError;
 use crate::events::{DockEffect, DockEvent};
 use crate::geometry::{DockSide, DropZone};
@@ -13,6 +13,19 @@ use crate::model::{DockNode, EdgeDockMode, EdgeDockSpec, ZoomTarget};
 use crate::policy::DockPolicy;
 use crate::resize::{ActiveResize, ActiveResizeTarget};
 use crate::tree::{EdgeDock, NodeKind, Root, WorkspaceTree};
+
+fn effective_active_tabs(
+    tree: &WorkspaceTree,
+) -> impl Iterator<Item = (NodeId, Option<TabKey>)> + '_ {
+    tree.nodes
+        .iter()
+        .filter_map(|(&id, node)| match &node.kind {
+            NodeKind::Tabs {
+                children, selected, ..
+            } => Some((id, tree.active_tab_key(children, *selected))),
+            _ => None,
+        })
+}
 
 impl Dockspace {
     /// Selects a direct tab inside `tabs_node` and emits [`DockEffect::FocusItem`] for its
@@ -91,7 +104,7 @@ impl Dockspace {
                 node: tabs_node,
                 tab: key,
             });
-            self.bump_revalidated_layout_version();
+            self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         }
         Ok(changed)
     }
@@ -110,20 +123,36 @@ impl Dockspace {
     /// Atomically activates every enclosing layout tab (and opens any collapsed edge dock) for `item`.
     /// Exits zoom on the owning surface when it excludes `item`.
     pub fn activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
-        let mut changed = self.tree.activate_item(item)?;
-        if let Some(loc) = self.tree.item_location(item) {
-            if !loc.active {
-                changed |= self.clear_zoom(loc.surface);
-            }
-            if changed {
-                self.discard_drop_target(loc.surface);
-            }
+        if let Some(ActiveResize::EdgeDock { surface, side, .. }) = &self.active_resize
+            && let Some(loc) = self.tree.item_location(item)
+            && loc.surface == *surface
+            && self.tree.surfaces[surface]
+                .edge_docks
+                .get(side)
+                .is_some_and(|dock| dock.root == loc.root)
+        {
+            self.cancel_resize();
+        }
+        let tree_changed = self.tree.activate_item(item)?;
+        let loc = self
+            .tree
+            .item_location(item)
+            .ok_or(DockError::UnknownItem(item))?;
+        let zoom_cleared = !loc.active && self.clear_zoom(loc.surface);
+        let changed = tree_changed || zoom_cleared;
+        if changed {
+            self.discard_drop_target(loc.surface);
+            self.events.push(DockEvent::ItemActivated { item });
+            self.bump_revalidated_revision(
+                RevisionChanges::GEOMETRY
+                    | if tree_changed {
+                        RevisionChanges::DURABLE
+                    } else {
+                        RevisionChanges::NONE
+                    },
+            );
         }
         self.request_focus_if_active(item);
-        if changed {
-            self.events.push(DockEvent::ItemActivated { item });
-            self.bump_layout_version();
-        }
         Ok(changed)
     }
 
@@ -174,12 +203,12 @@ impl Dockspace {
             key,
         })?;
         let mut staged = self.committed_tree_clone();
-        let changed = staged.reorder_tab(tabs_node, key, new_index)?;
-        if changed {
-            self.commit_tree(staged);
-            self.bump_layout_version();
+        let reordered = staged.reorder_tab(tabs_node, key, new_index)?;
+        if reordered {
+            let changes = self.commit_structural_tree(staged);
+            self.bump_revision(changes);
         }
-        Ok(changed)
+        Ok(reordered)
     }
 
     /// Checks whether a visible tab can be split from a container with at least two visible tabs.
@@ -214,12 +243,13 @@ impl Dockspace {
             Some(ZoomTarget::Item(item)) => self.item_location(item).map(|loc| loc.node),
             _ => None,
         };
-        if zoomed_node.is_some_and(|node| self.tree.node_contains_node(tabs_node, node)) {
-            self.commit_dock_edit_revealing_payload(staged, surface, focus_item.as_slice())?;
-        } else {
-            self.commit_structural_edit(staged)?;
-        }
-        self.bump_layout_version();
+        let changes =
+            if zoomed_node.is_some_and(|node| self.tree.node_contains_node(tabs_node, node)) {
+                self.commit_dock_edit_revealing_payload(staged, surface, focus_item.as_slice())?
+            } else {
+                self.commit_structural_edit(staged)?
+            };
+        self.bump_revision(changes);
         if let Some(item) = focus_item {
             self.effects.push(DockEffect::FocusItem { surface, item });
         }
@@ -237,8 +267,8 @@ impl Dockspace {
     ) -> Result<(), DockError> {
         let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
         staged.dock_node_into_target(pane_node, None, target_node, zone, tab_index, true, true)?;
-        self.commit_structural_edit(staged)?;
-        self.bump_layout_version();
+        let changes = self.commit_structural_edit(staged)?;
+        self.bump_revision(changes);
         Ok(())
     }
 
@@ -251,8 +281,8 @@ impl Dockspace {
     ) -> Result<(), DockError> {
         let (mut staged, pane_node) = self.stage_item_insertion(item, DockNode::pane(item))?;
         staged.dock_node_at_root_edge(pane_node, None, root, side, true)?;
-        self.commit_structural_edit(staged)?;
-        self.bump_layout_version();
+        let changes = self.commit_structural_edit(staged)?;
+        self.bump_revision(changes);
         Ok(())
     }
 
@@ -319,8 +349,8 @@ impl Dockspace {
         }
         let mut staged = self.committed_tree_clone();
         staged.swap_nodes(a, b)?;
-        self.commit_structural_edit(staged)?;
-        self.bump_layout_version();
+        let changes = self.commit_structural_edit(staged)?;
+        self.bump_revision(changes);
         Ok(())
     }
 
@@ -356,13 +386,13 @@ impl Dockspace {
                     && WorkspaceTree::surface_roots(surface).any(|root| root == target_root)
             })
             .map(|surface| surface.id);
-        if let Some(surface) = exit_zoom {
+        let changes = if let Some(surface) = exit_zoom {
             let moved_items = collect_source_items(&self.tree, source);
-            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
+            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?
         } else {
-            self.commit_structural_edit(staged)?;
-        }
-        self.bump_layout_version();
+            self.commit_structural_edit(staged)?
+        };
+        self.bump_revision(changes);
         Ok(())
     }
 
@@ -385,9 +415,9 @@ impl Dockspace {
             ));
         }
         staged.install_main_root(surface, tabs_id, None)?;
-        self.commit_structural_edit(staged)?;
+        let changes = self.commit_structural_edit(staged)?;
         self.effects.push(DockEffect::FocusItem { surface, item });
-        self.bump_layout_version();
+        self.bump_revision(changes);
         Ok(tabs_id)
     }
 
@@ -403,10 +433,14 @@ impl Dockspace {
             .tree
             .item_location(item)
             .ok_or(DockError::UnknownItem(item))?;
-        if loc.visible == visible && !self.tree.placeholder_hidden_items.contains(&item) {
+        let visibility_changed = loc.visible != visible;
+        if !visibility_changed && !self.tree.placeholder_hidden_items.contains(&item) {
             return Ok(false);
         }
         self.cancel_resize();
+        // A hidden selection may fall back to a different MRU tab during normalization.
+        let previous_tabs =
+            (!visibility_changed).then(|| effective_active_tabs(&self.tree).collect::<Vec<_>>());
         self.tree.placeholder_hidden_items.remove(&item);
         if visible {
             self.tree.hidden_items.remove(&item);
@@ -414,6 +448,19 @@ impl Dockspace {
             self.tree.hidden_items.insert(item);
         }
         let report = self.tree.normalize()?;
+        let retired_floatings = !report.retired_floatings.is_empty();
+        let normalize_affected_geometry = retired_floatings
+            || !report.unzoomed_surfaces.is_empty()
+            || !report.retired_surfaces.is_empty();
+        let mut changes = RevisionChanges::DURABLE;
+        let selection_changed =
+            previous_tabs.is_some_and(|previous| effective_active_tabs(&self.tree).ne(previous));
+        if visibility_changed || normalize_affected_geometry || selection_changed {
+            changes = changes | RevisionChanges::GEOMETRY;
+        }
+        if retired_floatings {
+            changes = changes | RevisionChanges::Z_ORDER;
+        }
         self.close.discard_stale(&self.tree, &self.policy);
         self.emit_normalize_report(report);
         self.discard_drop_target(loc.surface);
@@ -426,11 +473,11 @@ impl Dockspace {
         {
             self.cancel_drag();
         }
-        if loc.visible != visible {
+        if visibility_changed {
             self.events
                 .push(DockEvent::ItemVisibilityChanged { item, visible });
         }
-        self.bump_revalidated_layout_version();
+        self.bump_revalidated_revision(changes);
         Ok(true)
     }
 
@@ -504,8 +551,8 @@ impl Dockspace {
                 },
             );
         }
-        self.commit_structural_edit(staged)?;
-        self.bump_layout_version();
+        let changes = self.commit_structural_edit(staged)?;
+        self.bump_revision(changes);
         Ok(())
     }
 
@@ -573,7 +620,7 @@ impl Dockspace {
             side,
             mode,
         });
-        self.bump_revalidated_layout_version();
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         Ok(true)
     }
 
@@ -644,7 +691,7 @@ impl Dockspace {
             side,
             open,
         });
-        self.bump_revalidated_layout_version();
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         Ok(())
     }
 
@@ -655,28 +702,36 @@ impl Dockspace {
         side: DockSide,
         open: bool,
     ) -> Result<bool, DockError> {
-        let surf = self.tree.persistent_surface(surface)?;
-        let current = surf
+        let dock = self
+            .tree
+            .persistent_surface(surface)?
             .edge_docks
             .get(&side)
-            .ok_or(DockError::InvalidLayout("edge dock not present"))?
-            .open;
-        if current == open {
-            // The explicit state can match the resize preview while changing the committed state.
-            if !matches!(self.active_resize, Some(ActiveResize::EdgeDock {
-                surface: resizing_surface, side: resizing_side, started_open, ..
-            }) if (resizing_surface, resizing_side) == (surface, side) && started_open != open)
-            {
-                return Ok(false);
+            .ok_or(DockError::InvalidLayout("edge dock not present"))?;
+        let resizing_from = match &self.active_resize {
+            Some(ActiveResize::EdgeDock {
+                surface: owner,
+                side: edge,
+                started_open,
+                ..
+            }) if (*owner, *edge) == (surface, side) => Some(*started_open),
+            _ => None,
+        };
+        let committed_open = resizing_from.unwrap_or(dock.open);
+        if committed_open == open {
+            if resizing_from.is_some() {
+                self.cancel_resize();
             }
-            if !self.policy.allow_edge_dock_toggle {
-                return Err(DockError::PolicyRejected("edge dock toggle is disabled"));
-            }
-            self.commit_edge_dock_open(surface, side, open)?;
-            return Ok(true);
+            return Ok(false);
         }
-        let next = self.toggle_edge_dock(surface, side)?;
-        Ok(next != current)
+        if !self.policy.allow_edge_dock_toggle {
+            return Err(DockError::PolicyRejected("edge dock toggle is disabled"));
+        }
+        if !open && !dock.collapsible {
+            return Ok(false);
+        }
+        self.commit_edge_dock_open(surface, side, open)?;
+        Ok(true)
     }
 
     /// Sets an edge dock's open logical extent, superseding a resize of that dock.
@@ -700,8 +755,12 @@ impl Dockspace {
         let clamped = dock.max_size.map_or(extent.max(dock.min_size), |m| {
             extent.clamp(dock.min_size, m)
         });
+        let committed_size = self.edge_dock_size(surface, side);
         if self.active_resize_target() == Some(ActiveResizeTarget::EdgeDock { surface, side }) {
             self.cancel_resize();
+        }
+        if committed_size == Some(clamped) {
+            return Ok(());
         }
         let dock = self
             .tree
@@ -711,7 +770,7 @@ impl Dockspace {
             .ok_or(DockError::InvalidLayout("edge dock not present"))?;
         dock.size = clamped;
         self.discard_drop_target(surface);
-        self.bump_revalidated_layout_version();
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         Ok(())
     }
 
@@ -764,7 +823,7 @@ impl Dockspace {
                 surface,
                 target: Some(target),
             });
-            self.bump_revalidated_layout_version();
+            self.bump_revalidated_revision(RevisionChanges::GEOMETRY);
         }
         Ok(())
     }
@@ -774,7 +833,7 @@ impl Dockspace {
         self.tree.persistent_surface(surface)?;
         let changed = self.clear_zoom(surface);
         if changed {
-            self.bump_revalidated_layout_version();
+            self.bump_revalidated_revision(RevisionChanges::GEOMETRY);
         }
         Ok(changed)
     }
@@ -815,7 +874,7 @@ impl Dockspace {
         mut staged: WorkspaceTree,
         surface: SurfaceId,
         moved_items: &[ItemId],
-    ) -> Result<(), DockError> {
+    ) -> Result<RevisionChanges, DockError> {
         let unzoomed = staged
             .surfaces
             .get_mut(&surface)
@@ -836,7 +895,7 @@ impl Dockspace {
         if let Some(item) = visible {
             staged.activate_item(item)?;
         }
-        self.commit_tree(staged);
+        let changes = self.commit_structural_tree(staged);
         self.emit_normalize_report(report);
         if unzoomed {
             self.events.push(DockEvent::ZoomChanged {
@@ -844,7 +903,7 @@ impl Dockspace {
                 target: None,
             });
         }
-        Ok(())
+        Ok(changes)
     }
 
     pub(super) fn stage_item_insertion(

@@ -12,6 +12,9 @@
 //! - [`Dockspace`] is the single authoritative controller: fallible layout mutations stage changes
 //!   on a clone and commit atomically, emitting UI-facing [`DockEvent`]s and host window lifecycle
 //!   [`DockEffect`]s.
+//! - [`Dockspace::revision`] lets hosts track geometry, floating Z-order and persistent edits
+//!   independently. Use [`Dockspace::durable_version`] for autosave, including viewport placement.
+//!   A [`DockEvent::FloatingRaised`] changes paint and hit-test order while preserving tab geometry.
 //! - [`LayoutMetrics`] bridges host chrome measurements (`PaneSizing`, `ChromeInsets`, floating
 //!   title heights) into synchronous 0-frame-lag [`Dockspace::solve`] / [`Dockspace::solve_frame`]
 //!   calls returning a complete [`SurfaceLayout`].
@@ -82,7 +85,7 @@ pub use close::{
 };
 pub use dockspace::Dockspace;
 pub use error::{DockError, PersistenceError};
-pub use events::{DockEffect, DockEvent};
+pub use events::{DockEffect, DockEvent, WorkspaceRevision};
 pub use geometry::{
     Axis, AxisSizing, ChromeInsets, Constraints, DockSide, DropZone, EdgeInsets, GeometryError,
     LayoutDirection, LogicalPoint, LogicalRect, LogicalSize, PaneSizing, PaneSizingBuilder,

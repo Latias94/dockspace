@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::close::CloseManager;
 use crate::error::DockError;
-use crate::events::{DockEffect, DockEvent};
+use crate::events::{DockEffect, DockEvent, WorkspaceRevision};
 use crate::geometry::{DockSide, LayoutDirection, LogicalRect};
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId};
 #[cfg(feature = "motion")]
@@ -30,6 +30,55 @@ mod mutations;
 mod persistence;
 mod resize;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RevisionChanges(u8);
+
+impl RevisionChanges {
+    const NONE: Self = Self(0);
+    const GEOMETRY: Self = Self(1);
+    const Z_ORDER: Self = Self(2);
+    const DURABLE: Self = Self(4);
+
+    fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    fn structural(before: &WorkspaceTree, after: &WorkspaceTree) -> Self {
+        // BTreeMap gives a stable surface order. Empty surfaces contribute no frames.
+        fn floating_stacks(
+            tree: &WorkspaceTree,
+        ) -> impl Iterator<Item = (SurfaceId, FloatingId)> + '_ {
+            tree.surfaces
+                .values()
+                .filter(|surface| surface.kind != SurfaceKind::Provisional)
+                .flat_map(|surface| {
+                    surface
+                        .contained
+                        .iter()
+                        .map(move |frame| (surface.id, frame.id))
+                })
+        }
+        let durable_changed = before.to_layout() != after.to_layout();
+        let mut changes = Self::GEOMETRY;
+        if durable_changed {
+            changes = changes | Self::DURABLE;
+        }
+        if floating_stacks(before).ne(floating_stacks(after)) {
+            changes | Self::Z_ORDER
+        } else {
+            changes
+        }
+    }
+}
+
+impl std::ops::BitOr for RevisionChanges {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
 /// Complete renderer-neutral docking workspace controller.
 ///
 /// `Dockspace` owns layout topology, sizing constraints, active interactive gestures,
@@ -38,7 +87,7 @@ mod resize;
 /// execute drained [`DockEffect`]s.
 #[derive(Clone, Debug)]
 pub struct Dockspace {
-    version: u64,
+    revision: WorkspaceRevision,
     tree: WorkspaceTree,
     policy: DockPolicy,
     config: LayoutConfig,
@@ -69,7 +118,12 @@ impl Dockspace {
     ) -> Result<Self, DockError> {
         let tree = WorkspaceTree::from_layout(layout)?;
         Ok(Self {
-            version: 1,
+            revision: WorkspaceRevision {
+                version: 1,
+                geometry: 1,
+                z_order: 1,
+                durable: 1,
+            },
             tree,
             policy,
             config,
@@ -90,7 +144,33 @@ impl Dockspace {
     /// Returns the monotonic version of the workspace layout and presentation state.
     #[must_use]
     pub const fn version(&self) -> u64 {
-        self.version
+        self.revision.version
+    }
+
+    /// Returns a snapshot of committed workspace layout and presentation edits.
+    /// Changes to external solver inputs through [`Self::config_mut`], [`Self::policy_mut`]
+    /// or [`Self::set_policy`] do not advance these counters. Track those inputs separately.
+    #[must_use]
+    pub const fn revision(&self) -> WorkspaceRevision {
+        self.revision
+    }
+
+    /// Returns the layout geometry counter. Pure floating raises leave it unchanged.
+    #[must_use]
+    pub const fn geometry_version(&self) -> u64 {
+        self.revision.geometry
+    }
+
+    /// Returns the contained floating stack counter.
+    #[must_use]
+    pub const fn z_order_version(&self) -> u64 {
+        self.revision.z_order
+    }
+
+    /// Returns the persistence counter, including placement edits that emit no layout change.
+    #[must_use]
+    pub const fn durable_version(&self) -> u64 {
+        self.revision.durable
     }
 
     /// Borrows the current [`DockPolicy`].
@@ -101,6 +181,7 @@ impl Dockspace {
 
     /// Mutably borrows [`DockPolicy`] to adjust permissions dynamically.
     /// Use [`Self::set_policy`] to replace the policy and discard invalidated close plans immediately.
+    /// This external solver input can affect the next solve without advancing [`WorkspaceRevision`].
     pub fn policy_mut(&mut self) -> &mut DockPolicy {
         self.close.discard_stale(&self.tree, &self.policy);
         self.close.invalidate_validation_cache();
@@ -108,6 +189,7 @@ impl Dockspace {
     }
 
     /// Replaces the docking policy and discards pending close plans invalidated by it.
+    /// This external solver input can affect the next solve without advancing [`WorkspaceRevision`].
     pub fn set_policy(&mut self, policy: DockPolicy) {
         self.policy = policy;
         self.close.discard_stale(&self.tree, &self.policy);
@@ -120,6 +202,7 @@ impl Dockspace {
     }
 
     /// Mutably borrows [`LayoutConfig`].
+    /// This external solver input can affect the next solve without advancing [`WorkspaceRevision`].
     pub fn config_mut(&mut self) -> &mut LayoutConfig {
         self.last_floating_title_heights.clear();
         self.last_surface_floating_title_heights.clear();
@@ -517,7 +600,7 @@ impl Dockspace {
             self.last_surface_floating_title_heights
                 .insert(layout.surface, height);
         }
-        let viewport = DragViewport::new(layout, &self.config, self.version);
+        let viewport = DragViewport::new(layout, &self.config, self.revision.version);
         if let Some(drag) = &mut self.active_drag
             && drag
                 .viewport
@@ -591,11 +674,20 @@ impl Dockspace {
         self.prune_floating_title_heights();
     }
 
-    fn commit_structural_edit(&mut self, mut staged: WorkspaceTree) -> Result<(), DockError> {
-        let report = staged.normalize()?;
+    fn commit_structural_tree(&mut self, staged: WorkspaceTree) -> RevisionChanges {
+        let changes = RevisionChanges::structural(&self.committed_tree(), &staged);
         self.commit_tree(staged);
+        changes
+    }
+
+    fn commit_structural_edit(
+        &mut self,
+        mut staged: WorkspaceTree,
+    ) -> Result<RevisionChanges, DockError> {
+        let report = staged.normalize()?;
+        let changes = self.commit_structural_tree(staged);
         self.emit_normalize_report(report);
-        Ok(())
+        Ok(changes)
     }
 
     fn validate_docking(&self) -> Result<(), DockError> {
@@ -698,9 +790,9 @@ impl Dockspace {
         sanitize_floating_title_height(requested, &self.config)
     }
 
-    fn bump_revalidated_layout_version(&mut self) {
-        let previous = self.version;
-        self.bump_layout_version();
+    fn bump_revalidated_revision(&mut self, changes: RevisionChanges) {
+        let previous = self.revision.version;
+        self.bump_revision(changes);
         let internal = self
             .active_drag
             .as_mut()
@@ -708,16 +800,70 @@ impl Dockspace {
         let external = self.external_drag.as_mut().map(|drag| &mut drag.viewport);
         for viewport in internal.into_iter().chain(external) {
             if viewport.version == previous {
-                viewport.version = self.version;
+                viewport.version = self.revision.version;
             }
         }
     }
 
-    fn bump_layout_version(&mut self) {
+    fn bump_revision(&mut self, changes: RevisionChanges) {
+        if changes == RevisionChanges::NONE {
+            return;
+        }
         self.prune_dwell_timers(None);
-        self.version = self.version.saturating_add(1);
+        if changes.contains(RevisionChanges::GEOMETRY) {
+            self.revision.geometry = self.revision.geometry.saturating_add(1);
+        }
+        if changes.contains(RevisionChanges::Z_ORDER) {
+            self.revision.z_order = self.revision.z_order.saturating_add(1);
+        }
+        if changes.contains(RevisionChanges::DURABLE) {
+            self.revision.durable = self.revision.durable.saturating_add(1);
+        }
+        self.revision.version = self.revision.version.saturating_add(1);
         self.events.push(DockEvent::LayoutChanged {
-            version: self.version,
+            version: self.revision.version,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DockNode;
+
+    #[test]
+    fn revision_flags_ignore_empty_changes_and_saturate_independently() {
+        let layout = DockLayout::single(DockNode::pane(ItemId::const_new::<1>()));
+        let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+        ds.revision = WorkspaceRevision {
+            version: u64::MAX - 1,
+            geometry: u64::MAX,
+            z_order: 1,
+            durable: u64::MAX - 1,
+        };
+        let before = ds.revision();
+        ds.bump_revision(RevisionChanges::NONE);
+        ds.bump_revalidated_revision(RevisionChanges::NONE);
+        assert_eq!(ds.revision(), before);
+        assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+
+        ds.bump_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
+        ds.bump_revalidated_revision(RevisionChanges::Z_ORDER | RevisionChanges::DURABLE);
+        assert_eq!(
+            ds.revision(),
+            WorkspaceRevision {
+                version: u64::MAX,
+                geometry: u64::MAX,
+                z_order: 2,
+                durable: u64::MAX,
+            }
+        );
+        assert_eq!(
+            ds.drain_events(),
+            [
+                DockEvent::LayoutChanged { version: u64::MAX },
+                DockEvent::LayoutChanged { version: u64::MAX },
+            ]
+        );
     }
 }

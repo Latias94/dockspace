@@ -567,3 +567,131 @@ fn programmatic_activate_item_does_not_focus_occluded_pane(cx: &mut TestAppConte
         "activating a pane completely covered by an Island must not steal native focus"
     );
 }
+
+#[gpui::test]
+fn background_float_docks_back_on_first_click_after_raise(cx: &mut TestAppContext) {
+    let lower = FloatingSpec::new(
+        FLOAT,
+        DockRoot::new(RootId::const_new::<4>(), DockNode::tabs([C])),
+        rect(90.0, 50.0, 420.0, 310.0),
+    );
+    let upper = FloatingSpec::new(
+        OTHER_FLOAT,
+        DockRoot::new(RootId::const_new::<5>(), DockNode::tabs([D])),
+        rect(300.0, 170.0, 410.0, 260.0),
+    );
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A, B]))
+        .with_floating(lower)
+        .with_floating(upper)])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let title = work.layout().contained[0].title_bounds;
+    let back = point(px((title.max().x() - 65.0) as f32), center(title).y);
+    let before = work.read(|ws| ws.dockspace().revision());
+    work.press(back);
+    work.frame();
+    work.read(|ws| {
+        let ds = ws.dockspace();
+        assert_eq!(ds.contained_floatings(MAIN_SURFACE), [OTHER_FLOAT, FLOAT]);
+        assert_eq!(ds.geometry_version(), before.geometry);
+        assert_eq!(ds.z_order_version(), before.z_order + 1);
+    });
+    work.release(back, Modifiers::none());
+    work.read(|ws| {
+        assert_eq!(
+            ws.dockspace().contained_floatings(MAIN_SURFACE),
+            [OTHER_FLOAT]
+        );
+        assert_eq!(ws.dockspace().item_location(C).unwrap().floating, None);
+    });
+}
+
+#[gpui::test]
+fn derived_titles_follow_panel_and_label_changes_across_pure_raises(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A]))
+            .with_floating(FloatingSpec::new(
+                FLOAT,
+                DockRoot::new(RootId::const_new::<4>(), DockNode::tabs([D])),
+                rect(100.0, 50.0, 380.0, 300.0),
+            ))
+            .with_floating(FloatingSpec::new(
+                OTHER_FLOAT,
+                DockRoot::new(RootId::const_new::<5>(), DockNode::tabs([E])),
+                rect(220.0, 130.0, 380.0, 300.0),
+            )),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B])),
+        )
+        .with_viewport_placement(placement(20.0, 440.0)),
+    ])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (panel, _) = work.panel(B, "Diagnostics");
+    let mut pop = VisualTestContext::from_window(get_handle(&mut work, POP_OUT), cx);
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Diagnostics"));
+    let geometry = work.read(|ws| ws.dockspace().geometry_version());
+    panel.update(cx, |panel, cx| {
+        panel.title = "Renamed".into();
+        cx.notify();
+    });
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Renamed"));
+    work.panel(B, "Replacement");
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Replacement"));
+    work.update(|ws, _, cx| {
+        assert!(
+            ws.edit(cx, |core| core.bring_floating_to_front(MAIN_SURFACE, FLOAT))
+                .unwrap()
+        );
+    });
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Replacement"));
+    let fallback = work.update(|ws, _, cx| {
+        ws.unregister_panel(B, cx);
+        ws.labels().window.clone()
+    });
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some(fallback.as_ref()));
+    work.update(|ws, _, cx| ws.customize_style(|style| style.labels.window = "Tools".into(), cx));
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Tools"));
+    assert_eq!(work.read(|ws| ws.dockspace().geometry_version()), geometry);
+}
+
+#[gpui::test]
+fn replacing_core_at_same_geometry_revision_refreshes_pop_out_title(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B, C])),
+        )
+        .with_viewport_placement(placement(20.0, 440.0)),
+    ])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout.clone(), DockPolicy::default());
+    work.panel(B, "Diagnostics");
+    work.panel(C, "Profiler");
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| core.set_item_visibility(C, false))
+            .unwrap()
+    });
+    let mut pop = VisualTestContext::from_window(get_handle(&mut work, POP_OUT), cx);
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Diagnostics"));
+    let mut replacement = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+    replacement.set_item_visibility(B, false).unwrap();
+    work.update(|ws, _, cx| {
+        assert_eq!(
+            ws.dockspace().geometry_version(),
+            replacement.geometry_version()
+        );
+        ws.edit(cx, |core| *core = replacement);
+    });
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Profiler"));
+}

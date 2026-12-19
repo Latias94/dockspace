@@ -89,6 +89,7 @@ pub struct DockWorkspace {
     pub(crate) on_window_error: Option<WindowErrorHandler>,
     pub(crate) gesture: Option<Gesture>,
     pub(crate) menu: Option<Menu>,
+    last_geometry_version: u64,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
     pub(crate) tab_press: Option<TabPress>,
     pub(crate) last_tab_click: Option<TabPress>,
@@ -133,6 +134,7 @@ impl DockWorkspace {
         });
         Self {
             windows: WindowRegistry::new(core.primary_surface()),
+            last_geometry_version: core.geometry_version(),
             core,
             panels: BTreeMap::new(),
             skin: Rc::new(DefaultGpuiDockSkin),
@@ -191,18 +193,31 @@ impl DockWorkspace {
         for effect in self.core.drain_effects() {
             self.apply_effect(effect, cx);
         }
-        let mut refresh_titles = false;
-        for event in self.core.drain_events() {
-            if matches!(event, DockEvent::LayoutChanged { .. }) {
-                refresh_titles = true;
-                self.scroll
-                    .retain(|node, _| self.core.tabs_members(*node).is_some());
-                self.focused_nodes
-                    .retain(|surface, _| self.core.surface_kind(*surface).is_some());
-            }
+        // An edit can replace the entire core with one whose counters happen to match.
+        let events = self.core.drain_events();
+        let saw_layout_changed = events
+            .iter()
+            .any(|event| matches!(event, DockEvent::LayoutChanged { .. }));
+        let pure_floating_raise = events
+            .iter()
+            .any(|event| matches!(event, DockEvent::FloatingRaised { .. }))
+            && events.iter().all(|event| {
+                matches!(
+                    event,
+                    DockEvent::FloatingRaised { .. } | DockEvent::LayoutChanged { .. }
+                )
+            });
+        for event in events {
             cx.emit(event);
         }
-        if refresh_titles {
+        if self.core.geometry_version() != self.last_geometry_version
+            || (saw_layout_changed && !pure_floating_raise)
+        {
+            self.last_geometry_version = self.core.geometry_version();
+            self.scroll
+                .retain(|node, _| self.core.tabs_members(*node).is_some());
+            self.focused_nodes
+                .retain(|surface, _| self.core.surface_kind(*surface).is_some());
             self.refresh_derived_titles(cx);
         }
         self.schedule_timer(cx);
@@ -248,6 +263,7 @@ impl DockWorkspace {
             .retain(|item, _| self.panels.contains_key(item));
         self.panel_observations.insert(item, panel.observe(cx));
         self.panels.insert(item, panel);
+        self.refresh_derived_titles(cx);
         if renewed && self.cancel_stale_primary_close() {
             self.flush_effects(cx);
         } else {
@@ -265,6 +281,7 @@ impl DockWorkspace {
         let panel = self.panels.remove(&item);
         self.panel_observations.remove(&item);
         if panel.is_some() {
+            self.refresh_derived_titles(cx);
             self.core.renew_item_instance(item);
             if self.cancel_stale_primary_close() {
                 self.flush_effects(cx);
@@ -301,9 +318,13 @@ impl DockWorkspace {
     pub fn set_style(&mut self, style: DockStyle, cx: &mut Context<Self>) {
         let style = ResolvedMetrics::resolve(style);
         let geometry_changed = self.style.metrics != style.metrics;
+        let labels_changed = self.style.labels != style.labels;
         #[cfg(feature = "native-multiview")]
         let appearance_changed = self.theme().is_dark() != style.theme.is_dark();
         self.style = Rc::new(style);
+        if labels_changed {
+            self.refresh_derived_titles(cx);
+        }
         if geometry_changed {
             self.clear_interaction(cx);
             self.scroll.clear();
@@ -1342,4 +1363,46 @@ impl DockWorkspace {
 
 pub(crate) fn offset_in(rect: LogicalRect, at: LogicalPoint) -> LogicalPoint {
     LogicalPoint::new(at.x() - rect.x(), at.y() - rect.y()).unwrap_or(LogicalPoint::ZERO)
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    use dockspace::{DockNode, DockPolicy, MAIN_SURFACE};
+    use gpui::{AppContext as _, TestAppContext};
+
+    #[gpui::test]
+    fn replacing_core_at_same_revision_prunes_scroll_and_focus(cx: &mut TestAppContext) {
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let layout = DockLayout::single(DockNode::tabs([a, b]));
+        let mut previous = Dockspace::from_layout(layout.clone(), DockPolicy::default()).unwrap();
+        let surface = previous
+            .pop_out(
+                DragSource::Tab {
+                    tabs: previous.item_location(a).unwrap().node,
+                    key: b.into(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let stale = previous.item_location(b).unwrap().node;
+        previous.drain_effects();
+        previous.drain_events();
+        let workspace = cx.new(|cx| DockWorkspace::new(previous, cx));
+        let mut replacement = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+        replacement.activate_item(b).unwrap();
+        assert!(replacement.tabs_members(stale).is_none());
+        workspace.update(cx, |ws, cx| {
+            assert_eq!(ws.last_geometry_version, replacement.geometry_version());
+            ws.focus_node(surface, stale, cx);
+            ws.sync_scroll(stale, 42.0, None);
+            assert_eq!(ws.focused_node(surface), Some(stale));
+            ws.edit(cx, |core| *core = replacement);
+            assert!(!ws.scroll.contains_key(&stale));
+            assert_eq!(ws.focused_node(surface), None);
+            assert!(ws.dockspace().main_root(MAIN_SURFACE).is_some());
+        });
+    }
 }

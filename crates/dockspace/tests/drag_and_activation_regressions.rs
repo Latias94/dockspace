@@ -545,3 +545,93 @@ fn failed_activation_and_selection_outside_zoom_do_not_request_focus() {
     assert!(!ds.item_location(SECOND).unwrap().active);
     assert_eq!(ds.drain_effects(), [] as [DockEffect; 0]);
 }
+
+#[test]
+fn local_edits_preserve_other_surface_drops_and_discard_stale_splitter_targets() {
+    const OTHER: SurfaceId = SurfaceId::const_new::<20>();
+    const A: ItemId = ItemId::const_new::<21>();
+    const B: ItemId = ItemId::const_new::<22>();
+    let other = DockSurface::new(
+        OTHER,
+        DockRoot::new(
+            RootId::const_new::<20>(),
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [
+                    DockNode::tabs([A, B]),
+                    DockNode::pane(ItemId::const_new::<23>()),
+                ],
+            )
+            .unwrap(),
+        ),
+    )
+    .with_edge_dock(EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(
+            RootId::const_new::<24>(),
+            DockNode::pane(ItemId::const_new::<24>()),
+        ),
+        150.0,
+    ));
+    let mut layout = fixture().to_layout();
+    layout.surfaces.push(other);
+    for kind in DragKind::ALL {
+        let mut ds = Dockspace::from_layout(layout.clone(), DockPolicy::default()).unwrap();
+        let other_layout = ds
+            .solve_frame(OTHER, bounds(), LayoutDirection::Ltr, &DefaultMetrics)
+            .unwrap();
+        let splitter = other_layout.main.unwrap().splitters[0].id;
+        let rect = LogicalRect::new(200.0, 200.0, 300.0, 200.0).unwrap();
+        let lower = ds
+            .add_floating_item(ItemId::const_new::<25>(), OTHER, rect, None)
+            .unwrap();
+        ds.add_floating_item(ItemId::const_new::<26>(), OTHER, rect, None)
+            .unwrap();
+        let nested = node(&ds, FIRST);
+        kind.begin(&mut ds);
+        kind.observe(&mut ds, nested, None, START);
+        let assert_current = |ds: &Dockspace| {
+            assert!(solve(ds).overlay.unwrap().drop_allowed);
+            let mut release = ds.clone();
+            match kind {
+                DragKind::Standard => {
+                    assert_eq!(release.commit_drag().unwrap(), DragCommitOutcome::Docked);
+                }
+                DragKind::External => {
+                    assert_eq!(release.clear_external_drag().unwrap().node, Some(nested));
+                }
+            }
+        };
+        assert!(ds.bring_floating_to_front(OTHER, lower).unwrap());
+        assert_current(&ds);
+        assert!(ds.activate_item(B).unwrap());
+        assert_current(&ds);
+        ds.set_floating_bounds(OTHER, lower, rect.translate(40.0, 0.0).unwrap())
+            .unwrap();
+        assert_current(&ds);
+        ds.set_edge_dock_size(OTHER, DockSide::Left, 175.0).unwrap();
+        assert_current(&ds);
+        let adjust = |ds: &mut Dockspace, surface, splitter| {
+            let before = ds.revision();
+            assert!(
+                ds.adjust_splitter(
+                    surface,
+                    splitter,
+                    SplitterAdjustment::Delta(20.0),
+                    bounds(),
+                    LayoutDirection::Ltr,
+                    &DefaultMetrics
+                )
+                .unwrap()
+            );
+            assert_eq!(ds.geometry_version(), before.geometry + 1);
+            assert_eq!(ds.durable_version(), before.durable + 1);
+            assert_eq!(ds.z_order_version(), before.z_order);
+        };
+        adjust(&mut ds, OTHER, splitter);
+        assert_current(&ds);
+        let local = solve(&ds).main.unwrap().splitters[0].id;
+        adjust(&mut ds, MAIN_SURFACE, local);
+        kind.assert_invalidated(&ds);
+    }
+}

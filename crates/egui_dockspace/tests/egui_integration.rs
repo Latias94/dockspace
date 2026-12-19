@@ -1540,6 +1540,160 @@ fn regression_fractional_dpi_floating_outline_paints_over_pane_and_title_fills()
 }
 
 #[test]
+fn raising_multitab_float_remeasures_only_when_viewer_sizing_changes() {
+    const LEFT: ItemId = ItemId::const_new::<2>();
+    const INACTIVE: ItemId = ItemId::const_new::<3>();
+    const LOWER: FloatingId = FloatingId::const_new::<1>();
+    struct Viewer {
+        change_on_measure: bool,
+        wide: bool,
+        measurements: usize,
+    }
+    impl PaneViewer for Viewer {
+        fn title(&mut self, item: ItemId) -> WidgetText {
+            if item == INACTIVE {
+                self.measurements += 1;
+                self.wide = self.change_on_measure;
+            }
+            format!("Tab {}", item.get()).into()
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, item: ItemId) {
+            ui.label(format!("Pane {}", item.get()));
+        }
+        fn sizing(&self, item: ItemId) -> dockspace::PaneSizing {
+            if self.wide && item == LEFT {
+                dockspace::PaneSizing::builder()
+                    .min_width(390.0)
+                    .build()
+                    .unwrap()
+            } else {
+                dockspace::PaneSizing::default()
+            }
+        }
+    }
+    for change in [false, true] {
+        let left = DockNode::tabs([LEFT, INACTIVE]);
+        let split = DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                left,
+                DockNode::tabs([ItemId::const_new::<4>(), ItemId::const_new::<5>()]),
+            ],
+        )
+        .unwrap();
+        let lower = FloatingSpec::new(
+            LOWER,
+            DockRoot::new(RootId::const_new::<2>(), split),
+            LogicalRect::new(40.0, 40.0, 600.0, 300.0).unwrap(),
+        );
+        let upper = FloatingSpec::new(
+            FloatingId::const_new::<2>(),
+            DockRoot::new(
+                RootId::const_new::<3>(),
+                DockNode::tabs([ItemId::const_new::<6>(), ItemId::const_new::<7>()]),
+            ),
+            LogicalRect::new(340.0, 200.0, 360.0, 240.0).unwrap(),
+        );
+        let layout = DockLayout::new([DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::pane(ItemId::const_new::<1>())),
+        )
+        .with_floating(lower)
+        .with_floating(upper)])
+        .unwrap();
+        let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+        #[cfg(feature = "motion")]
+        ws.set_motion_preference(dockspace::MotionPreference::Reduced);
+        let mut viewer = Viewer {
+            change_on_measure: false,
+            wide: false,
+            measurements: 0,
+        };
+        let mut h = HeadlessHarness::new(800.0, 520.0);
+        let pos = Pos2::new(140.0, 160.0);
+        h.frame(
+            vec![Event::PointerMoved(pos)],
+            Modifiers::NONE,
+            1.0 / 60.0,
+            |ui| ws.show(ui, &mut viewer),
+        );
+        let node = ws.dockspace().item_location(LEFT).unwrap().node;
+        let first = ws.last_tab_strip(MAIN_SURFACE, node).unwrap().header_bounds;
+        let geometry = ws.dockspace().geometry_version();
+        viewer.measurements = 0;
+        viewer.change_on_measure = change;
+        h.frame(
+            vec![primary_button(pos, true, Modifiers::NONE)],
+            Modifiers::NONE,
+            1.0 / 60.0,
+            |ui| ws.show(ui, &mut viewer),
+        );
+        let solved = ws.last_layout(MAIN_SURFACE).unwrap();
+        assert_eq!(solved.contained.last().unwrap().id, LOWER);
+        assert_eq!(ws.dockspace().geometry_version(), geometry);
+        let header = solved.tabs(node).unwrap().header_bounds.unwrap();
+        assert_eq!(header.width() > first.width() + 60.0, change);
+        assert_eq!(
+            ws.last_tab_strip(MAIN_SURFACE, node).unwrap().header_bounds,
+            header
+        );
+        assert_eq!(viewer.measurements, if change { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn background_float_close_works_on_first_click_after_raise() {
+    let (mut ws, mut viewer, mut h) = floating_title_fixture(LayoutDirection::Ltr, false, 90.0);
+    let lower = FloatingId::const_new::<1>();
+    let upper = ws
+        .dockspace_mut()
+        .add_floating_item(
+            ItemId::const_new::<3>(),
+            MAIN_SURFACE,
+            LogicalRect::new(300.0, 190.0, 330.0, 240.0).unwrap(),
+            None,
+        )
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    let title = visible_floating_title(&ws);
+    let close = Pos2::new((title.max().x() - 10.0) as f32, title.center().y() as f32);
+    let before = ws.dockspace().revision();
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(close)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(close, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    assert_eq!(
+        ws.dockspace().contained_floatings(MAIN_SURFACE),
+        [upper, lower]
+    );
+    assert_eq!(ws.dockspace().geometry_version(), before.geometry);
+    assert_eq!(ws.dockspace().z_order_version(), before.z_order + 1);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(close, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    assert_eq!(ws.dockspace().contained_floatings(MAIN_SURFACE), [upper]);
+    assert!(
+        ws.dockspace()
+            .item_location(ItemId::const_new::<2>())
+            .is_none()
+    );
+}
+
+#[test]
 fn regression_clipped_floating_titlebar_mirrors_and_keeps_actions_reachable() {
     let floating = ItemId::const_new::<2>();
     for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {

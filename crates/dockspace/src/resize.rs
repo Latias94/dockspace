@@ -248,6 +248,32 @@ pub(crate) fn record_node_weights_if_absent(
     }
 }
 
+/// Only nodes touched by the gesture participate in the comparison.
+pub(crate) fn weights_changed_from_snapshot(
+    tree: &WorkspaceTree,
+    snapshot: &BTreeMap<NodeId, SavedNodeWeights>,
+) -> bool {
+    snapshot.iter().any(
+        |(id, saved)| match (tree.nodes.get(id).map(|node| &node.kind), saved) {
+            (Some(NodeKind::Split { children, .. }), SavedNodeWeights::Split { weights, .. }) => {
+                children
+                    .iter()
+                    .map(|child| child.weight)
+                    .ne(weights.iter().copied())
+            }
+            (
+                Some(NodeKind::Grid {
+                    row_weights,
+                    col_weights,
+                    ..
+                }),
+                SavedNodeWeights::Grid { rows, cols, .. },
+            ) => row_weights != rows || col_weights != cols,
+            _ => true,
+        },
+    )
+}
+
 /// Restores saved weights snapshot ONLY for matching nodes whose child signatures still match.
 pub(crate) fn restore_weights_snapshot(
     tree: &mut WorkspaceTree,
@@ -732,8 +758,9 @@ fn apply_splitter_delta_on_layout(
                 let new_ext_sum: f64 = extents.iter().sum();
                 if new_ext_sum > 1e-6 && vis_weight_sum > 0.0 {
                     for (vi, &orig_i) in visible_indices.iter().enumerate() {
-                        children[orig_i].weight =
-                            (vis_weight_sum * (extents[vi] / new_ext_sum)).max(1e-6);
+                        children[orig_i].weight = (vis_weight_sum
+                            * (extents[vi] / new_ext_sum).max(1e-6))
+                        .max(f64::MIN_POSITIVE);
                     }
                     normalize_split_weights(children);
                 }
@@ -1056,8 +1083,9 @@ fn adjust_touching_descendant(
                             .map(|&orig_i| mut_children[orig_i].weight)
                             .sum();
                         for (vi, &orig_i) in visible_indices.iter().enumerate() {
-                            mut_children[orig_i].weight =
-                                (vis_weight_sum * (vis_extents[vi] / sum)).max(1e-6);
+                            mut_children[orig_i].weight = (vis_weight_sum
+                                * (vis_extents[vi] / sum).max(1e-6))
+                            .max(f64::MIN_POSITIVE);
                         }
                         normalize_split_weights(mut_children);
                     }
@@ -1218,146 +1246,16 @@ pub(crate) fn apply_splitter_adjustment(
     }
     let shapes = layout.grid_shapes(&empty_frozen.grids);
 
-    match adjustment {
-        SplitterAdjustment::Delta(delta) => apply_splitter_delta(
-            tree,
-            policy,
-            config,
-            surface_id,
-            splitter,
-            delta,
-            surface_bounds,
-            direction,
-            metrics,
-            &empty_frozen,
-            None,
-        ),
-        SplitterAdjustment::Minimum => apply_splitter_delta(
-            tree,
-            policy,
-            config,
-            surface_id,
-            splitter,
-            -1e9,
-            surface_bounds,
-            direction,
-            metrics,
-            &empty_frozen,
-            None,
-        ),
-        SplitterAdjustment::Maximum => apply_splitter_delta(
-            tree,
-            policy,
-            config,
-            surface_id,
-            splitter,
-            1e9,
-            surface_bounds,
-            direction,
-            metrics,
-            &empty_frozen,
-            None,
-        ),
-        SplitterAdjustment::Equalize { all } => match splitter {
-            SplitterId::Split { node, index } => {
-                let child_nodes = match tree.nodes.get(&node).map(|n| &n.kind) {
-                    Some(NodeKind::Split { children, .. }) => {
-                        children.iter().map(|c| c.node).collect::<Vec<_>>()
-                    }
-                    _ => return Err(DockError::UnknownSplitter(splitter)),
-                };
-                let visible_indices: Vec<usize> = child_nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, cid)| tree.is_node_visible(**cid))
-                    .map(|(i, _)| i)
-                    .collect();
-                let Some(vis_pos) = visible_indices.iter().position(|&orig| orig == index) else {
-                    return Err(DockError::UnknownSplitter(splitter));
-                };
-                if vis_pos + 1 >= visible_indices.len() {
-                    return Err(DockError::UnknownSplitter(splitter));
-                }
-                let next_orig = visible_indices[vis_pos + 1];
-                if let Some(NodeKind::Split { children, .. }) =
-                    tree.nodes.get_mut(&node).map(|n| &mut n.kind)
-                {
-                    if all {
-                        let vis_sum: f64 = visible_indices
-                            .iter()
-                            .map(|&orig_i| children[orig_i].weight)
-                            .sum();
-                        let equal = vis_sum / (visible_indices.len().max(1) as f64);
-                        let mut changed = false;
-                        for &orig_i in &visible_indices {
-                            if (children[orig_i].weight - equal).abs() > 1e-9 {
-                                children[orig_i].weight = equal;
-                                changed = true;
-                            }
-                        }
-                        normalize_split_weights(children);
-                        return Ok(changed);
-                    }
-                    let avg = f64::midpoint(children[index].weight, children[next_orig].weight);
-                    let changed = (children[index].weight - avg).abs() > 1e-9
-                        || (children[next_orig].weight - avg).abs() > 1e-9;
-                    children[index].weight = avg;
-                    children[next_orig].weight = avg;
-                    normalize_split_weights(children);
-                    return Ok(changed);
-                }
-                Err(DockError::UnknownSplitter(splitter))
-            }
-            SplitterId::GridTrack { node, axis, index } => {
-                let shape = find_layout_grid_shape(&layout, node)
-                    .ok_or(DockError::UnknownSplitter(splitter))?;
-                let count = match axis {
-                    Axis::Horizontal => shape.columns,
-                    Axis::Vertical => shape.rows,
-                };
-                if index + 1 >= count {
-                    return Err(DockError::UnknownSplitter(splitter));
-                }
-                if let Some(NodeKind::Grid {
-                    row_weights,
-                    col_weights,
-                    ..
-                }) = tree.nodes.get_mut(&node).map(|n| &mut n.kind)
-                {
-                    let target = match axis {
-                        Axis::Horizontal => col_weights,
-                        Axis::Vertical => row_weights,
-                    };
-                    if all || target.len() != count {
-                        let next = vec![1.0 / (count.max(1) as f64); count];
-                        let changed = *target != next;
-                        *target = next;
-                        return Ok(changed);
-                    }
-                    let avg = f64::midpoint(target[index], target[index + 1]);
-                    let changed = (target[index] - avg).abs() > 1e-9
-                        || (target[index + 1] - avg).abs() > 1e-9;
-                    target[index] = avg;
-                    target[index + 1] = avg;
-                    return Ok(changed);
-                }
-                Err(DockError::UnknownSplitter(splitter))
-            }
-        },
-        SplitterAdjustment::Preferred => {
-            let SplitterId::Split { node, index } = splitter else {
-                return apply_splitter_adjustment(
-                    tree,
-                    policy,
-                    config,
-                    surface_id,
-                    splitter,
-                    SplitterAdjustment::Equalize { all: false },
-                    surface_bounds,
-                    direction,
-                    metrics,
-                );
-            };
+    let mut snapshot = BTreeMap::new();
+    let node = match splitter {
+        SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+    };
+    record_node_weights_if_absent(&mut snapshot, tree, node);
+    let delta = match (adjustment, splitter) {
+        (SplitterAdjustment::Delta(delta), _) => Some(delta),
+        (SplitterAdjustment::Minimum, _) => Some(-1e9),
+        (SplitterAdjustment::Maximum, _) => Some(1e9),
+        (SplitterAdjustment::Preferred, SplitterId::Split { index, .. }) => {
             let container = layout
                 .node_bounds(node)
                 .ok_or(DockError::UnknownSplitter(splitter))?;
@@ -1414,21 +1312,115 @@ pub(crate) fn apply_splitter_adjustment(
                 (None, Some(pr)) => (pair - pr).clamp(lo, hi),
                 _ => (pair * 0.5).clamp(lo, hi),
             };
-            apply_splitter_delta(
-                tree,
-                policy,
-                config,
-                surface_id,
-                splitter,
-                desired_l - cur_l,
-                surface_bounds,
-                direction,
-                metrics,
-                &empty_frozen,
-                None,
-            )
+            Some(desired_l - cur_l)
+        }
+        (SplitterAdjustment::Equalize { all }, _) => {
+            equalize_weights(tree, &layout, splitter, all)?;
+            None
+        }
+        (SplitterAdjustment::Preferred, SplitterId::GridTrack { .. }) => {
+            equalize_weights(tree, &layout, splitter, false)?;
+            None
+        }
+    };
+    if let Some(delta) = delta.filter(|d| d.is_finite() && d.abs() >= 1e-6) {
+        // Descendants on the moving frontier record their own weights before mutation.
+        apply_splitter_delta_on_layout(
+            tree,
+            policy,
+            config,
+            &layout,
+            &shapes,
+            splitter,
+            delta,
+            metrics,
+            Some(&mut snapshot),
+        )?;
+    }
+    Ok(weights_changed_from_snapshot(tree, &snapshot))
+}
+
+// Equality here is about stored values. Legal weights can be smaller than any fixed tolerance.
+#[allow(clippy::float_cmp)]
+fn equalize_weights(
+    tree: &mut WorkspaceTree,
+    layout: &SurfaceLayout,
+    splitter: SplitterId,
+    all: bool,
+) -> Result<(), DockError> {
+    match splitter {
+        SplitterId::Split { node, index } => {
+            let Some(NodeKind::Split { children, .. }) = tree.nodes.get(&node).map(|n| &n.kind)
+            else {
+                return Err(DockError::UnknownSplitter(splitter));
+            };
+            let visible: Vec<_> = children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, child)| tree.is_node_visible(child.node).then_some(i))
+                .collect();
+            let pos = visible
+                .iter()
+                .position(|&i| i == index)
+                .ok_or(DockError::UnknownSplitter(splitter))?;
+            let pair = visible
+                .get(pos..pos + 2)
+                .ok_or(DockError::UnknownSplitter(splitter))?;
+            let indices = if all { visible.as_slice() } else { pair };
+            if indices
+                .iter()
+                .all(|&i| children[i].weight == children[index].weight)
+            {
+                return Ok(());
+            }
+            let equal = if all {
+                indices.iter().map(|&i| children[i].weight).sum::<f64>() / indices.len() as f64
+            } else {
+                f64::midpoint(children[index].weight, children[pair[1]].weight)
+            };
+            if let Some(NodeKind::Split { children, .. }) =
+                tree.nodes.get_mut(&node).map(|n| &mut n.kind)
+            {
+                for &i in indices {
+                    children[i].weight = equal;
+                }
+                normalize_split_weights(children);
+            }
+        }
+        SplitterId::GridTrack { node, axis, index } => {
+            let shape =
+                find_layout_grid_shape(layout, node).ok_or(DockError::UnknownSplitter(splitter))?;
+            let count = match axis {
+                Axis::Horizontal => shape.columns,
+                Axis::Vertical => shape.rows,
+            };
+            if index + 1 >= count {
+                return Err(DockError::UnknownSplitter(splitter));
+            }
+            let Some(NodeKind::Grid {
+                row_weights,
+                col_weights,
+                ..
+            }) = tree.nodes.get_mut(&node).map(|n| &mut n.kind)
+            else {
+                return Err(DockError::UnknownSplitter(splitter));
+            };
+            let target = match axis {
+                Axis::Horizontal => col_weights,
+                Axis::Vertical => row_weights,
+            };
+            if all || target.len() != count {
+                let next = vec![1.0 / count as f64; count];
+                if *target != next {
+                    *target = next;
+                }
+            } else if target[index] != target[index + 1] {
+                let avg = f64::midpoint(target[index], target[index + 1]);
+                target[index..=index + 1].fill(avg);
+            }
         }
     }
+    Ok(())
 }
 
 /// Extracts the logical `(before, after)` extents for `splitter` regardless of RTL mirroring.

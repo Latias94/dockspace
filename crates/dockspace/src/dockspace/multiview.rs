@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::Dockspace;
+use super::{Dockspace, RevisionChanges};
 use crate::error::DockError;
 use crate::events::{DockEffect, DockEvent};
 use crate::geometry::{Axis, DockSide, DropZone, LogicalRect, PhysicalRect};
@@ -110,13 +110,13 @@ impl Dockspace {
             self.last_surface_bounds.get(&surface).copied(),
             None,
         )?;
-        self.commit_structural_edit(staged)?;
+        let changes = self.commit_structural_edit(staged)?;
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
             bounds,
         });
-        self.bump_layout_version();
+        self.bump_revision(changes);
         Ok(floating)
     }
 
@@ -147,13 +147,13 @@ impl Dockspace {
             self.last_surface_bounds.get(&surface).copied(),
             anchor,
         )?;
-        self.commit_dock_edit_revealing_payload(staged, surface, &[])?;
+        let changes = self.commit_dock_edit_revealing_payload(staged, surface, &[])?;
         self.events.push(DockEvent::FloatingUpdated {
             surface,
             floating,
             bounds,
         });
-        self.bump_layout_version();
+        self.bump_revision(changes);
         Ok(floating)
     }
 
@@ -164,9 +164,6 @@ impl Dockspace {
         floating: FloatingId,
     ) -> Result<bool, DockError> {
         self.tree.persistent_surface(surface)?;
-        let bounds = self
-            .floating_bounds(surface, floating)
-            .ok_or(DockError::UnknownFloating(floating))?;
         let Some(surf) = self.tree.surfaces.get_mut(&surface) else {
             return Err(DockError::UnknownSurface(surface));
         };
@@ -179,12 +176,9 @@ impl Dockspace {
         let item = surf.contained.remove(idx);
         surf.contained.push(item);
         self.discard_drop_target(surface);
-        self.events.push(DockEvent::FloatingUpdated {
-            surface,
-            floating,
-            bounds,
-        });
-        self.bump_layout_version();
+        self.events
+            .push(DockEvent::FloatingRaised { surface, floating });
+        self.bump_revalidated_revision(RevisionChanges::Z_ORDER | RevisionChanges::DURABLE);
         Ok(true)
     }
 
@@ -196,13 +190,22 @@ impl Dockspace {
         floating: FloatingId,
         bounds: LogicalRect,
     ) -> Result<(), DockError> {
-        let target = self.tree.persistent_surface(surface)?;
-        if !target.contained.iter().any(|frame| frame.id == floating) {
-            return Err(DockError::UnknownFloating(floating));
-        }
         let bounds = self.clamped_floating_bounds_for(surface, floating, bounds)?;
+        let committed = self.committed_tree();
+        let frame = committed
+            .persistent_surface(surface)?
+            .contained
+            .iter()
+            .find(|frame| frame.id == floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
+        let previous = (frame.bounds, frame.work_rect);
+        drop(committed);
         if self.active_resize_target() == Some(ActiveResizeTarget::Floating { surface, floating }) {
             self.cancel_resize();
+        }
+        let next_work_rect = self.last_surface_bounds.get(&surface).copied();
+        if previous == (bounds, next_work_rect) {
+            return Ok(());
         }
         self.write_floating_bounds(surface, floating, bounds);
         self.commit_floating_reference(surface, floating);
@@ -212,7 +215,7 @@ impl Dockspace {
             floating,
             bounds,
         });
-        self.bump_layout_version();
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         Ok(())
     }
 
@@ -251,16 +254,16 @@ impl Dockspace {
             }
         }
         drop(committed);
-        if matches!(self.active_resize_target(), Some(ActiveResizeTarget::Floating { surface: active, .. }) if active == surface)
-        {
-            self.cancel_resize();
-        }
-        self.last_surface_bounds.insert(surface, new_work_rect);
+        let cancelled_resize = matches!(self.active_resize_target(), Some(ActiveResizeTarget::Floating { surface: active, .. }) if active == surface)
+            && self.cancel_resize();
+        let previous_bounds = self.last_surface_bounds.insert(surface, new_work_rect);
         for &(floating, bounds) in &changes {
             self.write_floating_bounds(surface, floating, bounds);
             self.commit_floating_reference(surface, floating);
         }
-        self.discard_drop_target(surface);
+        if cancelled_resize || !changes.is_empty() || previous_bounds != Some(new_work_rect) {
+            self.discard_drop_target(surface);
+        }
         for &(floating, bounds) in &changes {
             self.events.push(DockEvent::FloatingUpdated {
                 surface,
@@ -269,7 +272,7 @@ impl Dockspace {
             });
         }
         if !changes.is_empty() {
-            self.bump_revalidated_layout_version();
+            self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         }
         Ok(changes.len())
     }
@@ -322,7 +325,7 @@ impl Dockspace {
                 viewport_placement: preferred_placement,
             },
         );
-        self.commit_structural_edit(staged)?;
+        let changes = self.commit_structural_edit(staged)?;
         self.events.push(DockEvent::SurfaceOpened {
             surface: surface_id,
         });
@@ -331,7 +334,7 @@ impl Dockspace {
             placement: preferred_placement,
             title,
         });
-        self.bump_layout_version();
+        self.bump_revision(changes);
         Ok(surface_id)
     }
 
@@ -416,7 +419,8 @@ impl Dockspace {
                 !std::mem::replace(&mut dock.open, true)
             });
             let items = crate::interaction::collect_source_items(&self.tree, source);
-            self.commit_dock_edit_revealing_payload(staged, anchor.surface, &items)?;
+            let changes =
+                self.commit_dock_edit_revealing_payload(staged, anchor.surface, &items)?;
             if let Some(side) = reopened {
                 self.events.push(DockEvent::EdgeDockToggled {
                     surface: anchor.surface,
@@ -424,7 +428,7 @@ impl Dockspace {
                     open: true,
                 });
             }
-            self.bump_layout_version();
+            self.bump_revision(changes);
             return Ok(());
         }
         let (destination, target) = if let Some((node, zone)) = target {
@@ -555,9 +559,9 @@ impl Dockspace {
         }
         let mut report = staged.normalize()?;
         report.retired_surfaces.push(failed_surface);
-        self.commit_tree(staged);
+        let changes = self.commit_structural_tree(staged);
         self.emit_normalize_report(report);
-        self.bump_layout_version();
+        self.bump_revision(changes);
         Ok(())
     }
 
@@ -592,6 +596,7 @@ impl Dockspace {
             .ok_or(DockError::UnknownSurface(surface))?;
         if surf.viewport_placement != Some(placement) {
             surf.viewport_placement = Some(placement);
+            self.revision.durable = self.revision.durable.saturating_add(1);
             self.events
                 .push(DockEvent::ViewportPlacementChanged { surface, placement });
         }
@@ -731,8 +736,8 @@ impl Dockspace {
             let placed = staged.ensure_dockable_split_child(payload, layout_title)?;
             staged.install_main_root(destination, placed, root_title)?;
         }
-        self.commit_dock_edit_revealing_payload(staged, destination, &moved_items)?;
-        self.bump_layout_version();
+        let changes = self.commit_dock_edit_revealing_payload(staged, destination, &moved_items)?;
+        self.bump_revision(changes);
         Ok(())
     }
 

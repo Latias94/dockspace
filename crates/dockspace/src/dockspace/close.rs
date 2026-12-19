@@ -209,12 +209,12 @@ impl Dockspace {
         }
         let mut staged = self.committed_tree_clone();
         staged.remove_items(items)?;
-        self.commit_structural_edit(staged)?;
+        let changes = self.commit_structural_edit(staged)?;
         let items = items.to_vec();
         self.events.push(DockEvent::ItemsClosed {
             items: items.clone(),
         });
-        self.bump_layout_version();
+        self.bump_revision(changes);
         Ok(items)
     }
 }

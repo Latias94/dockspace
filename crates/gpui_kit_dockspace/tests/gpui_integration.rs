@@ -7384,6 +7384,46 @@ mod island {
     }
 
     #[gpui_kit::test]
+    fn background_float_close_works_on_first_click_after_raise(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::pane(TOOL), false);
+        let (lower, upper, before) = ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let mut add = |item, y| {
+                    ws.dockspace_mut()
+                        .add_floating_item(
+                            item,
+                            MAIN_SURFACE,
+                            LogicalRect::new(510.0, y, 330.0, 210.0).unwrap(),
+                            None,
+                        )
+                        .unwrap()
+                };
+                let lower = add(ItemId::const_new::<21>(), 80.0);
+                let upper = add(ItemId::const_new::<22>(), 190.0);
+                ws.flush_effects(cx);
+                (lower, upper, ws.dockspace().revision())
+            })
+        });
+        redraw(&mut ui);
+        let close = control_bounds(&mut ui, ("dockspace-float-close", lower.get())).center();
+        ui.simulate_mouse_down(close, MouseButton::Left, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ds = workspace.read(cx).dockspace();
+            assert_eq!(ds.contained_floatings(MAIN_SURFACE), [upper, lower]);
+            assert_eq!(ds.geometry_version(), before.geometry);
+            assert_eq!(ds.z_order_version(), before.z_order + 1);
+        });
+        ui.simulate_mouse_up(close, MouseButton::Left, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ds = workspace.read(cx).dockspace();
+            assert_eq!(ds.contained_floatings(MAIN_SURFACE), [upper]);
+            assert!(ds.item_location(ItemId::const_new::<21>()).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
     fn projected_titlebar_click_preserves_committed_geometry_and_version(cx: &mut TestAppContext) {
         let (workspace, mut ui) = mount(cx, DockNode::pane(TOOL), false);
         let (committed, version) = ui.update(|_, cx| {

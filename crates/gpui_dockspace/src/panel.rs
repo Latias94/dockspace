@@ -139,7 +139,10 @@ impl<P: DockPanel> PanelEntity for Entity<P> {
     }
 
     fn observe(&self, cx: &mut Context<DockWorkspace>) -> Subscription {
-        cx.observe(self, |_, _, cx| cx.notify())
+        cx.observe(self, |ws, _, cx| {
+            ws.refresh_derived_titles(cx);
+            cx.notify();
+        })
     }
 
     fn title(&self, cx: &App) -> SharedString {

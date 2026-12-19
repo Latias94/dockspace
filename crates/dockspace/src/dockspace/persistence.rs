@@ -1,7 +1,7 @@
 //! Committed layout snapshots, atomic resets, and durable documents.
 
-use super::Dockspace;
 use super::multiview::{pop_out_surfaces, surface_title};
+use super::{Dockspace, RevisionChanges};
 use crate::error::DockError;
 use crate::events::DockEffect;
 #[cfg(feature = "motion")]
@@ -51,7 +51,7 @@ impl Dockspace {
             self.motion = MotionTracker::default();
         }
         let old_tree = std::mem::replace(&mut self.tree, new_tree);
-        self.bump_layout_version();
+        self.bump_revision(RevisionChanges::structural(&old_tree, &self.tree));
 
         for sid in pop_out_surfaces(&old_tree).map(|(sid, _, _)| sid) {
             if !self.tree.surfaces.contains_key(&sid) {

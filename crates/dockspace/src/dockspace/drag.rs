@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::Dockspace;
+use super::{Dockspace, RevisionChanges};
 use crate::error::DockError;
 #[cfg(feature = "multiview")]
 use crate::events::DockEffect;
@@ -43,10 +43,9 @@ impl Dockspace {
         Some(
             if drag.hover_state == DragHoverState::Target
                 && (drag.target.is_none()
-                    || drag
-                        .viewport
-                        .as_ref()
-                        .is_some_and(|viewport| !viewport.current(&self.config, self.version)))
+                    || drag.viewport.as_ref().is_some_and(|viewport| {
+                        !viewport.current(&self.config, self.revision.version)
+                    }))
             {
                 DragHoverState::PolicyRejected
             } else {
@@ -131,7 +130,7 @@ impl Dockspace {
             &mut drag,
             update,
             metrics,
-            self.version,
+            self.revision.version,
             #[cfg(feature = "multiview")]
             &mut self.effects,
         );
@@ -211,7 +210,7 @@ impl Dockspace {
         let timer = drag.dwell?;
         let viewport = drag.viewport.as_ref()?;
         let surface = viewport.surface;
-        (viewport.current(&self.config, self.version)
+        (viewport.current(&self.config, self.revision.version)
             && !drag.modifiers.suppress_docking
             && drag.overlay.drop_allowed
             && can_drag_source(&self.tree, &self.policy, drag.source)
@@ -273,7 +272,7 @@ impl Dockspace {
             let Some(viewport) = &drag.viewport else {
                 return !matches!(target, DragTarget::TabGap { .. });
             };
-            viewport.current(&self.config, self.version)
+            viewport.current(&self.config, self.revision.version)
                 && match target {
                     DragTarget::TabGap { tabs_node, .. } => {
                         viewport.tab_header_enabled(&self.tree, &self.policy, *tabs_node)
@@ -314,10 +313,10 @@ impl Dockspace {
                     } else {
                         index
                     };
-                    let changed = staged.reorder_tab(tabs, key, index)?;
-                    self.commit_tree(staged);
-                    if changed {
-                        self.bump_layout_version();
+                    let reordered = staged.reorder_tab(tabs, key, index)?;
+                    let changes = self.commit_structural_tree(staged);
+                    if reordered {
+                        self.bump_revision(changes);
                     }
                     return Ok(DragCommitOutcome::Docked);
                 }
@@ -359,8 +358,8 @@ impl Dockspace {
                     staged.ensure_dockable_split_child(payload, title.clone())?
                 };
                 staged.install_main_root(surface, placed, title)?;
-                self.commit_structural_edit(staged)?;
-                self.bump_layout_version();
+                let changes = self.commit_structural_edit(staged)?;
+                self.bump_revision(changes);
                 Ok(DragCommitOutcome::Docked)
             }
             DragTarget::ContainedFloat { surface, bounds } => {
@@ -369,6 +368,11 @@ impl Dockspace {
                     && let Some(index) = target.contained.iter().position(|f| f.id == floating)
                 {
                     let bounds = self.clamped_floating_bounds_for(surface, floating, bounds)?;
+                    let next_work_rect = self.last_surface_bounds.get(&surface).copied();
+                    let existing = &target.contained[index];
+                    let bounds_changed =
+                        existing.bounds != bounds || existing.work_rect != next_work_rect;
+                    let raised = index + 1 < target.contained.len();
                     let mut staged = self.committed_tree_clone();
                     let surf = staged
                         .surfaces
@@ -376,15 +380,29 @@ impl Dockspace {
                         .ok_or(DockError::UnknownSurface(surface))?;
                     let mut frame = surf.contained.remove(index);
                     frame.bounds = bounds;
-                    frame.work_rect = self.last_surface_bounds.get(&surface).copied();
+                    frame.work_rect = next_work_rect;
                     surf.contained.push(frame);
                     self.commit_tree(staged);
-                    self.events.push(DockEvent::FloatingUpdated {
-                        surface,
-                        floating,
-                        bounds,
-                    });
-                    self.bump_layout_version();
+                    if bounds_changed {
+                        self.events.push(DockEvent::FloatingUpdated {
+                            surface,
+                            floating,
+                            bounds,
+                        });
+                        self.bump_revision(
+                            RevisionChanges::GEOMETRY
+                                | RevisionChanges::DURABLE
+                                | if raised {
+                                    RevisionChanges::Z_ORDER
+                                } else {
+                                    RevisionChanges::NONE
+                                },
+                        );
+                    } else if raised {
+                        self.events
+                            .push(DockEvent::FloatingRaised { surface, floating });
+                        self.bump_revision(RevisionChanges::Z_ORDER | RevisionChanges::DURABLE);
+                    }
                     return Ok(DragCommitOutcome::Floated(floating));
                 }
                 self.float_source(source, surface, bounds, None)
@@ -450,7 +468,7 @@ impl Dockspace {
         self.tree.persistent_surface(surface)?;
         #[cfg(feature = "motion")]
         if previous.as_ref().is_none_or(|drag| {
-            drag.viewport.surface != surface || drag.viewport.version != self.version
+            drag.viewport.surface != surface || drag.viewport.version != self.revision.version
         }) {
             self.settle_surface_motion(surface);
         }
@@ -464,7 +482,7 @@ impl Dockspace {
             metrics,
             &crate::layout::FrozenLayout::default(),
         )?;
-        let viewport = DragViewport::new(&layout, &self.config, self.version);
+        let viewport = DragViewport::new(&layout, &self.config, self.revision.version);
         let mut dwell = previous
             .filter(|drag| drag.viewport == viewport)
             .and_then(|drag| drag.dwell);
@@ -504,7 +522,7 @@ impl Dockspace {
         };
         if self.policy.locked
             || !self.policy.allow_docking
-            || !drag.viewport.current(&self.config, self.version)
+            || !drag.viewport.current(&self.config, self.revision.version)
         {
             return false;
         }
@@ -545,7 +563,7 @@ impl Dockspace {
     }
 
     pub(super) fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
-        let viewport = DragViewport::new(layout, &self.config, self.version);
+        let viewport = DragViewport::new(layout, &self.config, self.revision.version);
         let (mut overlay, dwell, source) = if let Some(drag) = &self.active_drag
             && drag.viewport.as_ref() == Some(&viewport)
         {
@@ -659,13 +677,13 @@ impl Dockspace {
             Some(ZoomTarget::Node(target)) => target == node && zone != DropZone::Center,
             _ => false,
         };
-        if exit_zoom {
+        let changes = if exit_zoom {
             let moved_items = collect_source_items(&self.tree, source);
-            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?;
+            self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?
         } else {
-            self.commit_structural_edit(staged)?;
-        }
-        self.bump_layout_version();
+            self.commit_structural_edit(staged)?
+        };
+        self.bump_revision(changes);
         Ok(DragCommitOutcome::Docked)
     }
 

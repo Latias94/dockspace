@@ -19,6 +19,8 @@ mod guides;
 mod placement;
 #[path = "v08/queries.rs"]
 mod queries;
+#[path = "v09/revisions.rs"]
+mod revisions;
 
 const LTR: LayoutDirection = LayoutDirection::Ltr;
 

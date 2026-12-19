@@ -342,9 +342,13 @@ fn explicitly_hiding_a_placeholder_persists_and_emits_only_layout_changed() {
     let (mut workspace, mut keys, _) = load_without_plugins(&plugin_document());
     let inspector = keys.id_of(&ExternalKey::from(INSPECTOR_KEY)).unwrap();
     workspace.drain_events();
-    let version = workspace.version();
+    let before = workspace.revision();
+    let version = before.version;
 
     assert!(workspace.set_item_visibility(inspector, false).unwrap());
+    assert_eq!(workspace.geometry_version(), before.geometry);
+    assert_eq!(workspace.z_order_version(), before.z_order);
+    assert_eq!(workspace.durable_version(), before.durable + 1);
     assert!(!workspace.item_location(inspector).unwrap().visible);
     assert_eq!(
         workspace.drain_events(),

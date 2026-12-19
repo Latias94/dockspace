@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::Dockspace;
+use super::{Dockspace, RevisionChanges};
 use crate::error::DockError;
 use crate::events::DockEvent;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
@@ -12,6 +12,7 @@ use crate::resize::{
     ActiveResize, ActiveResizeTarget, SplitterAdjustment, SplitterRange, apply_edge_dock_resize,
     apply_junction_delta, apply_splitter_adjustment, apply_splitter_delta,
     compute_floating_resized_bounds, query_splitter_range, restore_weights_snapshot,
+    weights_changed_from_snapshot,
 };
 use crate::tree::WorkspaceTree;
 
@@ -56,14 +57,15 @@ impl Dockspace {
             metrics,
         )?;
         if conflicts {
-            self.commit_tree(staged);
-        } else if changed {
-            self.tree = staged;
+            self.cancel_resize();
         }
-        if changed {
-            self.bump_layout_version();
+        if !changed {
+            return Ok(false);
         }
-        Ok(changed)
+        self.tree = staged;
+        self.discard_drop_target(surface);
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
+        Ok(true)
     }
 
     /// Queries the feasible `[min, max]` normalized range for `splitter`.
@@ -221,6 +223,9 @@ impl Dockspace {
     }
 
     /// Starts moving a contained floating frame by its title bar.
+    /// A background frame is raised immediately, emitting [`DockEvent::FloatingRaised`] and
+    /// advancing version, Z-order and durable counters. Geometry advances only when new bounds
+    /// are committed. Cancelling the gesture keeps the raise.
     pub fn begin_floating_move(
         &mut self,
         surface: SurfaceId,
@@ -237,7 +242,7 @@ impl Dockspace {
         let initial_displayed_bounds =
             self.displayed_floating_bounds_for(surface, floating, initial_bounds)?;
         self.cancel_all_gestures();
-        let _ = self.bring_floating_to_front(surface, floating);
+        self.bring_floating_to_front(surface, floating)?;
         self.active_resize = Some(ActiveResize::FloatingMove {
             surface,
             floating,
@@ -249,6 +254,9 @@ impl Dockspace {
     }
 
     /// Starts resizing a contained floating frame by one of its 8 edges/corners.
+    /// A background frame is raised immediately, emitting [`DockEvent::FloatingRaised`] and
+    /// advancing version, Z-order and durable counters. Geometry advances only when new bounds
+    /// are committed. Cancelling the gesture keeps the raise.
     pub fn begin_floating_resize(
         &mut self,
         surface: SurfaceId,
@@ -266,7 +274,7 @@ impl Dockspace {
         let initial_displayed_bounds =
             self.displayed_floating_bounds_for(surface, floating, initial_bounds)?;
         self.cancel_all_gestures();
-        let _ = self.bring_floating_to_front(surface, floating);
+        self.bring_floating_to_front(surface, floating)?;
         self.active_resize = Some(ActiveResize::FloatingResize {
             surface,
             floating,
@@ -287,6 +295,22 @@ impl Dockspace {
         let Some(mut active) = self.active_resize.take() else {
             return Err(DockError::GestureConflict("no active resize session"));
         };
+        let surface = active.surface();
+        // Returning to the origin restores the old weights before applying a zero delta.
+        // The delta alone then reports no movement, even though the preview moved.
+        let restored_preview = self
+            .external_drag
+            .as_ref()
+            .is_some_and(|drag| drag.viewport.surface == surface)
+            && match &active {
+                ActiveResize::Splitter {
+                    initial_weights, ..
+                }
+                | ActiveResize::Junction {
+                    initial_weights, ..
+                } => weights_changed_from_snapshot(&self.tree, initial_weights),
+                _ => false,
+            };
         let result = match &mut active {
             ActiveResize::Splitter {
                 surface,
@@ -449,6 +473,9 @@ impl Dockspace {
             }
         };
         self.active_resize = Some(active);
+        if restored_preview || matches!(result, Ok(true)) {
+            self.discard_drop_target(surface);
+        }
         result
     }
 
@@ -457,8 +484,10 @@ impl Dockspace {
         let Some(active) = self.active_resize.take() else {
             return Ok(false);
         };
+        let surface = active.surface();
+        self.discard_drop_target(surface);
         #[cfg(feature = "motion")]
-        self.settle_surface_motion(active.surface());
+        self.settle_surface_motion(surface);
         match active {
             ActiveResize::EdgeDock {
                 surface,
@@ -480,7 +509,6 @@ impl Dockspace {
                         open: now_open,
                     });
                 }
-                self.bump_layout_version();
             }
             ActiveResize::FloatingMove {
                 surface,
@@ -506,21 +534,31 @@ impl Dockspace {
                     floating,
                     bounds,
                 });
-                self.bump_layout_version();
             }
-            ActiveResize::Splitter { .. } | ActiveResize::Junction { .. } => {
-                self.bump_layout_version();
+            ActiveResize::Splitter {
+                initial_weights, ..
+            }
+            | ActiveResize::Junction {
+                initial_weights, ..
+            } => {
+                if !weights_changed_from_snapshot(&self.tree, &initial_weights) {
+                    return Ok(true);
+                }
             }
         }
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
         Ok(true)
     }
 
-    /// Cancels the active resize/move gesture and restores exact pre-gesture geometry/weights.
+    /// Restores pre-gesture bounds, weights and edge dock state. A floating raise committed
+    /// at gesture start remains in effect, including its Z-order, durable and version increments.
+    /// Cancellation leaves the geometry counter unchanged.
     pub fn cancel_resize(&mut self) -> bool {
         let Some(active) = self.active_resize.take() else {
             return false;
         };
         active.restore(&mut self.tree);
+        self.discard_drop_target(active.surface());
         #[cfg(feature = "motion")]
         self.settle_surface_motion(active.surface());
         true

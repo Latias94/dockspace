@@ -185,6 +185,7 @@ impl Workbench {
                 ws.set_desktop_drag_sampler(|_, _| None);
             }
         });
+        // FloatingRaised is followed by LayoutChanged, which already refreshes the workbench.
         let close_updates = cx.subscribe(&workspace, |_, _, event: &DockEvent, cx| {
             if matches!(
                 event,

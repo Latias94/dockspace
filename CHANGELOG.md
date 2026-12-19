@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Separated floating Z-order raises from geometry updates (`dockspace`)**:
+  - Added `DockEvent::FloatingRaised { surface, floating }` for pure Z-order raises (`Dockspace::bring_floating_to_front` and in-place `ContainedFloat` drag raises with unchanged bounds), reserving `DockEvent::FloatingUpdated { surface, floating, bounds }` strictly for floating creation, movement, resize, or `work_rect` changes.
+
+### Added
+
+- **Fine-grained `WorkspaceRevision` counters (`dockspace`)**:
+  - Added `WorkspaceRevision { version, geometry, z_order, durable }` (`#[non_exhaustive]`) and `Dockspace::{revision, geometry_version, z_order_version, durable_version}` so hosts can independently track:
+    - `geometry`: layout/topology/selection/zoom/bounds mutations (unchanged on pure `bring_floating_to_front`, preventing background-float title button first-click rejection when guarding clicks against stale geometry);
+    - `z_order`: contained floating frame stacking order and membership changes;
+    - `durable`: persisted `to_layout()` / `save_document()` changes (includes `record_viewport_placement` / `record_viewport_bounds` and floating Z-order raises; excludes transient `zoom` / `unzoom` and identical structural resets/re-installs).
+
+### Changed & Fixed
+
+- **Core (`dockspace`)**:
+  - Switched single-surface mutations (`bring_floating_to_front`, `set_floating_bounds`, `activate_item`, `adjust_splitter`, and `commit_resize`) to revalidated revision updates so edits on one surface no longer invalidate active internal or external drag targets on unrelated surfaces.
+  - Added exact stored-weight net-change checks across `commit_resize` (`Splitter` / `Junction`) and all discrete `SplitterAdjustment` variants (`Delta`, `Minimum`, `Maximum`, `Equalize`, `Preferred`), eliminating spurious revision bumps on zero-net drags, repeated limit adjustments, or conflicting `Equalize` on small positive weights.
+  - Added idempotent no-op guards to `set_floating_bounds`, `set_edge_dock_size`, `set_edge_dock_open` (comparing committed `started_open` rather than resize previews), `rebase_floating_bounds` (preserving drop targets/dwell on pure no-ops), and same-position `ContainedFloat` drops.
+  - Invalidated stale same-surface external drag targets on resize preview updates, cancellations, and commits; detected MRU active-tab switches when explicitly hiding placeholder-hidden tabs; coordinated `activate_item` with conflicting active `EdgeDock` resizes; and fixed hidden large-weight sibling scaling in multi-arm junction drags.
+- **Adapters (`egui_dockspace`, `gpui_dockspace`, `gpui_kit_dockspace`)**:
+  - Made `egui_dockspace` floating-raise tab-bar reuse order-independent by `NodeId` while still re-measuring when stateful `PaneViewer::sizing()` changes mid-frame.
+  - Updated `gpui_dockspace` to avoid unnecessary title/cache refreshes on pure `FloatingRaised` while refreshing derived pop-out window titles directly on panel notifications, registration changes, label edits, and full `Dockspace` replacements.
+
 ## [0.8.0] - 2026-12-18
 
 Major lockstep **Chrome Geometry, Core Query & Multiview Placement Unification** release across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`), eliminating duplicated pure-math geometry and adapter workarounds while upgrading OS and desktop dependencies (`windows-sys 0.101`, `x11rb 0.14`, `egui` / `eframe 0.38.1`, `serde_json 1.0.157`).
