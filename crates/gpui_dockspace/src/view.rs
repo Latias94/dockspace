@@ -5,16 +5,18 @@ use gpui::{
 };
 
 use crate::element::DockspaceElement;
-use crate::multiview_bridge::Stamp;
+use crate::multiview_bridge::{Stamp, WindowSession};
 use crate::{DockHint, DockWorkspace, SurfaceInstanceId};
 
 /// A mountable GPUI view for the primary surface or a workspace-managed pop-out.
 pub struct DockSurfaceView {
     workspace: Entity<DockWorkspace>,
     stamp: Option<Stamp>,
+    primary: bool,
     focus: FocusHandle,
     _observation: Subscription,
-    window_observers: Option<(WindowId, Vec<Subscription>)>,
+    focus_restore: Option<Subscription>,
+    window_observers: Option<(WindowId, WindowSession, Vec<Subscription>)>,
 }
 
 impl DockSurfaceView {
@@ -22,7 +24,7 @@ impl DockSurfaceView {
     pub fn new(workspace: Entity<DockWorkspace>, cx: &mut Context<Self>) -> Self {
         let ws = workspace.read(cx);
         let stamp = ws.stamp_for(ws.dockspace().primary_surface());
-        Self::build(workspace, stamp, cx)
+        Self::build(workspace, stamp, true, cx)
     }
 
     pub(crate) fn for_instance(
@@ -30,20 +32,23 @@ impl DockSurfaceView {
         stamp: Stamp,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(workspace, Some(stamp), cx)
+        Self::build(workspace, Some(stamp), false, cx)
     }
 
     fn build(
         workspace: Entity<DockWorkspace>,
         stamp: Option<Stamp>,
+        primary: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let observation = cx.observe(&workspace, |_, _, cx| cx.notify());
         Self {
             workspace,
             stamp,
+            primary,
             focus: cx.focus_handle().tab_stop(false),
             _observation: observation,
+            focus_restore: None,
             window_observers: None,
         }
     }
@@ -53,12 +58,14 @@ impl DockSurfaceView {
         &self.workspace
     }
 
-    /// Returns the logical surface this view was created to host.
+    /// Returns the logical surface currently hosted by this view.
     pub fn surface(&self, cx: &App) -> SurfaceId {
-        self.stamp.map_or_else(
-            || self.workspace.read(cx).dockspace().primary_surface(),
-            |stamp| stamp.surface,
-        )
+        if !self.primary
+            && let Some(stamp) = self.stamp
+        {
+            return stamp.surface;
+        }
+        self.workspace.read(cx).dockspace().primary_surface()
     }
 
     /// Returns the reservation carried by this view, including during its first frame.
@@ -69,6 +76,10 @@ impl DockSurfaceView {
 
 impl Render for DockSurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        if self.primary {
+            self.stamp = ws.stamp_for(ws.dockspace().primary_surface());
+        }
         let Some(stamp) = self.stamp else {
             return div().size_full();
         };
@@ -76,8 +87,9 @@ impl Render for DockSurfaceView {
         if self
             .window_observers
             .as_ref()
-            .is_none_or(|(previous, _)| *previous != id)
+            .is_none_or(|(previous, session, _)| *previous != id || !session.current(ws))
         {
+            let session = ws.window_session(stamp);
             if !self
                 .workspace
                 .update(cx, |ws, cx| ws.register_window(stamp, window, cx))
@@ -85,13 +97,16 @@ impl Render for DockSurfaceView {
                 return div().size_full();
             }
             let activation = cx.observe_window_activation(window, move |this, window, cx| {
-                if !window.is_window_active() {
+                if !window.is_window_active() && session.matches(this.workspace.read(cx), window) {
                     this.workspace
                         .update(cx, |ws, cx| ws.lost_capture(stamp, cx));
                 }
             });
             let visibility =
                 cx.observe_window_visibility(window, move |this, visibility, window, cx| {
+                    if !session.matches(this.workspace.read(cx), window) {
+                        return;
+                    }
                     if !visibility.is_visible() {
                         this.workspace
                             .update(cx, |ws, cx| ws.lost_capture(stamp, cx));
@@ -100,26 +115,38 @@ impl Render for DockSurfaceView {
                         .update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
                 });
             let bounds = cx.observe_window_bounds(window, move |this, window, cx| {
-                this.workspace
-                    .update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
+                if session.matches(this.workspace.read(cx), window) {
+                    this.workspace
+                        .update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
+                }
             });
             let focus = cx.on_focus_out(&self.focus, window, move |this, _, _, cx| {
                 this.workspace.update(cx, |ws, cx| {
-                    if ws.menu.as_ref().is_some_and(|menu| menu.stamp == stamp) {
+                    if session.current(ws)
+                        && ws.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
+                    {
                         ws.clear_menu(cx);
                     }
                 });
             });
-            let restore_focus = cx.on_focus_lost(window, |this, window, cx| {
-                if window
-                    .focused(cx)
-                    .is_some_and(|focus| !focus.is_rendered(window))
-                    && let Some(target) = window.focus_lost_restore_target(cx)
-                    && this.focus.contains(&target, window)
-                {
-                    target.focus(window, cx);
-                }
-            });
+            // GPUI activates a new focus-lost listener after drawing. Keep the physical
+            // window's listener alive through the first frame of a replacement document.
+            if self
+                .window_observers
+                .as_ref()
+                .is_none_or(|(previous, _, _)| *previous != id)
+            {
+                self.focus_restore = Some(cx.on_focus_lost(window, |this, window, cx| {
+                    if window
+                        .focused(cx)
+                        .is_some_and(|focus| !focus.is_rendered(window))
+                        && let Some(target) = window.focus_lost_restore_target(cx)
+                        && this.focus.contains(&target, window)
+                    {
+                        target.focus(window, cx);
+                    }
+                }));
+            }
             #[cfg(feature = "native-multiview")]
             let appearance = Some(cx.observe_window_appearance(window, |this, window, cx| {
                 crate::multiview_bridge::sync_dark_titlebar(
@@ -131,7 +158,8 @@ impl Render for DockSurfaceView {
             let appearance = None;
             self.window_observers = Some((
                 id,
-                [activation, visibility, bounds, focus, restore_focus]
+                session,
+                [activation, visibility, bounds, focus]
                     .into_iter()
                     .chain(appearance)
                     .collect(),

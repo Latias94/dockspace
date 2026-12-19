@@ -38,9 +38,12 @@ impl DockWorkspace {
             if self.close_handler.is_some() {
                 for plan in self.pending_close_plans() {
                     let weak = cx.weak_entity();
+                    let session = self.window_session(stamp);
                     let request_id = plan.request_id;
                     window.defer(cx, move |window, cx| {
-                        if let Some(workspace) = weak.upgrade() {
+                        if let Some(workspace) = weak.upgrade()
+                            && session.matches(workspace.read(cx), window)
+                        {
                             Self::notify_close_plan(&workspace, request_id, window, cx);
                         }
                     });
@@ -71,7 +74,7 @@ impl DockWorkspace {
                 });
                 self.flush_effects(cx);
                 for plan in new_plans {
-                    Self::dispatch_close_plan(plan, window, cx);
+                    self.dispatch_close_plan(plan, window, cx);
                 }
                 false
             }
@@ -88,7 +91,16 @@ impl DockWorkspace {
         }
     }
 
-    pub(crate) fn dispatch_close_plan(plan: ClosePlan, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn dispatch_close_plan(
+        &self,
+        plan: ClosePlan,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(stamp) = self.window_stamp(window) else {
+            return;
+        };
+        let session = self.window_session(stamp);
         let weak = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let Some(workspace) = weak.upgrade() else {
@@ -96,6 +108,9 @@ impl DockWorkspace {
             };
             let first_live = {
                 let ws = workspace.read(cx);
+                if !session.matches(ws, window) {
+                    return;
+                }
                 let first = plan
                     .pending_items
                     .iter()
@@ -139,7 +154,9 @@ impl DockWorkspace {
                     ws.resolve_close_approvals(plan.request_id, plan.scope, approved, cx);
                 });
             }
-            Self::notify_close_plan(&workspace, plan.request_id, window, cx);
+            if session.matches(workspace.read(cx), window) {
+                Self::notify_close_plan(&workspace, plan.request_id, window, cx);
+            }
         });
     }
 
@@ -231,12 +248,14 @@ impl DockWorkspace {
         // Panel hooks may approve synchronously while the platform close callback is still
         // on the stack. Resume on the next foreground turn, outside both window borrows.
         let weak = cx.weak_entity();
+        let session = self.window_session(stamp);
         cx.spawn(async move |_, cx| {
             cx.update(move |cx| {
                 cx.defer(move |cx| {
                     if weak.upgrade().is_some_and(|workspace| {
                         let ws = workspace.read(cx);
-                        ws.windows.get(stamp).and_then(|slot| slot.handle) == Some(handle)
+                        session.current(ws)
+                            && ws.windows.get(stamp).and_then(|slot| slot.handle) == Some(handle)
                             && ws.core.surfaces() == [stamp.surface]
                             && ws.core.all_items().is_empty()
                     }) {

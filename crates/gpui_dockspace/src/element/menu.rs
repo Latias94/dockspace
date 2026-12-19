@@ -499,8 +499,17 @@ impl Row {
         } else if let Command::Dock(action) = self.command {
             workspace.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
         } else if let Some(item) = self.custom {
+            let session = workspace.read(cx).window_session(stamp);
+            let weak = workspace.downgrade();
             workspace.update(cx, |ws, cx| ws.dismiss_menu(window, cx));
-            window.defer(cx, move |window, cx| (item.callback)(window, cx));
+            window.defer(cx, move |window, cx| {
+                if weak
+                    .upgrade()
+                    .is_some_and(|ws| session.matches(ws.read(cx), window))
+                {
+                    (item.callback)(window, cx);
+                }
+            });
         }
     }
 }
@@ -526,8 +535,16 @@ impl DockWorkspace {
             && let Some(handle) = slot.handle
         {
             let fallback = slot.frame.as_ref().map(|frame| frame.focus.clone());
+            let session = self.window_session(menu.stamp);
+            let weak = cx.weak_entity();
             cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| menu.restore_focus(fallback, window, cx));
+                if weak
+                    .upgrade()
+                    .is_some_and(|ws| session.current(ws.read(cx)))
+                {
+                    let _ =
+                        handle.update(cx, |_, window, cx| menu.restore_focus(fallback, window, cx));
+                }
             });
         }
         cx.notify();
