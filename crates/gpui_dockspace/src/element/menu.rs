@@ -14,7 +14,7 @@ use gpui::{
 use super::{
     Action, FrameGeometry, Painter, bounds_at, floating_controls, floating_panel, tab_title,
 };
-use crate::multiview_bridge::Stamp;
+use crate::multiview_bridge::{Stamp, WindowSession};
 use crate::{DockIcon, DockWorkspace, PanelMenuItem};
 
 const ROW_HEIGHT: f64 = 28.0;
@@ -47,7 +47,7 @@ impl MenuKind {
 
 #[derive(Clone)]
 pub(crate) struct Menu {
-    pub(crate) stamp: Stamp,
+    pub(crate) session: WindowSession,
     pub(super) scroll: f64,
     reveal_selected: bool,
     kind: MenuKind,
@@ -59,7 +59,7 @@ pub(crate) struct Menu {
 
 impl Menu {
     pub(super) fn open(
-        stamp: Stamp,
+        session: WindowSession,
         kind: MenuKind,
         anchor: LogicalRect,
         window: &mut Window,
@@ -69,7 +69,7 @@ impl Menu {
         let focus = cx.focus_handle().tab_stop(false);
         focus.focus(window, cx);
         Self {
-            stamp,
+            session,
             kind,
             anchor,
             scroll: 0.0,
@@ -81,7 +81,7 @@ impl Menu {
     }
 
     pub(super) fn matches(&self, stamp: Stamp, kind: MenuKind) -> bool {
-        self.stamp == stamp && self.kind == kind
+        self.session.stamp == stamp && self.kind == kind
     }
 
     pub(crate) fn is_focused(&self, window: &Window) -> bool {
@@ -126,7 +126,7 @@ impl Menu {
     }
 
     fn rows(&self, ws: &DockWorkspace, cx: &App) -> Vec<Row> {
-        let surface = self.stamp.surface;
+        let surface = self.session.stamp.surface;
         let node = match self.kind {
             MenuKind::Tabs(node) | MenuKind::Context(node, _) | MenuKind::Actions(node, _) => node,
             MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => {
@@ -382,10 +382,11 @@ impl Menu {
     ) {
         let ws = workspace.read(cx);
         let current = ws.menu.as_ref().filter(|menu| {
-            menu.focus == self.focus
+            self.session.matches(ws, window)
+                && menu.focus == self.focus
                 && menu.is_focused(window)
                 && ws
-                    .frame(self.stamp)
+                    .frame(self.session.stamp)
                     .is_some_and(|frame| menu.anchor(frame).is_some())
         });
         if let Some(row) = current
@@ -393,7 +394,7 @@ impl Menu {
             .flat_map(|menu| menu.rows(ws, cx))
             .find(|row| row.enabled && &row.command == command)
         {
-            row.execute(self.stamp, workspace, close, window, cx);
+            row.execute(self.session, workspace, close, window, cx);
         }
     }
 }
@@ -486,7 +487,7 @@ impl Row {
 
     fn execute(
         self,
-        stamp: Stamp,
+        session: WindowSession,
         workspace: &Entity<DockWorkspace>,
         close: bool,
         window: &mut Window,
@@ -494,12 +495,13 @@ impl Row {
     ) {
         if close {
             if let Some(scope) = self.close {
-                workspace.update(cx, |ws, cx| Action::Close(scope).run(stamp, ws, window, cx));
+                workspace.update(cx, |ws, cx| {
+                    Action::Close(scope).run(session, ws, window, cx);
+                });
             }
         } else if let Command::Dock(action) = self.command {
-            workspace.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
+            workspace.update(cx, |ws, cx| action.run(session, ws, window, cx));
         } else if let Some(item) = self.custom {
-            let session = workspace.read(cx).window_session(stamp);
             let weak = workspace.downgrade();
             workspace.update(cx, |ws, cx| ws.dismiss_menu(window, cx));
             window.defer(cx, move |window, cx| {
@@ -517,7 +519,7 @@ impl Row {
 impl DockWorkspace {
     pub(crate) fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(stamp) = self.window_stamp(window)
-            && let Some(menu) = self.menu.take_if(|menu| menu.stamp == stamp)
+            && let Some(menu) = self.menu.take_if(|menu| menu.session.stamp == stamp)
         {
             let fallback = self
                 .mounted_frame(stamp, window)
@@ -531,11 +533,11 @@ impl DockWorkspace {
 
     pub(crate) fn clear_menu(&mut self, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.take() else { return };
-        if let Some(slot) = self.windows.get(menu.stamp)
+        if let Some(slot) = self.windows.get(menu.session.stamp)
             && let Some(handle) = slot.handle
         {
             let fallback = slot.frame.as_ref().map(|frame| frame.focus.clone());
-            let session = self.window_session(menu.stamp);
+            let session = menu.session;
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 if weak
@@ -578,7 +580,11 @@ pub(crate) fn intercept_menu_key(
         workspace.update(cx, DockWorkspace::cancel_active_gestures);
         true
     } else {
-        let Some(mut menu) = ws.menu.clone().filter(|menu| menu.stamp == stamp) else {
+        let Some(mut menu) = ws
+            .menu
+            .clone()
+            .filter(|menu| menu.session.matches(ws, window))
+        else {
             return false;
         };
         if !menu.is_focused(window) {
@@ -609,7 +615,7 @@ pub(crate) fn intercept_menu_key(
             if let Some(row) = current.and_then(|index| rows.into_iter().nth(index))
                 && row.enabled
             {
-                row.execute(stamp, workspace, false, window, cx);
+                row.execute(menu.session, workspace, false, window, cx);
             }
             return true;
         }

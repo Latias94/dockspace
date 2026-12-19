@@ -4,7 +4,7 @@ use dockspace::{
 };
 use gpui::{AnyWindowHandle, App, Context, Entity, Window};
 
-use super::{DockWorkspace, Stamp};
+use super::{DockWorkspace, Stamp, WindowSession};
 
 pub(super) struct PrimaryClose {
     stamp: Stamp,
@@ -97,67 +97,88 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(stamp) = self.window_stamp(window) else {
-            return;
-        };
-        let session = self.window_session(stamp);
+        let origin = self
+            .window_stamp(window)
+            .map(|stamp| self.window_session(stamp));
+        let document = (self.host_session, self.core.instance_id());
         let weak = cx.weak_entity();
-        window.defer(cx, move |window, cx| {
+        cx.defer(move |cx| {
             let Some(workspace) = weak.upgrade() else {
                 return;
             };
-            let first_live = {
+            let ws = workspace.read(cx);
+            if (ws.host_session, ws.core.instance_id()) != document {
+                return;
+            }
+            let Some(first) = plan
+                .pending_items
+                .iter()
+                .find(|approval| ws.is_close_token_pending(approval.token))
+            else {
+                return;
+            };
+            let token = first.token;
+            let destination = origin.filter(|session| session.current(ws)).or_else(|| {
+                let surface = ws.core.item_location(first.item)?.surface;
+                let session = ws.window_session(ws.stamp_for(surface)?);
+                session.current(ws).then_some(session)
+            });
+            if let Some(session) = destination
+                && let Some(handle) = ws.surface_window_handle(session.stamp.surface)
+                && ws.can_close_plan(plan.scope, cx)
+                && handle
+                    .update(cx, |_, window, cx| {
+                        if !session.matches(workspace.read(cx), window) {
+                            return false;
+                        }
+                        Self::deliver_close_plan(&workspace, session, plan, window, cx);
+                        true
+                    })
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            workspace.update(cx, |ws, cx| {
+                ws.resolve_close(token, CloseDecision::Veto, cx);
+            });
+        });
+    }
+
+    fn deliver_close_plan(
+        workspace: &Entity<Self>,
+        session: WindowSession,
+        plan: ClosePlan,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut approved = Vec::new();
+        for approval in plan.pending_items {
+            let panel = {
                 let ws = workspace.read(cx);
-                if !session.matches(ws, window) {
+                if !ws.is_close_token_pending(approval.token) {
+                    continue;
+                }
+                ws.panel(approval.item)
+            };
+            match panel.and_then(|panel| panel.on_close_request(approval.token, window, cx)) {
+                Some(CloseDecision::Approve) => approved.push(approval.token),
+                Some(CloseDecision::Veto) => {
+                    workspace.update(cx, |ws, cx| {
+                        ws.resolve_close(approval.token, CloseDecision::Veto, cx);
+                    });
                     return;
                 }
-                let first = plan
-                    .pending_items
-                    .iter()
-                    .find(|approval| ws.is_close_token_pending(approval.token))
-                    .map(|approval| approval.token);
-                let allowed = first.is_some() && ws.can_close_plan(plan.scope, cx);
-                (first, allowed)
-            };
-            let Some(first_token) = first_live.0 else {
-                return;
-            };
-            if !first_live.1 {
-                workspace.update(cx, |ws, cx| {
-                    ws.resolve_close(first_token, CloseDecision::Veto, cx);
-                });
-                return;
+                None => {}
             }
-
-            let mut approved = Vec::new();
-            for approval in plan.pending_items {
-                let panel = {
-                    let ws = workspace.read(cx);
-                    if !ws.is_close_token_pending(approval.token) {
-                        continue;
-                    }
-                    ws.panel(approval.item)
-                };
-                match panel.and_then(|panel| panel.on_close_request(approval.token, window, cx)) {
-                    Some(CloseDecision::Approve) => approved.push(approval.token),
-                    Some(CloseDecision::Veto) => {
-                        workspace.update(cx, |ws, cx| {
-                            ws.resolve_close(approval.token, CloseDecision::Veto, cx);
-                        });
-                        return;
-                    }
-                    None => {}
-                }
-            }
-            if !approved.is_empty() {
-                workspace.update(cx, |ws, cx| {
-                    ws.resolve_close_approvals(plan.request_id, plan.scope, approved, cx);
-                });
-            }
-            if session.matches(workspace.read(cx), window) {
-                Self::notify_close_plan(&workspace, plan.request_id, window, cx);
-            }
-        });
+        }
+        if !approved.is_empty() {
+            workspace.update(cx, |ws, cx| {
+                ws.resolve_close_approvals(plan.request_id, plan.scope, approved, cx);
+            });
+        }
+        if session.matches(workspace.read(cx), window) {
+            Self::notify_close_plan(workspace, plan.request_id, window, cx);
+        }
     }
 
     fn is_close_token_pending(&self, token: CloseToken) -> bool {
