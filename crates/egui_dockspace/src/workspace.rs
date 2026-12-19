@@ -18,7 +18,9 @@ use self::menus::{OverflowMenuState, TabContextMenuState};
 use self::render_tree::DividerHover;
 use self::surface::{SurfaceMount, ViewportPass};
 use self::tab_bar::{TabClick, TabClickTarget, TabPress};
-use self::viewports::{PendingPopOutPlacement, ProvisionalViewportState, embedded_window_layer};
+use self::viewports::{
+    HostedPopOut, PendingPopOutPlacement, ProvisionalViewportState, embedded_window_layer,
+};
 use crate::multiview::{
     InitialPopOutPlacement, PopOutCloseBehavior, invalidate_monitor_cache, surface_viewport_id_for,
 };
@@ -29,7 +31,7 @@ use crate::style::{EguiDockStyle, ResolvedMetrics};
 use dockspace::{
     DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy, Dockspace, ItemId,
     LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId, SurfaceId, SurfaceKind, SurfaceLayout,
-    TabKey,
+    TabKey, WorkspaceInstanceId,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -56,6 +58,9 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// multi-viewport OS windows.
 pub struct EguiDockWorkspace {
     dockspace: Dockspace,
+    bound_core: (WorkspaceInstanceId, u64),
+    bound_primary: SurfaceId,
+    host_session: u64,
     instance_id: u64,
     id_salt: Option<Id>,
     style_source: StyleSource,
@@ -85,6 +90,8 @@ pub struct EguiDockWorkspace {
     initial_pop_out_placements: BTreeMap<SurfaceId, InitialPopOutPlacement>,
     pending_placement_updates: BTreeMap<SurfaceId, PendingPopOutPlacement>,
     pop_out_titles: BTreeMap<SurfaceId, String>,
+    hosted_pop_outs: BTreeMap<SurfaceId, HostedPopOut>,
+    hosted_provisional: Option<SurfaceId>,
     provisional: Option<ProvisionalViewportState>,
     gesture: Gesture,
     pending_cross_viewport_drop: Option<CrossViewportDrop>,
@@ -108,6 +115,9 @@ impl EguiDockWorkspace {
         let mut dockspace = Dockspace::from_layout(layout, policy)?;
         dockspace.emit_open_pop_out_effects();
         Ok(Self {
+            bound_core: (dockspace.instance_id(), dockspace.reset_generation()),
+            bound_primary: dockspace.primary_surface(),
+            host_session: 0,
             dockspace,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             id_salt: None,
@@ -138,6 +148,8 @@ impl EguiDockWorkspace {
             initial_pop_out_placements: BTreeMap::new(),
             pending_placement_updates: BTreeMap::new(),
             pop_out_titles: BTreeMap::new(),
+            hosted_pop_outs: BTreeMap::new(),
+            hosted_provisional: None,
             provisional: None,
             gesture: Gesture::Idle,
             pending_cross_viewport_drop: None,
@@ -172,15 +184,32 @@ impl EguiDockWorkspace {
     /// Returns the viewport ID for a workspace-owned surface, or its mounted ID in a custom host.
     #[must_use]
     pub fn viewport_id(&self, surface: SurfaceId) -> ViewportId {
-        if let Some(viewport) = self
-            .surface_mounts
-            .get(&surface)
-            .and_then(|mount| mount.viewport)
+        let primary = self.dockspace.primary_surface();
+        // A raw replacement can precede the next mutable host call. Follow the primary
+        // mount by role, even when the old primary is now a child (or vice versa).
+        let mounted = |sid| {
+            self.surface_mounts
+                .get(&sid)
+                .and_then(|mount| mount.viewport)
+        };
+        if surface == primary {
+            return mounted(self.bound_primary).unwrap_or(ViewportId::ROOT);
+        }
+        let current = self.core_is_current();
+        if let Some(viewport) = mounted(surface)
+            && (current || self.surviving_pop_out(surface))
         {
             return viewport;
         }
-        let primary = self.dockspace.primary_surface();
         let id = surface_viewport_id_for(self.instance_id, surface, primary);
+        if current
+            && self
+                .provisional
+                .as_ref()
+                .is_some_and(|prov| prov.surface == surface)
+        {
+            return ViewportId::from_hash_of((id, self.id_salt, "provisional", self.host_session));
+        }
         match self.id_salt {
             Some(salt) if surface != primary => ViewportId::from_hash_of((id, salt)),
             _ => id,
@@ -188,7 +217,13 @@ impl EguiDockWorkspace {
     }
 
     fn widget_id(&self, salt: impl Hash + std::fmt::Debug) -> Id {
-        Id::unique(("dockspace_workspace", self.instance_id, self.id_salt, salt))
+        Id::unique((
+            "dockspace_workspace",
+            self.instance_id,
+            self.host_session,
+            self.id_salt,
+            salt,
+        ))
     }
 
     /// Borrows the underlying renderer-neutral [`Dockspace`] controller.
@@ -199,7 +234,22 @@ impl EguiDockWorkspace {
 
     /// Mutably borrows the underlying [`Dockspace`] controller.
     pub fn dockspace_mut(&mut self) -> &mut Dockspace {
+        self.reconcile_core_identity();
         &mut self.dockspace
+    }
+
+    /// Replaces the controller and reconciles the mounted windows and interaction state.
+    ///
+    /// Returns [`DockError::InvalidLayout`] if the primary surface ID differs.
+    pub fn replace_dockspace(&mut self, dockspace: Dockspace) -> Result<(), DockError> {
+        if dockspace.primary_surface() != self.dockspace.primary_surface() {
+            return Err(DockError::InvalidLayout(
+                "primary surface id does not match workspace main surface",
+            ));
+        }
+        self.dockspace = dockspace;
+        self.rebind_core();
+        Ok(())
     }
 
     /// Installs an explicit custom [`EguiDockStyle`] overriding automatic `egui::Visuals` adaptation.
@@ -247,8 +297,9 @@ impl EguiDockWorkspace {
 
     /// Returns whether a workspace gesture is armed or in progress, including external drags.
     #[must_use]
-    pub const fn has_active_gesture(&self) -> bool {
-        !matches!(self.gesture, Gesture::Idle) || self.dockspace.has_active_gesture()
+    pub fn has_active_gesture(&self) -> bool {
+        (self.core_is_current() && !matches!(self.gesture, Gesture::Idle))
+            || self.dockspace.has_active_gesture()
     }
 
     /// Configures the cascade when the host confirms closing the primary viewport.
@@ -283,19 +334,23 @@ impl EguiDockWorkspace {
     /// Returns the most recently solved [`SurfaceLayout`] for `surface`.
     #[must_use]
     pub fn last_layout(&self, surface: SurfaceId) -> Option<&SurfaceLayout> {
-        self.last_layouts.get(&surface)
+        self.last_layouts
+            .get(&surface)
+            .filter(|_| self.core_is_current())
     }
 
     /// Returns the most recently solved [`SolvedTabStrip`] for `(surface, tabs_node)`.
     #[must_use]
     pub fn last_tab_strip(&self, surface: SurfaceId, tabs_node: NodeId) -> Option<&SolvedTabStrip> {
-        self.last_tab_strips.get(&(surface, tabs_node))
+        self.last_tab_strips
+            .get(&(surface, tabs_node))
+            .filter(|_| self.core_is_current())
     }
 
     /// Returns whether the most recently rendered host and platform support native tear-off.
     #[must_use]
-    pub const fn supports_live_tear_off(&self) -> bool {
-        self.native_tear_off_available
+    pub fn supports_live_tear_off(&self) -> bool {
+        self.core_is_current() && self.native_tear_off_available
     }
 
     /// Replaces desktop cursor sampling (useful for deterministic headless cross-window tests).
@@ -324,8 +379,9 @@ impl EguiDockWorkspace {
         keys: &mut ItemKeyMap,
         is_known: impl FnMut(&ExternalKey) -> bool,
     ) -> Result<RestoreReport, DockError> {
+        self.reconcile_core_identity();
         let report = self.dockspace.load_document(document, keys, is_known)?;
-        self.reset_interaction();
+        self.drain_core_outputs();
         Ok(report)
     }
 
@@ -338,21 +394,49 @@ impl EguiDockWorkspace {
         unknown_policy: UnknownKeyPolicy,
         is_known: impl FnMut(&ExternalKey) -> bool,
     ) -> Result<RestoreReport, DockError> {
+        self.reconcile_core_identity();
         let report =
             self.dockspace
                 .load_document_with_policy(document, keys, unknown_policy, is_known)?;
-        self.reset_interaction();
+        self.drain_core_outputs();
         Ok(report)
     }
 
     /// Resets the workspace layout atomically.
     pub fn reset_layout(&mut self, layout: DockLayout) -> Result<(), DockError> {
+        self.reconcile_core_identity();
         self.dockspace.reset_layout(layout)?;
-        self.reset_interaction();
+        self.drain_core_outputs();
         Ok(())
     }
 
-    fn reset_interaction(&mut self) {
+    fn core_is_current(&self) -> bool {
+        self.bound_core
+            == (
+                self.dockspace.instance_id(),
+                self.dockspace.reset_generation(),
+            )
+    }
+
+    fn reconcile_core_identity(&mut self) {
+        if !self.core_is_current() {
+            self.rebind_core();
+        }
+    }
+
+    fn rebind_core(&mut self) {
+        self.host_session = self
+            .host_session
+            .checked_add(1)
+            .expect("host session exhausted");
+        if self.bound_core.0 != self.dockspace.instance_id() {
+            self.drained_events.clear();
+        }
+        self.bound_core = (
+            self.dockspace.instance_id(),
+            self.dockspace.reset_generation(),
+        );
+        self.dockspace.cancel_all_gestures();
         self.gesture = Gesture::Idle;
         self.primary_close = None;
         self.pending_cross_viewport_drop = None;
@@ -370,29 +454,22 @@ impl EguiDockWorkspace {
         self.focused_nodes.clear();
         self.focused_bare_panes.clear();
         self.pending_focus_items.clear();
+        self.pending_activate_surfaces.clear();
+        self.render_passes.clear();
+        self.render_context = None;
+        self.elevated_layers.clear();
+        self.native_tear_off_available = false;
         self.tab_press = None;
         self.middle_tab_press = None;
         self.last_tab_click = None;
         self.divider_hovers.clear();
         invalidate_monitor_cache();
-        self.drain_core_outputs();
-        self.initial_pop_out_placements.retain(|&surface, initial| {
-            if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
-                return false;
-            }
-            *initial = self.dockspace.surface_viewport_placement(surface).map_or(
-                InitialPopOutPlacement::DefaultSize,
-                InitialPopOutPlacement::Saved,
-            );
-            true
-        });
-        self.pending_placement_updates.retain(|&surface, pending| {
-            self.dockspace.surface_viewport_placement(surface) == Some(pending.placement)
-        });
+        self.reconcile_viewports();
     }
 
     /// Docks a pop-out OS window surface back into the primary surface's main layout.
     pub fn dock_surface_back(&mut self, surface: SurfaceId) -> Result<(), DockError> {
+        self.reconcile_core_identity();
         self.dockspace.dock_back_to_primary(surface)?;
         self.drain_core_outputs();
         Ok(())
@@ -529,6 +606,9 @@ impl EguiDockWorkspace {
     ) {
         self.host_effects.get_or_insert_with(Vec::new);
         self.drain_core_outputs();
+        if self.dockspace.surface_kind(surface).is_none() {
+            return;
+        }
         let viewport = ui.ctx().viewport_id();
         #[cfg(feature = "native-multiview")]
         self.set_native_tear_off_available(handles, ui.ctx());
@@ -556,9 +636,12 @@ impl EguiDockWorkspace {
     /// Consume these in order. Automatic [`Self::show`] handles its own viewport effects instead.
     pub fn drain_host_effects(&mut self) -> Vec<DockEffect> {
         self.drain_core_outputs();
-        self.host_effects
+        let effects = self
+            .host_effects
             .as_mut()
-            .map_or_else(Vec::new, std::mem::take)
+            .map_or_else(Vec::new, std::mem::take);
+        self.record_host_effects(&effects);
+        effects
     }
 
     fn resolve_style(&self, surface: SurfaceId, visuals: &egui::Visuals) -> EguiDockStyle {

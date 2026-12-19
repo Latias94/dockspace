@@ -140,6 +140,7 @@ fn restricted_drawers_omit_mode_actions_without_reserving_header_space() {
 #[test]
 fn locked_drawer_can_be_dragged_closed_and_reopened_from_the_strip() {
     let (mut ws, mut viewer, mut h) = restricted_drawer(DockNode::tabs([D]), true);
+    let original = ws.dockspace().edge_dock_size(MAIN_SURFACE, DockSide::Left);
     let handle = rect_center(drawer(&ws).resize_handle.unwrap());
     let end = Pos2::new(1.0, handle.y);
     press(&mut h, &mut ws, &mut viewer, handle);
@@ -155,6 +156,10 @@ fn locked_drawer_can_be_dragged_closed_and_reopened_from_the_strip() {
     h.click(&mut ws, &mut viewer, rail);
     h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.5);
     assert!(drawer(&ws).open && drawer(&ws).can_collapse());
+    assert_eq!(
+        ws.dockspace().edge_dock_size(MAIN_SURFACE, DockSide::Left),
+        original
+    );
     let collapse = action(&ws, HeaderActionId::CollapseDrawer);
     h.click(&mut ws, &mut viewer, collapse);
     assert!(

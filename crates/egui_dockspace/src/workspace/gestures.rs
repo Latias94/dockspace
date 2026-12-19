@@ -12,8 +12,9 @@ use crate::style::EguiDockStyle;
 #[cfg(feature = "native-multiview")]
 use dockspace::SurfaceKind;
 use dockspace::{
-    DesktopDragInput, DockError, DragModifiers, DragSource, DragUpdate, ExternalDropTarget,
-    FloatingId, ItemId, LogicalPoint, LogicalRect, NodeId, SurfaceId, TabDropSlot, TabKey,
+    DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragTarget, DragUpdate,
+    ExternalDropTarget, FloatingId, ItemId, LogicalPoint, LogicalRect, NodeId, SurfaceId,
+    TabDropSlot, TabKey,
 };
 use dockspace_chrome::TabDropHit;
 use egui::{Context, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui};
@@ -147,8 +148,21 @@ pub(super) struct PendingDrag {
 
 pub(super) struct CrossViewportDrop {
     pub(super) surface: SurfaceId,
-    pub(super) point: LogicalPoint,
     pub(super) first_target_pass: Option<u64>,
+    viewport: egui::ViewportId,
+    origin: Pos2,
+    point: LogicalPoint,
+    modifiers: DragModifiers,
+    target: DragTarget,
+    gap: Option<MeasuredGap>,
+}
+
+#[derive(PartialEq)]
+struct MeasuredGap {
+    slot: TabDropSlot,
+    header: LogicalRect,
+    before: Option<TabKey>,
+    after: Option<TabKey>,
 }
 
 pub(super) type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
@@ -165,6 +179,7 @@ impl EguiDockWorkspace {
         pointer_pos: Pos2,
         title: impl Into<String>,
     ) -> bool {
+        self.reconcile_core_identity();
         let Some(loc) = self.dockspace.item_location(item) else {
             return false;
         };
@@ -189,6 +204,7 @@ impl EguiDockWorkspace {
         surface: SurfaceId,
         _title: impl Into<String>,
     ) -> Result<(), DockError> {
+        self.reconcile_core_identity();
         if self.dockspace.surface_kind(surface).is_none() {
             return Err(DockError::UnknownSurface(surface));
         }
@@ -202,21 +218,22 @@ impl EguiDockWorkspace {
 
     /// Returns whether an external data drag overlay is currently active.
     #[must_use]
-    pub const fn is_external_dragging(&self) -> bool {
-        matches!(self.gesture, Gesture::External { .. })
+    pub fn is_external_dragging(&self) -> bool {
+        self.core_is_current() && matches!(self.gesture, Gesture::External { .. })
     }
 
     /// Returns the most recently resolved [`ExternalDropTarget`] during an external drag.
     #[must_use]
-    pub const fn last_external_drop_target(&self) -> Option<ExternalDropTarget> {
+    pub fn last_external_drop_target(&self) -> Option<ExternalDropTarget> {
         match self.gesture {
-            Gesture::External { target, .. } => target,
+            Gesture::External { target, .. } if self.core_is_current() => target,
             _ => None,
         }
     }
 
     /// Ends an active external data drag overlay and returns the final resolved drop target.
     pub fn finish_external_drag(&mut self) -> Option<ExternalDropTarget> {
+        self.reconcile_core_identity();
         if !self.is_external_dragging() {
             return None;
         }
@@ -228,6 +245,7 @@ impl EguiDockWorkspace {
 
     /// Cancels any active drag, resize, or external drag gesture cleanly.
     pub fn cancel_active_gestures(&mut self) -> bool {
+        self.reconcile_core_identity();
         let cancelled = !matches!(self.gesture, Gesture::Idle)
             || self.dockspace.is_dragging()
             || self.dockspace.is_resizing();
@@ -506,30 +524,98 @@ impl EguiDockWorkspace {
                 ctx.request_repaint_of(viewport);
             }
             if pointer.released {
-                let valid = updated.is_ok_and(|status| {
-                    status.hover_state == dockspace::DragHoverState::Target
-                        && status.target.is_some()
-                });
-                if valid
+                let accepted = updated
+                    .ok()
+                    .filter(|status| status.hover_state == DragHoverState::Target)
+                    .and_then(|status| status.target);
+                if let Some(target) = accepted
                     && let Some((surface, point)) = desktop_target
-                    && self
-                        .surface_mounts
-                        .get(&surface)
-                        .and_then(|mount| mount.viewport)
-                        .is_some_and(|viewport| viewport != ctx.viewport_id())
+                    && let Some(mount) = self.surface_mounts.get(&surface)
+                    && let Some(viewport) = mount.viewport
+                    && viewport != ctx.viewport_id()
                 {
                     self.pending_cross_viewport_drop = Some(CrossViewportDrop {
                         surface,
                         point,
+                        viewport,
+                        origin: mount.rect.min,
+                        modifiers: drag_modifiers,
+                        target,
+                        gap: tab_slot.and_then(|slot| self.measured_gap(slot)),
                         first_target_pass: None,
                     });
                 } else {
-                    self.finish_tab_drag(valid, ctx);
+                    self.finish_tab_drag(accepted.is_some(), ctx);
                 }
             }
             self.drain_core_outputs();
             ctx.request_repaint();
         }
+    }
+
+    fn measured_gap(&self, slot: TabDropSlot) -> Option<MeasuredGap> {
+        let tabs = self.last_layouts.get(&slot.surface)?.tabs(slot.tabs_node)?;
+        let key = |index: usize| tabs.members.get(index).map(|member| member.key);
+        Some(MeasuredGap {
+            slot,
+            header: tabs.header_bounds?,
+            before: slot.index.checked_sub(1).and_then(key),
+            after: key(slot.index),
+        })
+    }
+
+    pub(super) fn confirm_cross_viewport_drop(
+        &mut self,
+        mut drop: CrossViewportDrop,
+        ctx: &Context,
+        now: Duration,
+        metrics: &ViewerMetrics<'_, impl PaneViewer>,
+    ) -> bool {
+        let surface = drop.surface;
+        let rect = self.surface_mounts[&surface].rect;
+        let valid = drop.viewport == ctx.viewport_id()
+            && drop.origin == rect.min
+            && self
+                .dock_point(surface, to_egui_pos(drop.point, rect), ctx)
+                .is_some()
+            && self.tab_slot_at(surface, drop.point).is_ok_and(|slot| {
+                if slot.and_then(|slot| self.measured_gap(slot)) != drop.gap
+                    || (matches!(drop.target, DragTarget::TabGap { .. }) && drop.gap.is_none())
+                {
+                    return false;
+                }
+                let mut update = DragUpdate::local(
+                    surface,
+                    drop.point,
+                    logical_bounds(rect),
+                    self.direction,
+                    now,
+                );
+                update.modifiers = drop.modifiers;
+                update.tab_slot = slot;
+                self.dockspace
+                    .update_drag(&update, metrics)
+                    .is_ok_and(|status| {
+                        status.hover_state == DragHoverState::Target
+                            && status.target == Some(drop.target)
+                    })
+            });
+        // Immediate children can run several egui passes within one parent pass.
+        // Allow the destination a full pass to present any newly opened modal.
+        let pass = if self.host_effects.is_none() && surface != self.dockspace.primary_surface() {
+            ctx.cumulative_pass_nr_for(ctx.parent_viewport_id())
+        } else {
+            ctx.cumulative_pass_nr()
+        };
+        if valid && drop.first_target_pass.is_none_or(|first| first == pass) {
+            drop.first_target_pass = Some(pass);
+            self.pending_cross_viewport_drop = Some(drop);
+            ctx.request_repaint();
+            return false;
+        }
+        self.finish_tab_drag(valid, ctx);
+        self.drain_core_outputs();
+        true
     }
 
     pub(super) fn finish_tab_drag(&mut self, valid: bool, ctx: &Context) {

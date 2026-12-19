@@ -4,6 +4,8 @@
 mod chrome;
 #[path = "support/islands.rs"]
 mod islands;
+#[path = "support/reconciliation.rs"]
+mod reconciliation;
 #[path = "support/theme.rs"]
 mod theme;
 

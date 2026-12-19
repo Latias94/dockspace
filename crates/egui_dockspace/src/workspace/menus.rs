@@ -460,22 +460,34 @@ impl EguiDockWorkspace {
                 )
                 .then_some(PanelAction::DockBack(floating)),
         ];
+        // Use the solved members for preflight. Snapshot live keys only when
+        // executing a batch, before the first close can mutate the tab group.
+        let can_close = self.can_close_scope(scope, viewer);
+        let mut can_close_others = false;
+        let mut can_close_right = false;
+        if let Some(tabs) = tabs
+            && let Some(anchor) = tabs
+                .members
+                .iter()
+                .position(|member| member.key == menu.key)
+        {
+            let (before, rest) = tabs.members.split_at(anchor);
+            let (left, right) = match self.direction {
+                LayoutDirection::Ltr => (before, &rest[1..]),
+                LayoutDirection::Rtl => (&rest[1..], before),
+            };
+            let closable = |member: &dockspace::TabMemberInfo| {
+                member.visible && self.can_close_scope(member.key.close_scope(), viewer)
+            };
+            can_close_right = right.iter().any(closable);
+            can_close_others = can_close_right || left.iter().any(closable);
+        }
         let close_actions = [
-            self.can_close_scope(scope, viewer)
-                .then_some(PanelAction::Close),
-            (!self
-                .batch_close_keys(&menu, CloseTabs::Others, viewer)
-                .is_empty())
-            .then_some(PanelAction::CloseTabs(CloseTabs::Others)),
-            (!self
-                .batch_close_keys(&menu, CloseTabs::Right, viewer)
-                .is_empty())
-            .then_some(PanelAction::CloseTabs(CloseTabs::Right)),
-            (frame.is_none()
-                && !self
-                    .batch_close_keys(&menu, CloseTabs::All, viewer)
-                    .is_empty())
-            .then_some(PanelAction::CloseTabs(CloseTabs::All)),
+            can_close.then_some(PanelAction::Close),
+            can_close_others.then_some(PanelAction::CloseTabs(CloseTabs::Others)),
+            can_close_right.then_some(PanelAction::CloseTabs(CloseTabs::Right)),
+            (frame.is_none() && (can_close || can_close_others))
+                .then_some(PanelAction::CloseTabs(CloseTabs::All)),
         ];
         let groups = [&layout_actions[..], &window_actions, &close_actions];
         let actions: Vec<_> = groups
