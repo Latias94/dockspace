@@ -1,5 +1,7 @@
 //! Close policy, tab batches, and approval of close requests.
 
+use std::ops::ControlFlow;
+
 use dockspace::{
     CloseDecision, CloseOutcome, ClosePolicy, CloseResolution, CloseScope, CloseToken, DockError,
     ItemId, LayoutDirection, NodeId, RootId, SurfaceId, TabKey, TabSelection,
@@ -38,6 +40,9 @@ impl DockWorkspace {
     }
 
     fn can_close_scope_with(&self, scope: CloseScope, closable: impl Fn(ItemId) -> bool) -> bool {
+        if let CloseScope::Item(item) = scope {
+            return self.dockspace.can_close_item(item).is_ok() && closable(item);
+        }
         // Explicit primary close requests close the contents of persistent containers.
         // Core's interactive preflight excludes these scopes, including during shutdown.
         let primary = self.dockspace.primary_surface();
@@ -48,29 +53,41 @@ impl DockWorkspace {
         }
         let policy = self.dockspace.policy();
         !policy.locked
-            && self.dockspace.close_scope_items(scope).is_ok_and(|items| {
-                items.into_iter().all(|item| {
-                    (!persistent || policy.effective_close(item) != ClosePolicy::Disabled)
-                        && closable(item)
-                })
-            })
+            && matches!(
+                self.dockspace.visit_scope_items(scope, |item| {
+                    if (persistent && policy.effective_close(item) == ClosePolicy::Disabled)
+                        || !closable(item)
+                    {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }),
+                Ok(ControlFlow::Continue(()))
+            )
     }
 
     pub(crate) fn tab_is_dirty(&self, key: TabKey, cx: &App) -> bool {
-        self.dockspace
-            .close_scope_items(key.close_scope())
-            .unwrap_or_default()
-            .into_iter()
-            .any(|item| {
-                self.detached_panel(item).map_or_else(
-                    || {
-                        self.panels
-                            .get(&item)
-                            .is_some_and(|panel| panel.is_dirty(cx))
-                    },
-                    |detached| detached.dirty,
-                )
-            })
+        let dirty = |item| {
+            self.detached_panel(item).map_or_else(
+                || {
+                    self.panels
+                        .get(&item)
+                        .is_some_and(|panel| panel.is_dirty(cx))
+                },
+                |detached| detached.dirty,
+            )
+        };
+        matches!(
+            self.dockspace.visit_scope_items(key.close_scope(), |item| {
+                if dirty(item) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }),
+            Ok(ControlFlow::Break(()))
+        )
     }
 
     /// Requests closing every visible closable tab in `tabs_node` except `keep`.
@@ -112,6 +129,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         for scope in self.tab_batch_scopes(tabs_node, batch, cx) {
             let _ = self.request_close(scope, window, cx);
         }
@@ -196,6 +214,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<CloseOutcome, DockError> {
+        self.ensure_bound_core(cx);
         if self.primary_close.is_some() || !self.can_close_scope(scope, cx) {
             return Ok(CloseOutcome::Vetoed);
         }
@@ -208,7 +227,7 @@ impl DockWorkspace {
         if let CloseOutcome::Pending(plan) = &outcome
             && !already_pending
         {
-            Self::dispatch_close_plan(plan.clone(), window, cx);
+            self.dispatch_close_plan(plan.clone(), window, cx);
         }
         self.sync_and_notify(cx);
         Ok(outcome)
@@ -221,6 +240,7 @@ impl DockWorkspace {
         decision: CloseDecision,
         cx: &mut Context<Self>,
     ) -> CloseResolution {
+        self.ensure_bound_core(cx);
         if let Some(resolution) = self.resolve_primary_close(token, decision, cx) {
             return resolution;
         }

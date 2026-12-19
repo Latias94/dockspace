@@ -25,6 +25,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.ensure_bound_core(cx);
         let Some(instance) = self.host_surface_instance(self.dockspace.primary_surface()) else {
             return false;
         };
@@ -40,7 +41,9 @@ impl DockWorkspace {
                     let weak = cx.weak_entity();
                     let request_id = plan.request_id;
                     window.defer(cx, move |window, cx| {
-                        if let Some(workspace) = weak.upgrade() {
+                        if let Some(workspace) = weak.upgrade()
+                            && workspace.read(cx).matches_window(instance, window)
+                        {
                             Self::notify_close_plan(&workspace, request_id, window, cx);
                         }
                     });
@@ -71,7 +74,7 @@ impl DockWorkspace {
                 });
                 self.sync_and_notify(cx);
                 for plan in new_plans {
-                    Self::dispatch_close_plan(plan, window, cx);
+                    self.dispatch_close_plan(plan, window, cx);
                 }
                 false
             }
@@ -88,7 +91,18 @@ impl DockWorkspace {
         }
     }
 
-    pub(super) fn dispatch_close_plan(plan: ClosePlan, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn dispatch_close_plan(
+        &self,
+        plan: ClosePlan,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(instance) = self
+            .windows
+            .instance_for_window(window.window_handle().window_id())
+        else {
+            return;
+        };
         let weak = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let Some(workspace) = weak.upgrade() else {
@@ -96,6 +110,9 @@ impl DockWorkspace {
             };
             let first_live = {
                 let ws = workspace.read(cx);
+                if !ws.matches_window(instance, window) {
+                    return;
+                }
                 let first = plan
                     .pending_items
                     .iter()
@@ -123,7 +140,12 @@ impl DockWorkspace {
                     }
                     ws.panel(approval.item)
                 };
-                match panel.and_then(|panel| panel.on_close_request(approval.token, window, cx)) {
+                let decision =
+                    panel.and_then(|panel| panel.on_close_request(approval.token, window, cx));
+                if !workspace.read(cx).matches_window(instance, window) {
+                    return;
+                }
+                match decision {
                     Some(CloseDecision::Approve) => approved.push(approval.token),
                     Some(CloseDecision::Veto) => {
                         workspace.update(cx, |ws, cx| {
@@ -229,6 +251,12 @@ impl DockWorkspace {
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             cx.update(move |cx| {
+                if !weak
+                    .upgrade()
+                    .is_some_and(|ws| ws.read(cx).live_surface_instance(instance))
+                {
+                    return;
+                }
                 cx.defer(move |cx| {
                     if weak.upgrade().is_some_and(|workspace| {
                         let ws = workspace.read(cx);

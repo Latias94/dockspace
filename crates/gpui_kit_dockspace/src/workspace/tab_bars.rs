@@ -181,7 +181,7 @@ impl DockWorkspace {
         tabs_node: NodeId,
         key: TabKey,
     ) -> Option<Bounds<Pixels>> {
-        let origin = self.surface_origin(surface).unwrap_or_default();
+        let origin = self.surface_origin(surface)?;
         self.measured_tab_bars
             .get(&surface)?
             .iter()

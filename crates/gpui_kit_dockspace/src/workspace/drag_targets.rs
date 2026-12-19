@@ -7,7 +7,8 @@ use dockspace::SurfaceKind;
 use dockspace::{
     DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,
     DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope,
-    LogicalPoint, SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
+    LogicalPoint, SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabGapIndicator, TabKey,
+    TabMemberInfo,
 };
 use gpui::{App, Bounds, Context, Modifiers, Pixels, Point, SharedString, Window, point, px};
 
@@ -54,6 +55,35 @@ fn normalize_desktop_sample(
     sample
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct TabGapContext {
+    gap: TabGapIndicator,
+    before: Option<TabKey>,
+    after: Option<TabKey>,
+}
+
+impl TabGapContext {
+    fn at(layout: &SurfaceLayout, target: ExternalDropTarget) -> Option<Self> {
+        let index = target.tab_index?;
+        let tabs = layout.tabs(target.node?)?;
+        let gap = TabGapIndicator {
+            tabs_node: tabs.node,
+            index,
+            header_bounds: tabs.header_bounds?,
+        };
+        Self::new(gap, &tabs.members)
+    }
+
+    fn new(gap: TabGapIndicator, members: &[TabMemberInfo]) -> Option<Self> {
+        let (before, after) = members.split_at_checked(gap.index)?;
+        Some(Self {
+            gap,
+            before: before.last().map(|member| member.key),
+            after: after.first().map(|member| member.key),
+        })
+    }
+}
+
 impl DockWorkspace {
     /// Updates an external data drag (e.g., dragging a file from a sidebar tree) over `surface`.
     pub fn update_external_drag(
@@ -64,6 +94,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Result<ExternalDragPreview, DockError> {
+        self.ensure_bound_core(cx);
         let instance = self
             .current_surface_instance(surface)
             .ok_or(DockError::UnknownSurface(surface))?;
@@ -79,7 +110,9 @@ impl DockWorkspace {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |ws, cx| {
-                    if ws.external_drag_pointer == Some(pointer) {
+                    if ws.live_surface_instance(pointer.instance)
+                        && ws.external_drag_pointer == Some(pointer)
+                    {
                         let hit = ws.surface_hit_at(pointer.instance, pointer.position, None, cx)
                             == Some(true);
                         let _ = ws.refresh_external_drag(pointer, hit, cx);
@@ -173,6 +206,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ExternalDropTarget> {
+        self.ensure_bound_core(cx);
         let pointer = self.external_drag_pointer.take();
         if commit {
             if let Some(pointer) = pointer {
@@ -190,16 +224,26 @@ impl DockWorkspace {
             && let (Some(pointer), Some(target), Some(handler)) =
                 (pointer, target, self.external_drop_handler.clone())
         {
+            let accepted_gap = self
+                .last_layout(target.surface)
+                .and_then(|frame| TabGapContext::at(frame, target));
             let weak = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let Some(ws) = weak.upgrade() else {
                     return;
                 };
-                let live = ws.read(cx).live_surface_instance(pointer.instance);
-                if live
-                    && ws.update(cx, |ws, cx| {
-                        ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
-                    }) == Some(true)
+                // Cross-window hit testing needs mutable App access. Drop both entity
+                // borrows before handing control to a possibly reentrant application.
+                let hit = ws.update(cx, |ws, cx| {
+                    ws.live_surface_instance(pointer.instance)
+                        && ws.last_layout(pointer.instance.surface).is_some()
+                        && ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
+                            == Some(true)
+                });
+                if hit
+                    && ws
+                        .read(cx)
+                        .external_drop_matches(pointer, target, accepted_gap, cx)
                 {
                     handler(target, window, cx);
                 }
@@ -207,6 +251,57 @@ impl DockWorkspace {
         }
         self.sync_and_notify(cx);
         target
+    }
+
+    fn external_drop_matches(
+        &self,
+        pointer: ExternalDragPointer,
+        target: ExternalDropTarget,
+        accepted_gap: Option<TabGapContext>,
+        cx: &App,
+    ) -> bool {
+        let surface = pointer.instance.surface;
+        if !self.live_surface_instance(pointer.instance) || target.surface != surface {
+            return false;
+        }
+        let (bounds, origin) = self.surface_logical_bounds(surface);
+        let local = point_to_logical(pointer.position, origin);
+        let mut update = DragUpdate::local(surface, local, bounds, self.direction, self.now(cx));
+        update.tab_slot = match self.tab_slot_at(surface, local, None) {
+            TabSlotHit::Gap(slot) => Some(slot),
+            TabSlotHit::Outside => None,
+            TabSlotHit::Blocked => return false,
+        };
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
+        let Ok(preview) = self.dockspace.resolve_external_drop(&update, &metrics) else {
+            return false;
+        };
+        if preview.target != Some(target) {
+            return false;
+        }
+        if target.tab_index.is_none() {
+            return true;
+        }
+        // A same-tick edit may precede prepaint. The resolver supplies fresh header
+        // geometry, while the live members reveal changes on either side of the gap.
+        let Some(gap) = preview.overlay.tab_gap else {
+            return false;
+        };
+        accepted_gap.is_some()
+            && self
+                .last_layout(surface)
+                .and_then(|frame| TabGapContext::at(frame, target))
+                == accepted_gap
+            && self
+                .dockspace
+                .tabs_members(gap.tabs_node)
+                .and_then(|members| TabGapContext::new(gap, &members))
+                == accepted_gap
     }
 
     pub(crate) fn overlay_context<'a>(
@@ -449,6 +544,7 @@ impl DockWorkspace {
         if self.hover_timer.as_ref().map(|(deadline, _)| *deadline) == deadline {
             return;
         }
+        let session = self.host_session;
         self.hover_timer = deadline.map(|deadline| {
             let timer = cx
                 .background_executor()
@@ -456,6 +552,9 @@ impl DockWorkspace {
             let task = cx.spawn(async move |ws, cx| {
                 timer.await;
                 let _ = ws.update(cx, |ws, cx| {
+                    if ws.host_session != session || !ws.core_is_current() {
+                        return;
+                    }
                     ws.hover_timer = None;
                     ws.resample_dwell_targets(cx);
                     ws.dockspace.poll_timers(ws.now(cx));

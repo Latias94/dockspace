@@ -47,7 +47,10 @@ impl DockSurfaceView {
         surface: SurfaceId,
         cx: &mut Context<Self>,
     ) -> Self {
-        let instance = workspace.update(cx, |ws, _| ws.host_surface_instance(surface));
+        let instance = workspace.update(cx, |ws, cx| {
+            ws.ensure_bound_core(cx);
+            ws.host_surface_instance(surface)
+        });
         Self::build(workspace, surface, instance, cx)
     }
 
@@ -105,12 +108,22 @@ impl DockSurfaceView {
 
 impl Render for DockSurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(instance) = self
-            .instance
-            .filter(|&instance| self.workspace.read(cx).live_surface_instance(instance))
-        else {
+        let Some(instance) = self.instance.and_then(|previous| {
+            if self.workspace.read(cx).live_surface_instance(previous) {
+                return Some(previous);
+            }
+            self.workspace.update(cx, |ws, cx| {
+                ws.ensure_bound_core(cx);
+                ws.mounted_instance(previous)
+            })
+        }) else {
             return div().size_full();
         };
+        if self.instance != Some(instance) {
+            self.instance = Some(instance);
+            self.surface = instance.surface;
+            self.window_subscriptions = None;
+        }
         let window_id = window.window_handle().window_id();
         if self
             .window_subscriptions
@@ -134,7 +147,7 @@ impl Render for DockSurfaceView {
             let visibility = cx.observe_window_visibility(window, |view, _, window, cx| {
                 view.record_viewport_placement(window, cx);
             });
-            let focus_lost = cx.on_focus_lost(window, |view, window, cx| {
+            let focus_lost = cx.on_focus_lost(window, move |view, window, cx| {
                 let scope = view.focus_handle.clone();
                 if let Some(ancestor) = window.focus_lost_restore_target(cx)
                     && scope.contains(&ancestor, window)
@@ -144,8 +157,12 @@ impl Render for DockSurfaceView {
                 {
                     // Restore the surviving dock ancestor when scrolling, closing, or moving
                     // a tab removes its focused widget.
+                    let workspace = view.workspace.downgrade();
                     window.defer(cx, move |window, cx| {
-                        if !window.has_active_prompt()
+                        if workspace
+                            .upgrade()
+                            .is_some_and(|ws| ws.read(cx).matches_window(instance, window))
+                            && !window.has_active_prompt()
                             && window
                                 .focused(cx)
                                 .is_none_or(|focus| !focus.is_rendered(window))

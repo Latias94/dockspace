@@ -37,8 +37,9 @@ impl DockWorkspace {
         start_pos: Point<Pixels>,
         title: SharedString,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         self.arm_drag(
             surface,
             DragSource::Tab {
@@ -59,8 +60,9 @@ impl DockWorkspace {
         start_pos: Point<Pixels>,
         title: SharedString,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         self.arm_drag(
             surface,
             DragSource::Tabs(tabs_node),
@@ -78,8 +80,9 @@ impl DockWorkspace {
         start_pos: Point<Pixels>,
         title: SharedString,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         self.arm_drag(
             surface,
             DragSource::Pane(pane_node),
@@ -127,6 +130,7 @@ impl DockWorkspace {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         let _ = self.dockspace.bring_floating_to_front(surface, floating);
         let (_, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
@@ -165,6 +169,7 @@ impl DockWorkspace {
         window_pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         let axis = self
@@ -199,6 +204,7 @@ impl DockWorkspace {
         splitters: impl IntoIterator<Item = SplitterId>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         let (bounds, _) = self.surface_logical_bounds(surface);
         let metrics = WorkspaceMetrics {
             panels: &self.panels,
@@ -226,6 +232,7 @@ impl DockWorkspace {
         window_pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         let metrics = WorkspaceMetrics {
@@ -253,6 +260,7 @@ impl DockWorkspace {
         window_pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         let metrics = WorkspaceMetrics {
@@ -284,6 +292,7 @@ impl DockWorkspace {
         window_pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         let (_, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(window_pos, origin);
         if self
@@ -307,6 +316,7 @@ impl DockWorkspace {
     ///
     /// Returns `true` if any active gesture was cancelled.
     pub fn cancel_active_gestures(&mut self, cx: &mut Context<Self>) -> bool {
+        self.ensure_bound_core(cx);
         let cancelled = self.cancel_gestures();
         if cancelled {
             self.sync_and_notify(cx);
@@ -341,7 +351,21 @@ impl DockWorkspace {
         self.hovered_tab = None;
         self.last_tab_click = None;
         self.resize_hover = None;
+        self.hover_timer = None;
+        self.external_drop_allowed = false;
+        self.tab_context_menu = None;
+        self.live_preview_mount = None;
+        self.last_layouts.clear();
         self.measured_tab_bars.clear();
+        self.surface_geometries.clear();
+        self.tab_scroll_handles.clear();
+        self.rtl_initial_reveal.clear();
+        self.focused_nodes.clear();
+        for record in self.windows.windows.values_mut() {
+            record.drop_hitboxes.clear();
+            record.focus_scope = None;
+            record.element_bounds = gpui::Bounds::default();
+        }
     }
 
     pub(crate) fn active_gesture_cursor(&self, instance: SurfaceInstance) -> Option<CursorStyle> {
@@ -450,8 +474,8 @@ impl DockWorkspace {
                     if workspace.upgrade().is_some_and(|ws| {
                         ws.read(cx)
                             .gesture_capture
-                            .is_some_and(|(owner, _, current)| {
-                                owner == instance && current == hitbox
+                            .is_some_and(|(_, current_window, current)| {
+                                current_window == handle && current == hitbox
                             })
                     }) {
                         return;
@@ -589,6 +613,10 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
+        if !self.live_surface_instance(instance) {
+            return;
+        }
         let surface = instance.surface;
         self.last_pointer_state = Some((instance, window_pos));
         if let Some(press) = &mut self.tab_press
@@ -678,6 +706,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         if !self.gesture_belongs_to(surface) {
             return;
         }
@@ -765,6 +794,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_bound_core(cx);
         self.pending_drag = None;
         if self.dockspace.is_resizing() {
             let (_, origin) = self.surface_logical_bounds(surface);

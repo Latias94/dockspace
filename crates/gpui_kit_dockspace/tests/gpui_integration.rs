@@ -6641,17 +6641,23 @@ fn close_all_recovers_queued_open_and_shutdown_preserves_layout(cx: &mut TestApp
 #[cfg(feature = "test-support")]
 #[gpui_kit::test]
 fn provisional_ghost_renders_custom_preview_alongside_source_window(cx: &mut TestAppContext) {
-    check_provisional_panel_mount(cx, true);
+    check_provisional_panel_mount(cx, true, false);
 }
 
 #[cfg(feature = "test-support")]
 #[gpui_kit::test]
 fn provisional_ghost_mounts_live_panel_exclusively_until_closed(cx: &mut TestAppContext) {
-    check_provisional_panel_mount(cx, false);
+    check_provisional_panel_mount(cx, false, false);
 }
 
 #[cfg(feature = "test-support")]
-fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool) {
+#[gpui_kit::test]
+fn provisional_ghost_replaced_by_durable_window_with_same_id(cx: &mut TestAppContext) {
+    check_provisional_panel_mount(cx, false, true);
+}
+
+#[cfg(feature = "test-support")]
+fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool, replace: bool) {
     use dockspace::{DesktopDragInput, MonitorWorkArea, PhysicalPoint, PhysicalRect, ScaleFactor};
     use gpui_kit::WindowId;
     use std::collections::BTreeSet;
@@ -6784,6 +6790,38 @@ fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool) 
                 .window_id())),
             Some(main.window_id())
         );
+    }
+
+    if replace {
+        let surface = vcx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let surface = ws.provisional_surface_id().unwrap();
+                let layout = pop_out_layout(other, item, surface);
+                let core =
+                    dockspace::Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+                ws.replace_dockspace(core, cx).unwrap();
+                assert!(!ws.has_active_gesture());
+                assert!(ws.provisional_window_state(cx).is_none());
+                surface
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            let pop = ws.surface_window_handle(surface).unwrap();
+            assert_ne!(pop, ghost);
+            assert_eq!(ws.dockspace().item_location(item).unwrap().surface, surface);
+            assert!(window.captured_hitbox().is_none());
+            assert_eq!(
+                cx.with_window(panel.entity_id(), |window, _| window
+                    .window_handle()
+                    .window_id()),
+                Some(pop.window_id())
+            );
+        });
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!cx.windows().contains(&ghost));
+        return;
     }
 
     // An unexpected native close cancels the active drag and restores routing to the origin.
@@ -8168,6 +8206,481 @@ mod island {
                 !main_focus.is_focused(window),
                 "activating a main pane fully covered by an Island must not focus it"
             );
+        });
+    }
+}
+
+mod sessions {
+    use super::*;
+    use dockspace::{CloseOutcome, DockError, Dockspace, PhysicalRect, ViewportPlacement};
+
+    const A: ItemId = ItemId::const_new::<1>();
+    const B: ItemId = ItemId::const_new::<2>();
+    const C: ItemId = ItemId::const_new::<3>();
+    const D: ItemId = ItemId::const_new::<4>();
+    const POP: SurfaceId = SurfaceId::const_new::<8>();
+
+    fn core(layout: DockLayout) -> Dockspace {
+        Dockspace::from_layout(layout, DockPolicy::default()).unwrap()
+    }
+
+    fn check_deferred_drop(
+        cx: &mut TestAppContext,
+        edit: impl FnOnce(&mut DockWorkspace, DockLayout, &mut Context<DockWorkspace>),
+        deliver: bool,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut layout = pop_out_layout(A, C, POP);
+        layout.surfaces[0].main.as_mut().unwrap().node = DockNode::central_tabs([A, B]);
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let workspace = cx.update(|cx| {
+            let workspace = DockWorkspace::new(layout.clone(), DockPolicy::default(), cx).unwrap();
+            let calls = delivered.clone();
+            let weak = workspace.downgrade();
+            workspace.update(cx, |ws, _| {
+                ws.on_external_drop(move |target, _, cx| {
+                    weak.update(cx, |_, _| calls.borrow_mut().push(target))
+                        .unwrap();
+                });
+            });
+            workspace
+        });
+        let window =
+            cx.add_window(|_, cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        let accepted = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let node = ws.dockspace().item_location(B).unwrap().node;
+                    let at = ws
+                        .measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(B))
+                        .unwrap()
+                        .center();
+                    let target = ws
+                        .update_external_drag(MAIN_SURFACE, at, None, window, cx)
+                        .unwrap()
+                        .target
+                        .unwrap();
+                    assert_eq!(target.surface, MAIN_SURFACE);
+                    assert_eq!(target.node, Some(node));
+                    assert!(target.tab_index.is_some());
+                    assert_eq!(ws.finish_external_drag(true, window, cx), Some(target));
+                    edit(ws, layout, cx);
+                    target
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(delivered.borrow().len(), usize::from(deliver));
+        if deliver {
+            assert_eq!(*delivered.borrow(), [accepted]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn audit309_kit_external_drop_after_reset(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, layout, cx| {
+                let node = ws.dockspace().item_location(B).unwrap().node;
+                ws.reset_layout(layout, cx).unwrap();
+                assert!(ws.dockspace().tabs_members(node).is_none());
+                assert!(ws.last_layout(MAIN_SURFACE).is_none());
+                assert!(
+                    ws.measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(B))
+                        .is_none()
+                );
+            },
+            false,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn raw_reset_cancels_deferred_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, layout, cx| {
+                #[cfg(feature = "test-support")]
+                let session = ws.host_session();
+                ws.dockspace_mut().reset_layout(layout).unwrap();
+                assert!(ws.last_layout(MAIN_SURFACE).is_none());
+                ws.flush_effects(cx);
+                #[cfg(feature = "test-support")]
+                assert_eq!(ws.host_session(), session + 1);
+            },
+            false,
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[gpui_kit::test]
+    fn raw_document_load_invalidates_both_frames_and_deferred_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, _, cx| {
+                let mut keys = ItemKeyMap::new();
+                for (item, key) in [(A, "a"), (B, "b"), (C, "c")] {
+                    keys.bind(item, ExternalKey::new(key)).unwrap();
+                }
+                let doc = ws.save_document(&keys, None).unwrap();
+                ws.dockspace_mut()
+                    .load_document(doc, &mut keys, |_| true)
+                    .unwrap();
+                ws.flush_effects(cx);
+                assert!(ws.last_layout(MAIN_SURFACE).is_none());
+                assert!(ws.last_layout(POP).is_none());
+            },
+            false,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn identical_replacement_cancels_deferred_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, layout, cx| {
+                ws.replace_dockspace(core(layout), cx).unwrap();
+            },
+            false,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn unrelated_pop_out_edit_preserves_exact_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, _, cx| {
+                let version = ws.dockspace().version();
+                let pop_node = ws.dockspace().item_location(C).unwrap().node;
+                ws.add_item(D, pop_node, DropZone::Center, None, cx)
+                    .unwrap();
+                assert_ne!(ws.dockspace().version(), version);
+            },
+            true,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reordered_gap_cancels_deferred_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, _, cx| {
+                let node = ws.dockspace().item_location(B).unwrap().node;
+                assert!(ws.reorder_tab(node, TabKey::Item(B), 0, cx).unwrap());
+            },
+            false,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn same_index_new_neighbor_cancels_deferred_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, _, cx| {
+                let node = ws.dockspace().item_location(B).unwrap().node;
+                assert!(ws.remove_item(B, cx).unwrap());
+                ws.add_item(D, node, DropZone::Center, Some(1), cx).unwrap();
+                assert_eq!(
+                    ws.dockspace().tabs_members(node).unwrap()[1].key,
+                    TabKey::Item(D)
+                );
+            },
+            false,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn same_gap_with_reflowed_header_cancels_deferred_drop(cx: &mut TestAppContext) {
+        check_deferred_drop(
+            cx,
+            |ws, _, cx| {
+                let node = ws.dockspace().item_location(B).unwrap().node;
+                ws.add_item(D, node, DropZone::Right, None, cx).unwrap();
+                assert_eq!(ws.dockspace().item_location(B).unwrap().node, node);
+            },
+            false,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn old_confirmation_cannot_close_replacement_before_flush(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let layout = DockLayout::single(DockNode::central_tabs([A]));
+        let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+        let ws = cx.update(|cx| DockWorkspace::new(layout.clone(), policy.clone(), cx).unwrap());
+        let window = cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    let CloseOutcome::Pending(plan) =
+                        ws.request_close(CloseScope::Item(A), window, cx).unwrap()
+                    else {
+                        panic!("confirmation required")
+                    };
+                    let old = plan.pending_items[0].token;
+                    *ws.dockspace_mut() = Dockspace::from_layout(layout, policy).unwrap();
+                    let CloseOutcome::Pending(new) = ws
+                        .dockspace_mut()
+                        .request_close(CloseScope::Item(A))
+                        .unwrap()
+                    else {
+                        panic!("replacement confirmation required")
+                    };
+                    assert_eq!(
+                        ws.resolve_close(old, CloseDecision::Approve, cx),
+                        CloseResolution::Stale
+                    );
+                    assert!(
+                        ws.dockspace()
+                            .is_close_token_valid(new.pending_items[0].token)
+                    );
+                    assert!(ws.dockspace().is_item_open(A));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| ws.read(cx).dockspace().is_item_open(A)));
+    }
+
+    #[gpui_kit::test]
+    fn delayed_primary_removal_cannot_close_empty_replacement(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let ws = cx.update(|cx| {
+            DockWorkspace::new(
+                DockLayout::single(DockNode::central_tabs([A])),
+                DockPolicy::default().with_close(ClosePolicy::Confirm),
+                cx,
+            )
+            .unwrap()
+        });
+        let main = cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        main.update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert!(!ws.request_primary_window_close(window, cx));
+                let token = ws.pending_close_plans()[0].pending_items[0].token;
+                assert!(matches!(
+                    ws.resolve_close(token, CloseDecision::Approve, cx),
+                    CloseResolution::Completed { .. }
+                ));
+                let empty = DockLayout::single(DockNode::central_tabs([]));
+                ws.replace_dockspace(core(empty), cx).unwrap();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().contains(&main.into()));
+        assert!(cx.update(|cx| ws.read(cx).last_layout(MAIN_SURFACE).is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn replacement_reconciles_surviving_new_and_removed_windows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let extra = SurfaceId::const_new::<9>();
+        let ws = cx.update(|cx| {
+            let ws =
+                DockWorkspace::new(pop_out_layout(A, B, POP), DockPolicy::default(), cx).unwrap();
+            let panel = cx.new(|cx| DemoPanel::new("Derived", "body", cx));
+            ws.update(cx, |ws, cx| ws.register_panel(C, panel, cx));
+            ws
+        });
+        let main = cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        let pop = cx.update(|cx| ws.read(cx).surface_window_handle(POP).unwrap());
+        let mut ui = VisualTestContext::from_window(pop, cx);
+        let placement =
+            ViewportPlacement::physical(PhysicalRect::new(40., 50., 610., 420.).unwrap());
+        for explicit in [false, true] {
+            let mut layout = pop_out_layout(A, B, POP);
+            layout.surfaces[1].main.as_mut().unwrap().title = Some("Restored".into());
+            layout.surfaces[1].viewport_placement = Some(placement);
+            layout.surfaces.push(DockSurface::new(
+                extra,
+                DockRoot::new(RootId::const_new::<21>(), DockNode::tabs([D])),
+            ));
+            let replace =
+                |ws: &mut DockWorkspace, layout: DockLayout, cx: &mut Context<DockWorkspace>| {
+                    if explicit {
+                        ws.replace_dockspace(core(layout), cx).unwrap();
+                    } else {
+                        *ws.dockspace_mut() = core(layout);
+                        ws.flush_effects(cx);
+                    }
+                    assert_eq!(ws.surface_window_handle(POP), Some(pop));
+                    assert!(ws.last_layout(POP).is_none());
+                    assert!(ws.last_layout(MAIN_SURFACE).is_none());
+                };
+            cx.update(|cx| ws.update(cx, |ws, cx| replace(ws, layout, cx)));
+            cx.run_until_parked();
+            assert_eq!(cx.windows().len(), 3);
+            assert_eq!(ui.window_title().as_deref(), Some("Restored"));
+            let added = cx.update(|cx| {
+                let ws = ws.read(cx);
+                #[cfg(feature = "test-support")]
+                assert_eq!(ws.last_applied_surface_placement(POP), Some(placement));
+                assert!(ws.last_layout(POP).unwrap().pane(B).is_some());
+                ws.surface_window_handle(extra).unwrap()
+            });
+            cx.update(|cx| ws.update(cx, |ws, cx| replace(ws, pop_out_layout(A, C, POP), cx)));
+            cx.run_until_parked();
+            assert_eq!(ui.window_title().as_deref(), Some("Derived"));
+            assert_eq!(cx.windows().len(), 2);
+            assert!(!cx.windows().contains(&added));
+            cx.update(|cx| {
+                let ws = ws.read(cx);
+                assert_eq!(ws.surface_window_handle(MAIN_SURFACE), Some(main.into()));
+                assert_eq!(ws.surface_window_handle(POP), Some(pop));
+                assert!(ws.last_layout(POP).unwrap().pane(C).is_some());
+                assert!(ws.surface_window_handle(extra).is_none());
+                #[cfg(feature = "test-support")]
+                assert_eq!(ws.last_applied_surface_placement(POP), None);
+                assert!(ws.dockspace().surface_viewport_placement(POP).is_none());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn mismatched_primary_is_atomic_and_raw_swap_rebinds_the_host(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let ws = cx.update(|cx| {
+            DockWorkspace::new(pop_out_layout(A, B, POP), DockPolicy::default(), cx).unwrap()
+        });
+        let main = cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        let old_pop = cx.update(|cx| {
+            ws.update(cx, |ws, cx| {
+                let old_pop = ws.surface_window_handle(POP).unwrap();
+                let id = ws.dockspace().instance_id();
+                let mut swapped = pop_out_layout(C, D, POP);
+                swapped.surfaces[0].id = POP;
+                swapped.surfaces[1].id = MAIN_SURFACE;
+                assert!(matches!(
+                    ws.replace_dockspace(core(swapped.clone()), cx),
+                    Err(DockError::InvalidLayout(_))
+                ));
+                assert_eq!(ws.dockspace().instance_id(), id);
+                assert_eq!(ws.surface_window_handle(POP), Some(old_pop));
+                assert!(ws.last_layout(MAIN_SURFACE).unwrap().pane(A).is_some());
+                *ws.dockspace_mut() = core(swapped);
+                ws.flush_effects(cx);
+                old_pop
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!cx.windows().contains(&old_pop));
+        cx.update(|cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.surface_window_handle(POP), Some(main.into()));
+            assert_ne!(ws.surface_window_handle(MAIN_SURFACE).unwrap(), main.into());
+            assert!(ws.last_layout(POP).unwrap().pane(C).is_some());
+            assert!(ws.last_layout(MAIN_SURFACE).unwrap().pane(D).is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_pending_open_cannot_recover_the_replacement(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let attempts = Rc::new(Cell::new(0));
+        let errors = Rc::new(Cell::new(0));
+        let ws = cx.update(|cx| {
+            let ws =
+                DockWorkspace::new(pop_out_layout(A, B, POP), DockPolicy::default(), cx).unwrap();
+            let weak = ws.downgrade();
+            let attempts = attempts.clone();
+            let errors = errors.clone();
+            ws.update(cx, |ws, _| {
+                ws.on_surface_open_error(move |_, _, _| errors.set(errors.get() + 1));
+                ws.set_pop_out_window_customizer(PopOutWindowCustomizer::default().with_options(
+                    move |surface, _, cx| {
+                        assert_eq!(surface, POP);
+                        attempts.set(attempts.get() + 1);
+                        if attempts.get() == 1 {
+                            weak.update(cx, |ws, cx| {
+                                ws.replace_dockspace(core(pop_out_layout(A, C, POP)), cx)
+                                    .unwrap();
+                            })
+                            .unwrap();
+                            return Err("retired open failed".into());
+                        }
+                        Ok(())
+                    },
+                ));
+            });
+            ws
+        });
+        cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(errors.get(), 0);
+        assert_eq!(cx.windows().len(), 2);
+        cx.update(|cx| {
+            let ws = ws.read(cx);
+            assert!(ws.surface_window_handle(POP).is_some());
+            assert_eq!(ws.dockspace().item_location(C).unwrap().surface, POP);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn queued_pop_out_close_cannot_recover_into_replacement(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let ws = cx.update(|cx| {
+            DockWorkspace::new(pop_out_layout(A, B, POP), DockPolicy::default(), cx).unwrap()
+        });
+        cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        let old = cx.update(|cx| {
+            ws.update(cx, |ws, cx| {
+                let old = ws.surface_window_handle(POP).unwrap();
+                ws.close_all_pop_out_windows(cx);
+                ws.replace_dockspace(core(pop_out_layout(A, C, POP)), cx)
+                    .unwrap();
+                old
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!cx.windows().contains(&old));
+        cx.update(|cx| {
+            let ws = ws.read(cx);
+            assert_ne!(ws.surface_window_handle(POP).unwrap(), old);
+            assert_eq!(ws.dockspace().item_location(C).unwrap().surface, POP);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stale_os_close_cannot_close_reused_pop_out(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let ws = cx.update(|cx| {
+            DockWorkspace::new(pop_out_layout(A, B, POP), DockPolicy::default(), cx).unwrap()
+        });
+        cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        let pop = cx.update(|cx| ws.read(cx).surface_window_handle(POP).unwrap());
+        let mut ui = VisualTestContext::from_window(pop, cx);
+        cx.update(|cx| {
+            ws.update(cx, |ws, _| {
+                let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+                *ws.dockspace_mut() =
+                    Dockspace::from_layout(pop_out_layout(A, C, POP), policy).unwrap();
+            });
+        });
+        assert!(!ui.simulate_close());
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.surface_window_handle(POP), Some(pop));
+            assert_eq!(ws.dockspace().item_location(C).unwrap().surface, POP);
+            assert_eq!(ws.pending_close_plans(), [] as [dockspace::ClosePlan; 0]);
+        });
+        // The next OS request must be routed through the replacement's policy.
+        assert!(!ui.simulate_close());
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let plans = ws.read(cx).pending_close_plans();
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].pending_items[0].item, C);
         });
     }
 }
