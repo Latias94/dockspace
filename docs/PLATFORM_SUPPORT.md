@@ -1,4 +1,4 @@
-# Platform Support (`v0.8.0`)
+# Platform Support (`v0.9.0`)
 
 `dockspace` core (`crates/dockspace`) and `dockspace_chrome` (`crates/dockspace_chrome`) are 100% platform-independent (`#![forbid(unsafe_code)]`, zero GUI or OS dependencies) and build across Windows, macOS, Linux, and `wasm32-unknown-unknown`.
 

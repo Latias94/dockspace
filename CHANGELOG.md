@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Breaking Changes
+## [0.9.0] - 2026-12-19
+
+Lockstep **Fine-Grained Revision Tracking, Floating Z-Order Events & Drag-Revalidation Hardening** release across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`), separating layout geometry, floating Z-order, and durable persistence revisions (`WorkspaceRevision`), splitting `DockEvent::FloatingRaised` from `DockEvent::FloatingUpdated`, and closing cross-surface drag invalidation, zero-net resize, and no-op idempotency gaps.
+
+### Breaking Changes & Migration from `0.8.x`
 
 - **Separated floating Z-order raises from geometry updates (`dockspace`)**:
   - Added `DockEvent::FloatingRaised { surface, floating }` for pure Z-order raises (`Dockspace::bring_floating_to_front` and in-place `ContainedFloat` drag raises with unchanged bounds), reserving `DockEvent::FloatingUpdated { surface, floating, bounds }` strictly for floating creation, movement, resize, or `work_rect` changes.

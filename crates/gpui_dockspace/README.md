@@ -13,7 +13,7 @@ Official pure [`gpui 0.3`](https://crates.io/crates/gpui) adapter for [`dockspac
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.8", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.9", features = ["motion", "serde", "native-multiview"] }
 ```
 
 Implement `DockPanel` on your GPUI `Render` types, register their entities under the `ItemId`s in your layout, and mount `DockSurfaceView` inside your application window:

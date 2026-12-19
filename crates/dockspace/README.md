@@ -32,6 +32,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
   - Per-pane `PaneSizing` (`min` / `max` / `preferred` / `fixed`), `Adjacent` & `Outward` resize propagation, `Clip` & `Compress` overflow policies, double-click equalize, and `Escape` cancel restore.
   - Collapsible `EdgeDock` drawers (`Left` / `Right` / `Top` / `Bottom`) supporting `EdgeDockMode::Docked` and overlay `EdgeDockMode::Island`, `LayoutConfig::island()` / `docked()` spacing presets, snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and transient container/root `Zoom`.
   - Contained floating frames (move, 8-way resize, Z-order, internal splits/grids, `Alt`-drag to redock, `DockReturnAnchor`, `FloatingRebaseMode` coordinate rebasing), 5-way `DropGuides` with hover-tab dwell, explicit `DragHoverState`, external data drag (`AnyDrag`), and deferred async `ClosePlan` / `CloseToken` approval.
+- **Fine-grained `WorkspaceRevision` & typed events**: separate `version`, `geometry`, `z_order`, and `durable` monotonic counters plus distinct `DockEvent::FloatingRaised` vs `DockEvent::FloatingUpdated` so hosts can validate hit-test geometry, refresh Z-order layers, and trigger persistence independently.
 - **Schema v4 flat-arena persistence (`feature = "serde"`)**: iterative flat node arena (`DOCK_DOCUMENT_SCHEMA_VERSION = 4`) immune to recursion-depth limits, compact JSON output, typed `PersistenceError` validation with atomic rollback, durable `ExternalKey` placeholders for unloaded plugins, and DPI-aware `ViewportPlacement`.
 - **Analytic motion (`feature = "motion"`)**: interruptible critically-damped spring and cubic-bezier layout/overlay transitions respecting reduced-motion preferences.
 - **Dear ImGui-parity multiview protocol (`feature = "multiview"`)**: `pop_out`, `dock_back`, `dock_back_to_primary`, `recover_surface_to_primary`, live desktop tear-off with provisional ghost surfaces, and host-executed `DockEffect` commands.
@@ -48,7 +49,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 ```toml
 [dependencies]
-dockspace = { version = "0.8", features = ["motion", "multiview", "serde"] }
+dockspace = { version = "0.9", features = ["motion", "multiview", "serde"] }
 ```
 
 ```rust

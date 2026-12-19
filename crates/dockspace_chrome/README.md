@@ -8,7 +8,7 @@ Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu
 
 ```toml
 [dependencies]
-dockspace_chrome = "0.8"
+dockspace_chrome = "0.9"
 ```
 
 ## Highlights

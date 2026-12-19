@@ -52,10 +52,10 @@ With `native-multiview`, restored placement includes the last normal bounds and 
 
 ```toml
 # Default (gpui-pre -> official gpui 0.3.0 + motion)
-gpui_kit_dockspace = { version = "0.8", features = ["motion", "serde", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.9", features = ["motion", "serde", "native-multiview"] }
 
 # gpui-fast consumer (IMPORTANT: disable default features so gpui-pre is NOT pulled in!)
-gpui_kit_dockspace = { version = "0.8", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+gpui_kit_dockspace = { version = "0.9", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 | Feature | Default | Description |
