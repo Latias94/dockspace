@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,8 @@ use dockspace::{
     ContainerChromeKind, ContainerChromeQuery, DesktopDragInput, DockError, DockEvent, DockLayout,
     Dockspace, DragSource, FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection,
     LayoutMetrics, LogicalPoint, LogicalRect, NodeId, PaneSizing, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabKey, TabMemberInfo, TabSelection, ZoomTarget, select_tab_keys,
+    SurfaceLayout, TabKey, TabMemberInfo, TabSelection, WorkspaceInstanceId, ZoomTarget,
+    select_tab_keys,
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Keystroke, Pixels,
@@ -77,6 +79,8 @@ struct TabScroll {
 /// Use [`Self::edit`] for core operations without a dedicated GPUI method.
 pub struct DockWorkspace {
     pub(crate) core: Dockspace,
+    pub(crate) bound_core: (WorkspaceInstanceId, u64),
+    pub(crate) host_session: u64,
     pub(crate) windows: WindowRegistry,
     pub(crate) panels: BTreeMap<ItemId, AnyDockPanel>,
     pub(crate) skin: Rc<dyn DockChromeSkin>,
@@ -128,12 +132,10 @@ impl DockWorkspace {
         let style = DockStyle::default();
         core.config_mut().floating_title_height = f64::from(style.metrics.floating_title_height);
         core.emit_open_pop_out_effects();
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, Self::flush_effects);
-        });
-        Self {
+        let workspace = Self {
             windows: WindowRegistry::new(core.primary_surface()),
+            bound_core: (core.instance_id(), core.reset_generation()),
+            host_session: 0,
             last_geometry_version: core.geometry_version(),
             core,
             panels: BTreeMap::new(),
@@ -166,12 +168,44 @@ impl DockWorkspace {
                 dockspace::MotionPreference::Unknown,
             )),
             _subscriptions: [keyboard, quit],
+        };
+        if let Some(stamp) = workspace.stamp_for(workspace.core.primary_surface()) {
+            workspace.defer_flush(stamp, cx);
         }
+        workspace
+    }
+
+    fn defer_flush(&self, stamp: Stamp, cx: &mut Context<Self>) {
+        let session = self.window_session(stamp);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                if session.current(ws) {
+                    ws.flush_effects(cx);
+                }
+            });
+        });
     }
 
     /// Reads the authoritative layout controller.
     pub const fn dockspace(&self) -> &Dockspace {
         &self.core
+    }
+
+    /// Replaces the controller while keeping the mounted primary window and registered panels.
+    /// Returns [`DockError::InvalidLayout`] if the primary surface IDs differ.
+    pub fn replace_dockspace(
+        &mut self,
+        core: Dockspace,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        if core.primary_surface() != self.core.primary_surface() {
+            return Err(DockError::InvalidLayout(
+                "primary surface id does not match workspace main surface",
+            ));
+        }
+        self.edit(cx, |current| *current = core);
+        Ok(())
     }
 
     /// Edits the layout and dispatches its committed events and window effects.
@@ -183,6 +217,21 @@ impl DockWorkspace {
 
     /// Distributes pending core effects and refreshes all mounted surfaces.
     pub fn flush_effects(&mut self, cx: &mut Context<Self>) {
+        let identity = (self.core.instance_id(), self.core.reset_generation());
+        if self.bound_core != identity {
+            self.host_session = self
+                .host_session
+                .checked_add(1)
+                .expect("host session exhausted");
+            self.bound_core = identity;
+            self.menu = None;
+            self.clear_interaction(cx);
+            self.scroll.clear();
+            self.focused_nodes.clear();
+            self.focused_panes.clear();
+            self.last_geometry_version = self.core.geometry_version();
+            self.reconcile_windows(cx);
+        }
         self.cancel_stale_primary_close();
         for surface in self.core.surfaces() {
             // An empty Central anchor stays valid in core even after its last tab leaves.
@@ -193,7 +242,6 @@ impl DockWorkspace {
         for effect in self.core.drain_effects() {
             self.apply_effect(effect, cx);
         }
-        // An edit can replace the entire core with one whose counters happen to match.
         let events = self.core.drain_events();
         let saw_layout_changed = events
             .iter()
@@ -340,7 +388,7 @@ impl DockWorkspace {
         }
         #[cfg(feature = "native-multiview")]
         if appearance_changed {
-            Self::sync_native_theme(cx);
+            self.sync_native_theme(cx);
         }
     }
 
@@ -499,9 +547,6 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         self.core.reset_layout(layout)?;
-        self.clear_interaction(cx);
-        self.focused_nodes.clear();
-        self.focused_panes.clear();
         self.flush_effects(cx);
         Ok(())
     }
@@ -547,9 +592,6 @@ impl DockWorkspace {
         let report = self
             .core
             .load_document_with_policy(document, keys, policy, is_known)?;
-        self.clear_interaction(cx);
-        self.focused_nodes.clear();
-        self.focused_panes.clear();
         self.flush_effects(cx);
         Ok(report)
     }
@@ -678,7 +720,7 @@ impl DockWorkspace {
         if let CloseOutcome::Pending(plan) = &outcome
             && !existing
         {
-            Self::dispatch_close_plan(plan.clone(), window, cx);
+            self.dispatch_close_plan(plan.clone(), window, cx);
         }
         Ok(outcome)
     }
@@ -782,23 +824,36 @@ impl DockWorkspace {
         if scope != CloseScope::Surface(self.core.primary_surface()) {
             return self.can_close_scope(scope, cx);
         }
-        let policy = self.core.policy();
-        !policy.locked
-            && self.core.close_scope_items(scope).is_ok_and(|items| {
-                items.iter().all(|item| {
-                    policy.effective_close(*item) != dockspace::ClosePolicy::Disabled
-                        && self.panels.get(item).is_none_or(|panel| panel.closable(cx))
-                })
-            })
+        !self.core.policy().locked && self.members_closable(scope, cx)
     }
 
     pub(crate) fn can_close_scope(&self, scope: CloseScope, cx: &App) -> bool {
-        self.core.can_close_scope(scope).is_ok()
-            && self.core.close_scope_items(scope).is_ok_and(|items| {
-                items
-                    .iter()
-                    .all(|item| self.panels.get(item).is_none_or(|panel| panel.closable(cx)))
+        if let CloseScope::Item(item) = scope {
+            return self.core.can_close_item(item).is_ok()
+                && self
+                    .panels
+                    .get(&item)
+                    .is_none_or(|panel| panel.closable(cx));
+        }
+        self.core.can_close_scope(scope).is_ok() && self.members_closable(scope, cx)
+    }
+
+    fn members_closable(&self, scope: CloseScope, cx: &App) -> bool {
+        let primary = scope == CloseScope::Surface(self.core.primary_surface());
+        self.core
+            .visit_scope_items(scope, |item| {
+                if (primary && self.core.can_close_item(item).is_err())
+                    || self
+                        .panels
+                        .get(&item)
+                        .is_some_and(|panel| !panel.closable(cx))
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
             })
+            .is_ok_and(|flow| flow.is_continue())
     }
 
     pub(crate) fn source_items(&self, source: DragSource) -> Vec<ItemId> {
@@ -976,10 +1031,7 @@ impl DockWorkspace {
         }) && self.gesture.is_some_and(|gesture| gesture.stamp() == stamp)
         {
             self.clear_interaction(cx);
-            let weak = cx.weak_entity();
-            cx.defer(move |cx| {
-                let _ = weak.update(cx, Self::flush_effects);
-            });
+            self.defer_flush(stamp, cx);
         }
         let rect = LogicalRect::new(
             0.0,
@@ -1303,7 +1355,16 @@ impl DockWorkspace {
         };
         match key {
             TabKey::Item(item) => dirty(item),
-            TabKey::Layout(node) => self.core.items_in_node(node).into_iter().any(dirty),
+            TabKey::Layout(node) => self
+                .core
+                .visit_scope_items(CloseScope::Node(node), |item| {
+                    if dirty(item) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_ok_and(|flow| flow.is_break()),
         }
     }
 
@@ -1370,6 +1431,30 @@ mod revision_tests {
     use super::*;
     use dockspace::{DockNode, DockPolicy, MAIN_SURFACE};
     use gpui::{AppContext as _, TestAppContext};
+
+    #[gpui::test]
+    fn direct_reset_and_replacement_clear_reused_node_state(cx: &mut TestAppContext) {
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let core = || Dockspace::from_layout(layout.clone(), DockPolicy::default()).unwrap();
+        let workspace = cx.new(|cx| DockWorkspace::new(core(), cx));
+        workspace.update(cx, |ws, cx| {
+            let node = ws.core.item_location(item).unwrap().node;
+            ws.sync_scroll(node, 42., Some((item.into(), 0)));
+            ws.focus_node(MAIN_SURFACE, node, cx);
+            let session = ws.host_session;
+            ws.replace_dockspace(core(), cx).unwrap();
+            assert_eq!(ws.core.item_location(item).unwrap().node, node);
+            assert!(ws.scroll.is_empty());
+            assert!(ws.focused_nodes.is_empty());
+            assert_eq!(ws.host_session, session + 1);
+            ws.edit(cx, |core| core.reset_layout(layout.clone()))
+                .unwrap();
+            assert_eq!(ws.host_session, session + 2);
+            ws.flush_effects(cx);
+            assert_eq!(ws.host_session, session + 2);
+        });
+    }
 
     #[gpui::test]
     fn replacing_core_at_same_revision_prunes_scroll_and_focus(cx: &mut TestAppContext) {

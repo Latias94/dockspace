@@ -81,6 +81,7 @@ impl TabBar {
 
 pub(crate) struct FrameGeometry {
     pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) viewport: gpui::Size<Pixels>,
     pub(crate) scale: f32,
     pub(crate) mounted: BTreeSet<ItemId>,
     pub(crate) focus: FocusHandle,
@@ -1920,6 +1921,7 @@ impl Element for DockspaceElement {
         };
         window.set_focus_handle(&self.focus, cx);
         let ws = self.workspace.read(cx);
+        let session = ws.window_session(self.stamp);
         let (skin, style, direction) = (ws.skin.clone(), ws.style.clone(), ws.direction);
         let surface = self.stamp.surface;
         let (focused_node, focused_item) = if window.is_window_active() {
@@ -1935,6 +1937,7 @@ impl Element for DockspaceElement {
             (None, None)
         };
         let scale = window.scale_factor();
+        let viewport = window.viewport_size();
         let (painting, frame) = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let mut painter = Painter {
                 window,
@@ -1958,6 +1961,7 @@ impl Element for DockspaceElement {
                 },
                 frame: FrameGeometry {
                     bounds,
+                    viewport,
                     scale,
                     mounted: BTreeSet::new(),
                     focus: self.focus.clone(),
@@ -1974,6 +1978,9 @@ impl Element for DockspaceElement {
             painter.compose(&layout);
             (painter.painting, painter.frame)
         });
+        if !session.matches(self.workspace.read(cx), window) {
+            return Painting::default();
+        }
         self.workspace
             .update(cx, |ws, cx| ws.record_frame(self.stamp, frame, window, cx));
         painting

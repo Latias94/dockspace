@@ -471,6 +471,427 @@ fn tabs_layout() -> DockLayout {
     DockLayout::single(DockNode::central_tabs([A, B]))
 }
 
+fn new_core(layout: DockLayout) -> Dockspace {
+    Dockspace::from_layout(layout, DockPolicy::default()).unwrap()
+}
+
+#[gpui::test]
+fn audit309_old_confirmation_must_not_close_new_document(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(B));
+    let (_, panel) = work.panel(B, "Old B");
+    let old = work.update(|ws, window, cx| request_token(ws, window, cx, B));
+    work.ui.run_until_parked();
+    assert_eq!(panel.close_requests.take(), [old]);
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            *core = Dockspace::from_layout(tabs_layout(), confirm_policy(A)).unwrap();
+        });
+    });
+    let (_, new_panel) = work.panel(A, "New A");
+    let fresh = work.update(|ws, window, cx| request_token(ws, window, cx, A));
+    work.ui.run_until_parked();
+    assert_eq!(new_panel.close_requests.take(), [fresh]);
+    work.update(|ws, _, cx| {
+        assert_eq!(
+            ws.resolve_close(old, CloseDecision::Approve, cx),
+            CloseResolution::Stale
+        );
+        assert!(ws.dockspace().is_item_open(A));
+        assert!(ws.dockspace().is_close_token_valid(fresh));
+    });
+}
+
+#[gpui::test]
+fn audit309_core_replacement_retires_removed_window(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(
+        cx,
+        with_pop_out("Old", placement(20., 440.)),
+        DockPolicy::default(),
+    );
+    assert_eq!(cx.windows().len(), 2);
+    let primary = get_handle(&mut work, MAIN_SURFACE);
+    work.update(|ws, _, cx| ws.edit(cx, |core| *core = new_core(tabs_layout())));
+    work.ui.run_until_parked();
+    work.frame();
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(cx.windows(), [primary]);
+    assert!(work.read(|ws| ws.surface_instance_id(POP_OUT)).is_none());
+    assert_eq!(work.read(|ws| ws.dockspace().surfaces()), [MAIN_SURFACE]);
+}
+
+fn release_over_second_tab(
+    work: &mut Fixture,
+    edit: impl FnOnce(&mut DockWorkspace, &mut Context<DockWorkspace>),
+) -> (
+    dockspace::ExternalDropTarget,
+    Vec<dockspace::ExternalDropTarget>,
+) {
+    work.panel(A, "Left");
+    work.panel(B, "Right");
+    work.frame();
+    let at = work.tab(B).center();
+    let original = work.tabs(A);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let deliveries = calls.clone();
+    let weak = work.ws.downgrade();
+    let accepted = work.update(|ws, window, cx| {
+        ws.on_external_drop(move |target, _, cx| {
+            weak.update(cx, |_, _| deliveries.borrow_mut().push(target))
+                .unwrap();
+        });
+        let target = ws
+            .finish_external_drag(MAIN_SURFACE, at, window, cx)
+            .expect("release");
+        assert_eq!(target.surface, MAIN_SURFACE);
+        assert_eq!(target.node, Some(original));
+        assert!(target.tab_index.is_some());
+        edit(ws, cx);
+        target
+    });
+    work.ui.run_until_parked();
+    work.frame();
+    (accepted, calls.take())
+}
+
+#[gpui::test]
+fn audit309_deferred_external_drop_rechecks_replaced_target(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let (target, calls) = release_over_second_tab(&mut work, |ws, cx| {
+        ws.reset_layout(tabs_layout(), cx).unwrap();
+        assert!(ws.last_layout(MAIN_SURFACE).is_none());
+        assert!(ws.tab_bounds(MAIN_SURFACE, B.into()).is_none());
+    });
+    assert_ne!(target.node, Some(work.tabs(A)));
+    assert_eq!(calls.len(), 0);
+}
+
+#[gpui::test]
+fn raw_reset_and_same_id_replacement_cancel_deferred_drop(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    for replace in [true, false] {
+        let (_, calls) = release_over_second_tab(&mut work, |ws, cx| {
+            ws.edit(cx, |core| {
+                if replace {
+                    *core = new_core(tabs_layout());
+                } else {
+                    core.reset_layout(tabs_layout()).unwrap();
+                }
+            });
+            assert!(ws.last_layout(MAIN_SURFACE).is_none());
+            assert!(ws.tab_bounds(MAIN_SURFACE, A.into()).is_none());
+        });
+        assert_eq!(calls.len(), 0);
+    }
+}
+
+#[gpui::test]
+fn unrelated_pop_out_edit_preserves_exact_deferred_drop(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A, B])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([C, D])),
+        ),
+    ])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (accepted, calls) = release_over_second_tab(&mut work, |ws, cx| {
+        let version = ws.dockspace().version();
+        assert!(ws.edit(cx, |core| core.activate_item(D)).unwrap());
+        assert_ne!(ws.dockspace().version(), version);
+    });
+    assert_eq!(calls, [accepted]);
+}
+
+#[gpui::test]
+fn swapped_tab_neighbors_cancel_deferred_drop_at_same_index(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let node = work.tabs(A);
+    work.panel(A, "Equal");
+    work.panel(B, "Equal");
+    work.frame();
+    let at = work.tab(B).center();
+    let calls = Rc::new(Cell::new(0));
+    let delivered = calls.clone();
+    work.ui.update(|window, cx| {
+        let accepted = work.ws.update(cx, |ws, cx| {
+            ws.on_external_drop(move |_, _, _| delivered.set(delivered.get() + 1));
+            let target = ws
+                .finish_external_drag(MAIN_SURFACE, at, window, cx)
+                .unwrap();
+            assert_eq!(target.node, Some(node));
+            assert!(target.tab_index.is_some());
+            assert!(
+                ws.edit(cx, |core| core.reorder_tab(node, B.into(), 0))
+                    .unwrap()
+            );
+            target
+        });
+        // Present a fresh frame before the deferred callback. The numeric gap survives.
+        window.draw(cx).clear(cx);
+        work.ws.update(cx, |ws, cx| {
+            let preview = ws
+                .update_external_drag(MAIN_SURFACE, at, window, cx)
+                .unwrap();
+            assert_eq!(preview.target, Some(accepted));
+            ws.clear_external_drag(cx);
+        });
+    });
+    work.ui.run_until_parked();
+    assert_eq!(work.order(node), [B, A]);
+    assert_eq!(calls.get(), 0);
+}
+
+#[gpui::test]
+fn same_tick_surface_reflow_cancels_deferred_drop(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let (_, calls) = release_over_second_tab(&mut work, |ws, cx| {
+        ws.set_direction(LayoutDirection::Rtl, cx);
+    });
+    assert_eq!(calls.len(), 0);
+}
+
+#[cfg(feature = "serde")]
+#[gpui::test]
+fn raw_document_load_invalidates_drop_before_redraw(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let mut keys = dockspace::ItemKeyMap::new();
+    keys.bind(A, "editor").unwrap();
+    keys.bind(B, "runbook").unwrap();
+    let document = work.read(|ws| ws.save_document(&keys, None).unwrap());
+    let (_, calls) = release_over_second_tab(&mut work, |ws, cx| {
+        ws.edit(cx, |core| core.load_document(document, &mut keys, |_| true))
+            .unwrap();
+        assert!(ws.last_layout(MAIN_SURFACE).is_none());
+        assert!(ws.tab_bounds(MAIN_SURFACE, B.into()).is_none());
+    });
+    assert_eq!(calls.len(), 0);
+}
+
+#[gpui::test]
+fn explicit_replacement_rejects_primary_change_and_raw_edit_rebinds_the_mount(
+    cx: &mut TestAppContext,
+) {
+    let mut layout = with_pop_out("Old", placement(20., 440.));
+    let mut work = Fixture::new(cx, layout.clone(), DockPolicy::default());
+    let primary = get_handle(&mut work, MAIN_SURFACE);
+    let old_pop = get_handle(&mut work, POP_OUT);
+    layout.surfaces.swap(0, 1);
+    work.update(|ws, _, cx| {
+        let identity = ws.dockspace().instance_id();
+        let instance = ws.surface_instance_id(MAIN_SURFACE);
+        assert!(matches!(
+            ws.replace_dockspace(new_core(layout.clone()), cx),
+            Err(dockspace::DockError::InvalidLayout(_))
+        ));
+        assert_eq!(ws.dockspace().instance_id(), identity);
+        assert_eq!(ws.surface_window_handle(POP_OUT), Some(old_pop));
+        assert!(ws.last_layout(MAIN_SURFACE).is_some());
+        ws.edit(cx, |core| *core = new_core(layout));
+        assert_eq!(ws.surface_instance_id(POP_OUT), instance);
+        assert_eq!(ws.surface_window_handle(POP_OUT), Some(primary));
+    });
+    work.frame();
+    assert_eq!(cx.windows().len(), 2);
+    assert!(!cx.windows().contains(&old_pop));
+    assert_ne!(get_handle(&mut work, MAIN_SURFACE), primary);
+    assert!(work.read(|ws| ws.tab_bounds(POP_OUT, B.into())).is_some());
+}
+
+#[gpui::test]
+fn explicit_replacement_refreshes_survivors_and_opens_missing_pop_outs(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(
+        cx,
+        with_pop_out("Old", placement(20., 440.)),
+        DockPolicy::default(),
+    );
+    work.panel(B, "Derived");
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    frame(&mut pop);
+    let extra = SurfaceId::const_new::<30>();
+    let requested = placement(65., 610.);
+    let mut layout = with_pop_out("Updated", requested);
+    layout.surfaces.push(DockSurface::new(
+        extra,
+        DockRoot::new(RootId::const_new::<30>(), DockNode::tabs([C])),
+    ));
+    work.update(|ws, _, cx| {
+        assert!(ws.last_layout(POP_OUT).is_some());
+        ws.replace_dockspace(new_core(layout), cx).unwrap();
+        for surface in [MAIN_SURFACE, POP_OUT] {
+            assert!(ws.last_layout(surface).is_none());
+            assert!(ws.focused_node(surface).is_none());
+        }
+        assert!(ws.tab_bounds(POP_OUT, B.into()).is_none());
+        assert_eq!(ws.desired_placement(POP_OUT).unwrap().placement, requested);
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 3);
+    assert_ne!(get_handle(&mut work, extra), handle);
+    assert_eq!(get_handle(&mut work, POP_OUT), handle);
+    assert_eq!(pop.window_title().as_deref(), Some("Updated"));
+    assert_eq!(
+        pop.update(|window, _| window.viewport_size().width),
+        px(610.)
+    );
+
+    let derived = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B])),
+        ),
+    ])
+    .unwrap();
+    work.update(|ws, _, cx| ws.replace_dockspace(new_core(derived), cx).unwrap());
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    assert_eq!(get_handle(&mut work, POP_OUT), handle);
+    assert_eq!(pop.window_title().as_deref(), Some("Derived"));
+    assert!(work.read(|ws| ws.desired_placement(POP_OUT)).is_none());
+    assert!(
+        work.read(|ws| ws.applied_placement_version(POP_OUT))
+            .is_none()
+    );
+    work.panel(B, "Renamed");
+    work.ui.run_until_parked();
+    assert_eq!(pop.window_title().as_deref(), Some("Renamed"));
+}
+
+#[gpui::test]
+fn explicit_replacement_resets_scroll_on_reused_pop_out_node(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B, C, D, E, F])),
+        )
+        .with_viewport_placement(placement(20., 440.)),
+    ])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout.clone(), DockPolicy::default());
+    for item in [B, C, D, E, F] {
+        work.panel(item, "A long pane title that creates tab overflow");
+    }
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    frame(&mut pop);
+    let node = work.tabs(B);
+    let first = work.read(|ws| ws.tab_bounds(POP_OUT, B.into()).unwrap());
+    pop.simulate_event(ScrollEvent {
+        position: first.center(),
+        delta: ScrollDelta::Lines(point(0., -100.)),
+        ..ScrollEvent::default()
+    });
+    frame(&mut pop);
+    assert!(work.read(|ws| ws.tab_bounds(POP_OUT, B.into())).is_none());
+    assert!(work.read(|ws| ws.tab_bounds(POP_OUT, F.into())).is_some());
+    work.update(|ws, _, cx| ws.replace_dockspace(new_core(layout), cx).unwrap());
+    frame(&mut pop);
+    assert_eq!(get_handle(&mut work, POP_OUT), handle);
+    assert_eq!(work.tabs(B), node);
+    assert_eq!(
+        work.read(|ws| ws.tab_bounds(POP_OUT, B.into())),
+        Some(first)
+    );
+}
+
+#[gpui::test]
+fn explicit_replacement_retires_ghost_before_reusing_surface(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let (_, state) = work.panel(A, "Editor");
+    work.update(|ws, _, _| ws.set_desktop_drag_sampler(|_, _| Some(outside_sample())));
+    work.frame();
+    let start = work.tab(A).center();
+    work.press(start);
+    work.drag_to(point(px(600.), px(300.)), Modifiers::none());
+    let surface = work.read(DockWorkspace::provisional_surface).unwrap();
+    let ghost = get_handle(&mut work, surface);
+    let mut preview = VisualTestContext::from_window(ghost, cx);
+    work.frame();
+    frame(&mut preview);
+    assert!(state.paints.borrow().contains(&ghost.window_id()));
+    let mut layout = with_pop_out("Real", placement(20., 440.));
+    layout.surfaces[1].id = surface;
+    work.update(|ws, _, cx| {
+        let old = ws.surface_instance_id(surface);
+        ws.replace_dockspace(new_core(layout), cx).unwrap();
+        assert_ne!(ws.surface_instance_id(surface), old);
+        assert!(!ws.has_active_gesture());
+        assert!(ws.provisional_surface().is_none());
+    });
+    state.paints.borrow_mut().clear();
+    work.frame();
+    assert_eq!(cx.windows().len(), 2);
+    assert!(!cx.windows().contains(&ghost));
+    let mut pop = VisualTestContext::from_window(get_handle(&mut work, surface), cx);
+    frame(&mut pop);
+    assert_eq!(pop.window_title().as_deref(), Some("Real"));
+    assert!(state.paints.borrow().contains(&work.window.window_id()));
+    assert!(work.read(|ws| ws.tab_bounds(surface, B.into())).is_some());
+}
+
+#[gpui::test]
+fn replacement_never_inherits_a_closing_pop_out(cx: &mut TestAppContext) {
+    let layout = with_pop_out("Document", placement(20., 440.));
+    let mut work = Fixture::new(cx, layout.clone(), DockPolicy::default());
+    let old = get_handle(&mut work, POP_OUT);
+    work.update(|ws, _, cx| {
+        let instance = ws.surface_instance_id(POP_OUT);
+        ws.close_all_pop_out_windows(cx);
+        ws.replace_dockspace(new_core(layout), cx).unwrap();
+        assert_ne!(instance, ws.surface_instance_id(POP_OUT));
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    assert!(!cx.windows().contains(&old));
+    assert_ne!(get_handle(&mut work, POP_OUT), old);
+    assert_eq!(
+        work.read(|ws| ws.dockspace().item_location(B).unwrap().surface),
+        POP_OUT
+    );
+}
+
+#[gpui::test]
+fn stale_os_close_cannot_close_reused_pop_out(cx: &mut TestAppContext) {
+    let layout = with_pop_out("Document", placement(20., 440.));
+    let mut work = Fixture::new(cx, layout.clone(), DockPolicy::default());
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    assert!(!pop.simulate_close());
+    work.update(|ws, _, cx| ws.replace_dockspace(new_core(layout), cx).unwrap());
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    assert_eq!(get_handle(&mut work, POP_OUT), handle);
+    assert!(work.read(|ws| ws.dockspace().is_item_open(B)));
+    assert!(!pop.simulate_close());
+    pop.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(!work.read(|ws| ws.dockspace().is_item_open(B)));
+}
+
+#[gpui::test]
+fn stale_primary_close_cannot_remove_replacement_empty_window(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(A));
+    let primary = get_handle(&mut work, MAIN_SURFACE);
+    work.update(|ws, window, cx| {
+        assert!(!ws.request_primary_window_close(window, cx));
+        let token = ws.pending_close_plans()[0].pending_items[0].token;
+        assert!(matches!(
+            ws.resolve_close(token, CloseDecision::Approve, cx),
+            CloseResolution::Completed { .. }
+        ));
+        assert_eq!(ws.dockspace().all_items(), [] as [ItemId; 0]);
+        ws.replace_dockspace(new_core(DockLayout::single(DockNode::central_tabs([]))), cx)
+            .unwrap();
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows(), [primary]);
+    work.frame();
+    assert!(work.read(|ws| ws.last_layout(MAIN_SURFACE).is_some()));
+}
+
 fn main_surface(node: DockNode) -> DockSurface {
     DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, node))
 }
@@ -2121,9 +2542,11 @@ fn async_pop_out_reuses_surface_id_with_new_instance_and_latest_placement(cx: &m
         ws.reset_layout(tabs_layout(), cx).unwrap();
         ws.reset_layout(with_pop_out("New", placement(40.0, 530.0)), cx)
             .unwrap();
-        let latest = ws.surface_instance_id(POP_OUT).unwrap();
+        let pending = ws.surface_instance_id(POP_OUT).unwrap();
         ws.reset_layout(with_pop_out("Latest", placement(60.0, 610.0)), cx)
             .unwrap();
+        let latest = ws.surface_instance_id(POP_OUT).unwrap();
+        assert!(latest > pending && pending > old);
         let revision = ws.desired_placement(POP_OUT).unwrap();
         assert_eq!(revision.placement, placement(60.0, 610.0));
         (old, latest, revision.version)

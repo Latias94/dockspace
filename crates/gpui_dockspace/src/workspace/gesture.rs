@@ -2,7 +2,7 @@ use dockspace::{
     Axis, DesktopDragInput, DockError, DockSide, DragHoverState, DragModifiers, DragSource,
     DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, JunctionId, LogicalPoint,
     LogicalRect, NodeId, ResizeEdge, SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId,
-    TabDropSlot, TabKey,
+    SurfaceLayout, TabDropSlot, TabKey,
 };
 use gpui::{
     App, Context, CursorStyle, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -11,7 +11,91 @@ use gpui::{
 
 use super::{DockWorkspace, Metrics, offset_in};
 use crate::element::{DropHit, FrameGeometry, local_point};
-use crate::multiview_bridge::{Stamp, sample_desktop};
+use crate::multiview_bridge::{Stamp, WindowSession, sample_desktop};
+
+#[derive(PartialEq)]
+struct TabGapContext {
+    tabs_node: NodeId,
+    index: usize,
+    header_bounds: LogicalRect,
+    before: Option<TabKey>,
+    after: Option<TabKey>,
+}
+
+impl TabGapContext {
+    fn at(layout: &SurfaceLayout, target: ExternalDropTarget) -> Option<Self> {
+        let index = target.tab_index?;
+        let tabs = layout.tabs(target.node?)?;
+        let (before, after) = tabs.members.split_at_checked(index)?;
+        Some(Self {
+            tabs_node: tabs.node,
+            index,
+            header_bounds: tabs.header_bounds?,
+            before: before.last().map(|member| member.key),
+            after: after.first().map(|member| member.key),
+        })
+    }
+}
+
+struct AcceptedDrop {
+    session: WindowSession,
+    position: Point<Pixels>,
+    target: ExternalDropTarget,
+    gap: Option<TabGapContext>,
+}
+
+impl AcceptedDrop {
+    fn revalidate(
+        &self,
+        ws: &DockWorkspace,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ExternalDropTarget> {
+        if !self.session.matches(ws, window) {
+            return None;
+        }
+        let stamp = self.session.stamp;
+        let frame = ws.mounted_frame(stamp, window)?;
+        let layout = ws.last_layout(stamp.surface)?;
+        if frame.viewport != window.viewport_size()
+            || (frame.scale - window.scale_factor()).abs() > f32::EPSILON
+        {
+            return None;
+        }
+        let metrics = Metrics {
+            chrome: &ws.style.metrics,
+            panels: &ws.panels,
+            cx,
+        };
+        let mut live = ws
+            .core
+            .solve(stamp.surface, layout.bounds, ws.direction, &metrics)
+            .ok()?;
+        // Drag feedback can disappear on release without moving the painted hit regions.
+        live.overlay.clone_from(&layout.overlay);
+        live.motion_active = layout.motion_active;
+        if live != *layout || TabGapContext::at(&live, self.target) != self.gap {
+            return None;
+        }
+        let mut update = DragUpdate::local(
+            stamp.surface,
+            local_point(self.position, frame.bounds.origin)?,
+            live.bounds,
+            ws.direction,
+            ws.now(cx),
+        );
+        update.tab_slot = match frame.drop_at(ws, self.position, window) {
+            DropHit::Blocked => return None,
+            DropHit::Gap(slot) => Some(slot),
+            DropHit::Outside => None,
+        };
+        ws.core
+            .resolve_external_drop(&update, &metrics)
+            .ok()?
+            .target
+            .filter(|target| *target == self.target)
+    }
+}
 
 const CHROME_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(130);
 const DRAG_SCROLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
@@ -297,14 +381,16 @@ impl DockWorkspace {
             return;
         }
         let delay = target.as_ref().map(|_| {
+            let session = self.window_session(stamp);
             let timer = cx.background_executor().timer(CHROME_HOVER_DELAY);
             cx.spawn(async move |weak, cx| {
                 timer.await;
                 let _ = weak.update(cx, |ws, cx| {
-                    if let Some(hover) = ws
-                        .chrome_hover
-                        .as_mut()
-                        .filter(|hover| hover.stamp == stamp)
+                    if session.current(ws)
+                        && let Some(hover) = ws
+                            .chrome_hover
+                            .as_mut()
+                            .filter(|hover| hover.stamp == stamp)
                     {
                         hover.revealed = true;
                         cx.notify();
@@ -981,14 +1067,21 @@ impl DockWorkspace {
         {
             let weak = cx.weak_entity();
             let stamp = self.window_stamp(window)?;
+            let gap = TabGapContext::at(self.last_layout(surface)?, target);
+            if target.tab_index.is_some() && gap.is_none() {
+                return None;
+            }
+            let accepted = AcceptedDrop {
+                session: self.window_session(stamp),
+                position,
+                target,
+                gap,
+            };
             window.defer(cx, move |window, cx| {
-                if weak.upgrade().is_some_and(|workspace| {
-                    let ws = workspace.read(cx);
-                    ws.window_stamp(window) == Some(stamp)
-                        && ws.frame(stamp).is_some_and(|frame| {
-                            frame.drop_at(ws, position, window) != DropHit::Blocked
-                        })
-                }) {
+                let live = weak
+                    .upgrade()
+                    .and_then(|workspace| accepted.revalidate(workspace.read(cx), window, cx));
+                if let Some(target) = live {
                     handler(target, window, cx);
                 }
             });
@@ -1029,18 +1122,23 @@ impl DockWorkspace {
         if self.hover_timer.as_ref().map(|timer| timer.deadline) == deadline {
             return;
         }
-        self.hover_timer = deadline.map(|deadline| {
+        self.hover_timer = deadline.and_then(|deadline| {
+            let session = self.window_session(self.hover?.stamp);
             let timer = cx
                 .background_executor()
                 .timer(deadline.saturating_sub(self.now(cx)));
             let task = cx.spawn(async move |weak, cx| {
                 timer.await;
-                let _ = weak.update(cx, Self::poll_hover);
+                let _ = weak.update(cx, |ws, cx| {
+                    if session.current(ws) {
+                        ws.poll_hover(cx);
+                    }
+                });
             });
-            HoverTimer {
+            Some(HoverTimer {
                 deadline,
                 _task: task,
-            }
+            })
         });
     }
 
@@ -1055,11 +1153,18 @@ impl DockWorkspace {
             });
         if !near_tab_edge {
             self.drag_scroll_task = None;
-        } else if self.drag_scroll_task.is_none() {
+        } else if self.drag_scroll_task.is_none()
+            && let Some(hover) = self.hover
+        {
+            let session = self.window_session(hover.stamp);
             let timer = cx.background_executor().timer(DRAG_SCROLL_INTERVAL);
             self.drag_scroll_task = Some(cx.spawn(async move |weak, cx| {
                 timer.await;
-                let _ = weak.update(cx, Self::poll_drag_scroll);
+                let _ = weak.update(cx, |ws, cx| {
+                    if session.current(ws) {
+                        ws.poll_drag_scroll(cx);
+                    }
+                });
             }));
         }
     }
@@ -1114,12 +1219,15 @@ impl DockWorkspace {
         if self.frame(stamp).and_then(offset) == offset(next) {
             return;
         }
+        let session = self.window_session(stamp);
         let weak = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |ws, cx| {
-                if let Some(hover) = ws.hover.filter(|hover| {
-                    !hover.external && hover.stamp == stamp && ws.core.is_dragging()
-                }) {
+                if session.matches(ws, window)
+                    && let Some(hover) = ws.hover.filter(|hover| {
+                        !hover.external && hover.stamp == stamp && ws.core.is_dragging()
+                    })
+                {
                     ws.update_drag(stamp, hover.at, hover.modifiers, window, cx);
                     ws.flush_effects(cx);
                 }

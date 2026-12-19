@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use dockspace::{
     DesktopDragInput, DockEffect, ItemId, PhysicalRect, SurfaceId, SurfaceLayout,
-    ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState,
+    ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState, WorkspaceInstanceId,
 };
 use gpui::{
     AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, SharedString,
@@ -61,6 +61,28 @@ pub trait PopOutWindowCustomizer: 'static {
 pub(crate) struct Stamp {
     pub(crate) surface: SurfaceId,
     pub(crate) instance: SurfaceInstanceId,
+}
+
+/// A physical window can outlive the document that queued an operation on it.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowSession {
+    pub(crate) stamp: Stamp,
+    host_session: u64,
+    core: WorkspaceInstanceId,
+}
+
+impl WindowSession {
+    fn same_document(self, ws: &DockWorkspace) -> bool {
+        self.host_session == ws.host_session && self.core == ws.bound_core.0
+    }
+
+    pub(crate) fn current(self, ws: &DockWorkspace) -> bool {
+        self.same_document(ws) && ws.windows.get(self.stamp).is_some_and(|slot| !slot.closing)
+    }
+
+    pub(crate) fn matches(self, ws: &DockWorkspace, window: &Window) -> bool {
+        self.current(ws) && ws.window_stamp(window) == Some(self.stamp)
+    }
 }
 
 #[derive(Clone)]
@@ -129,6 +151,7 @@ struct RetiringWindow {
 }
 
 pub(crate) struct WindowRegistry {
+    primary: SurfaceId,
     pub(crate) slots: BTreeMap<SurfaceId, WindowSlot>,
     retiring: BTreeMap<WindowId, RetiringWindow>,
     primary_close: Option<PrimaryClose>,
@@ -142,6 +165,7 @@ pub(crate) struct WindowRegistry {
 impl WindowRegistry {
     pub(crate) fn new(primary: SurfaceId) -> Self {
         Self {
+            primary,
             slots: BTreeMap::from([(
                 primary,
                 WindowSlot::new(SurfaceInstanceId(1), SharedString::default(), None),
@@ -230,6 +254,53 @@ impl WindowRegistry {
 }
 
 impl DockWorkspace {
+    pub(crate) fn window_session(&self, stamp: Stamp) -> WindowSession {
+        WindowSession {
+            stamp,
+            host_session: self.host_session,
+            core: self.bound_core.0,
+        }
+    }
+
+    pub(crate) fn reconcile_windows(&mut self, cx: &mut Context<Self>) {
+        // The previous batch belongs to the old document. Its tokens cannot be applied here.
+        self.windows.primary_close = None;
+        let previous = self.windows.primary;
+        let primary = self.core.primary_surface();
+        let retire: Vec<_> = self
+            .windows
+            .slots
+            .iter()
+            .filter_map(|(&surface, slot)| {
+                (surface != previous
+                    && (slot.ghost.is_some()
+                        || slot.closing
+                        || !slot.ready
+                        || !self.is_pop_out(surface)))
+                .then_some(surface)
+            })
+            .collect();
+        for surface in retire {
+            self.retire_window(surface, cx);
+        }
+        if previous != primary {
+            self.windows.primary = primary;
+            if let Some(slot) = self.windows.slots.remove(&previous) {
+                self.windows.slots.insert(primary, slot);
+            }
+        }
+        for slot in self.windows.slots.values_mut() {
+            slot.frame = None;
+            slot.layout = None;
+            slot.apply_queued = false;
+            slot.activate = false;
+        }
+        // Reset diffs may refer to an old ghost or an intermediate layout in the edit.
+        // Rebuild native window requests from the final durable surfaces, including titles.
+        self.core.drain_effects();
+        self.core.emit_open_pop_out_effects();
+    }
+
     /// Closes live pop-outs and recovers their panels to the primary surface, even under locked policy.
     /// Pending opens are cancelled and their contents are recovered immediately.
     pub fn close_all_pop_out_windows(&mut self, cx: &mut Context<Self>) {
@@ -306,14 +377,14 @@ impl DockWorkspace {
             cx.notify();
             return;
         }
-        if self
+        // A raw controller replacement can rebind the same physical primary window.
+        let Some(stamp) = self
             .windows
-            .get(stamp)
-            .and_then(|slot| slot.handle)
-            .is_none_or(|handle| handle.window_id() != id)
-        {
+            .lookup(id)
+            .filter(|live| live.instance == stamp.instance)
+        else {
             return;
-        }
+        };
         let ghost = self
             .windows
             .slots
@@ -342,7 +413,19 @@ impl DockWorkspace {
                 if self.is_pop_out(surface) {
                     let derive = title.is_none();
                     let title = self.pop_out_title(surface, title, cx);
-                    self.reserve_window(surface, title, placement, None, cx);
+                    if let Some(slot) = self.windows.slots.get_mut(&surface) {
+                        let stamp = slot.stamp(surface);
+                        slot.title = title;
+                        if let Some(placement) = placement {
+                            self.windows.request_placement(stamp, placement);
+                        } else {
+                            slot.desired = None;
+                            slot.applied = None;
+                        }
+                        self.queue_window_apply(stamp, cx);
+                    } else {
+                        self.reserve_window(surface, title, placement, None, cx);
+                    }
                     if let Some(slot) = self.windows.slots.get_mut(&surface) {
                         slot.derived_title = derive;
                     }
@@ -443,8 +526,12 @@ impl DockWorkspace {
                 }
                 if let Some(stamp) = self.stamp_for(surface) {
                     let weak = cx.weak_entity();
+                    let session = self.window_session(stamp);
                     cx.defer(move |cx| {
                         let Some(ws) = weak.upgrade() else { return };
+                        if !session.current(ws.read(cx)) {
+                            return;
+                        }
                         let handle = ws.read(cx).windows.get(stamp).and_then(|slot| slot.handle);
                         if let Some(handle) = handle {
                             let _ = handle.update(cx, |_, window, cx| {
@@ -495,9 +582,18 @@ impl DockWorkspace {
 
     pub(crate) fn activate_surface_window(&mut self, surface: SurfaceId, cx: &mut Context<Self>) {
         if surface == self.core.primary_surface() {
-            if let Some(handle) = self.surface_window_handle(surface) {
+            if let Some(handle) = self.surface_window_handle(surface)
+                && let Some(stamp) = self.stamp_for(surface)
+            {
+                let weak = cx.weak_entity();
+                let session = self.window_session(stamp);
                 cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    if weak
+                        .upgrade()
+                        .is_some_and(|ws| session.current(ws.read(cx)))
+                    {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
                 });
             }
         } else {
@@ -537,7 +633,8 @@ impl DockWorkspace {
             self.windows.request_placement(stamp, placement);
         }
         let weak = cx.weak_entity();
-        cx.defer(move |cx| begin_open(&weak, stamp, cx));
+        let session = self.window_session(stamp);
+        cx.defer(move |cx| begin_open(&weak, session, cx));
     }
 
     pub(crate) fn register_window(
@@ -550,12 +647,15 @@ impl DockWorkspace {
             return false;
         };
         let handle = window.window_handle();
-        if let Some(existing) = slot.handle {
-            return existing == handle;
+        if slot.handle.is_some_and(|existing| existing != handle) {
+            return false;
         }
         #[cfg(feature = "native-multiview")]
         if slot.ghost.is_none() {
             sync_dark_titlebar(window, self.style.theme.is_dark());
+        }
+        if slot.handle.is_some() {
+            return true;
         }
         slot.handle = Some(handle);
         let weak = cx.weak_entity();
@@ -568,23 +668,27 @@ impl DockWorkspace {
     }
 
     #[cfg(feature = "native-multiview")]
-    pub(crate) fn sync_native_theme(cx: &mut Context<Self>) {
+    pub(crate) fn sync_native_theme(&self, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
+        let windows: Vec<_> = self
+            .windows
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.ghost.is_none() && !slot.closing)
+            .filter_map(|(&surface, slot)| {
+                Some((self.window_session(slot.stamp(surface)), slot.handle?))
+            })
+            .collect();
         cx.defer(move |cx| {
             let Some(workspace) = weak.upgrade() else {
                 return;
             };
-            let ws = workspace.read(cx);
-            let is_dark = ws.theme().is_dark();
-            let handles: Vec<_> = ws
-                .windows
-                .slots
-                .values()
-                .filter(|slot| slot.ghost.is_none() && !slot.closing)
-                .filter_map(|slot| slot.handle)
-                .collect();
-            for handle in handles {
-                let _ = handle.update(cx, |_, window, _| sync_dark_titlebar(window, is_dark));
+            for (session, handle) in windows {
+                let ws = workspace.read(cx);
+                if session.current(ws) {
+                    let is_dark = ws.theme().is_dark();
+                    let _ = handle.update(cx, |_, window, _| sync_dark_titlebar(window, is_dark));
+                }
             }
         });
     }
@@ -644,7 +748,8 @@ impl DockWorkspace {
         };
         slot.apply_queued = true;
         let weak = cx.weak_entity();
-        cx.defer(move |cx| apply_window(&weak, stamp, cx));
+        let session = self.window_session(stamp);
+        cx.defer(move |cx| apply_window(&weak, session, cx));
     }
 
     fn open_failed(&mut self, stamp: Stamp, message: SharedString, cx: &mut Context<Self>) {
@@ -659,7 +764,16 @@ impl DockWorkspace {
             let _ = self.core.recover_surface_to_primary(stamp.surface);
         }
         if let Some(handler) = self.on_window_error.clone() {
-            cx.defer(move |cx| handler(stamp.surface, message, cx));
+            let session = self.window_session(stamp);
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                if weak.upgrade().is_some_and(|ws| {
+                    let ws = ws.read(cx);
+                    session.same_document(ws) && ws.stamp_for(stamp.surface).is_none()
+                }) {
+                    handler(stamp.surface, message, cx);
+                }
+            });
         }
         self.flush_effects(cx);
     }
@@ -672,17 +786,23 @@ pub(crate) fn sync_dark_titlebar(window: &Window, is_dark: bool) {
     }
 }
 
+// Retired windows must finish closing across session changes. Only use their
+// physical handle here, since a replacement may already own the surface ID.
 fn close_window(handle: AnyWindowHandle, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     });
 }
 
-fn begin_open(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
+fn begin_open(weak: &WeakEntity<DockWorkspace>, session: WindowSession, cx: &mut App) {
     let Some(workspace) = weak.upgrade() else {
         return;
     };
     let ws = workspace.read(cx);
+    if !session.current(ws) {
+        return;
+    }
+    let stamp = session.stamp;
     let Some(slot) = ws
         .windows
         .get(stamp)
@@ -724,7 +844,7 @@ fn begin_open(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
     };
     launch_window(
         &workspace,
-        stamp,
+        session,
         options,
         initial,
         title,
@@ -737,7 +857,7 @@ fn begin_open(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
 #[allow(clippy::too_many_arguments)]
 fn launch_window(
     workspace: &Entity<DockWorkspace>,
-    stamp: Stamp,
+    session: WindowSession,
     mut options: WindowOptions,
     initial: Option<DesiredPlacement>,
     title: SharedString,
@@ -745,6 +865,7 @@ fn launch_window(
     provisional: bool,
     cx: &mut App,
 ) {
+    let stamp = session.stamp;
     if let Some(customizer) = &customizer {
         customizer.customize_options(stamp.surface, &mut options, cx);
     }
@@ -757,7 +878,9 @@ fn launch_window(
     let root_weak = weak.clone();
     let opening = cx.open_window(options, move |window, cx| {
         let Some(workspace) = root_weak.upgrade().filter(|workspace| {
-            workspace.update(cx, |ws, cx| ws.register_window(stamp, window, cx))
+            workspace.update(cx, |ws, cx| {
+                session.current(ws) && ws.register_window(stamp, window, cx)
+            })
         }) else {
             window.remove_window();
             return cx.new(|_| WindowRoot(None));
@@ -769,10 +892,13 @@ fn launch_window(
         } else {
             let close = workspace.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                if close
-                    .upgrade()
-                    .is_none_or(|ws| ws.read(cx).window_stamp(window) != Some(stamp))
-                {
+                let Some(workspace) = close.upgrade() else {
+                    return true;
+                };
+                let ws = workspace.read(cx);
+                // Sample the session at the OS request, even on a reused native window.
+                let request = ws.window_session(stamp);
+                if !request.matches(ws, window) {
                     return true;
                 }
                 // An immediate approval can destroy the window. Let the platform close
@@ -782,7 +908,7 @@ fn launch_window(
                     .spawn(cx, async move |cx| {
                         let _ = cx.update(|window, cx| {
                             let _ = close.update(cx, |ws, cx| {
-                                if ws.window_stamp(window) == Some(stamp) {
+                                if request.matches(ws, window) {
                                     let _ = ws.request_close(
                                         dockspace::CloseScope::Surface(stamp.surface),
                                         window,
@@ -809,7 +935,7 @@ fn launch_window(
         cx.update(|cx| {
             finish_open(
                 &weak,
-                stamp,
+                session,
                 initial,
                 title,
                 result
@@ -820,7 +946,9 @@ fn launch_window(
         });
     });
     workspace.update(cx, |ws, _| {
-        if let Some(slot) = ws.windows.get_mut(stamp) {
+        if session.current(ws)
+            && let Some(slot) = ws.windows.get_mut(stamp)
+        {
             slot.open_task = Some(task);
         }
     });
@@ -828,13 +956,14 @@ fn launch_window(
 
 fn finish_open(
     weak: &WeakEntity<DockWorkspace>,
-    stamp: Stamp,
+    session: WindowSession,
     initial: Option<DesiredPlacement>,
     title: SharedString,
     result: Result<AnyWindowHandle, SharedString>,
     cx: &mut App,
 ) {
-    let Some(workspace) = weak.upgrade() else {
+    let stamp = session.stamp;
+    let Some(workspace) = weak.upgrade().filter(|ws| session.current(ws.read(cx))) else {
         if let Ok(handle) = result {
             close_window(handle, cx);
         }
@@ -883,11 +1012,15 @@ enum BoundsApplication {
     Failed,
 }
 
-fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
+fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSession, cx: &mut App) {
+    let stamp = session.stamp;
     let Some(workspace) = weak.upgrade() else {
         return;
     };
     let Some(update) = workspace.update(cx, |ws, _| {
+        if !session.current(ws) {
+            return None;
+        }
         let simulated_desktop = ws.desktop_sampler.is_some();
         let slot = ws
             .windows
@@ -926,6 +1059,9 @@ fn apply_window(weak: &WeakEntity<DockWorkspace>, stamp: Stamp, cx: &mut App) {
         application
     });
     let application = application.unwrap_or(BoundsApplication::Failed);
+    if !session.current(workspace.read(cx)) {
+        return;
+    }
     if application == BoundsApplication::Failed {
         if update.ghost.is_some() {
             workspace.update(cx, |ws, cx| {
