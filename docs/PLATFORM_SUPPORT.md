@@ -1,4 +1,4 @@
-# Platform Support (`v0.9.0`)
+# Platform Support (`v0.10.0`)
 
 `dockspace` core (`crates/dockspace`) and `dockspace_chrome` (`crates/dockspace_chrome`) are 100% platform-independent (`#![forbid(unsafe_code)]`, zero GUI or OS dependencies) and build across Windows, macOS, Linux, and `wasm32-unknown-unknown`.
 
@@ -30,6 +30,7 @@ Only live cross-desktop OS tear-off ghosting degrades cleanly to contained float
 All `dockspace_os` desktop coordinates use a **global top-left origin** (negative `x`/`y` on monitors positioned left of or above the primary display):
 
 - **Windows (`Win32`) & Linux (`X11`)**: `desktop_coordinates_are_logical == false`. Desktop rects and cursor points are physical pixels, and each `MonitorWorkArea` carries `desktop_unit_scale == scale_factor` (`MonitorWorkArea::physical`). When opening GPUI pop-out or provisional windows, `gpui_dockspace` and `gpui_kit_dockspace` select the matching `DisplayId` and divide target origin and size by the target monitor's `desktop_unit_scale`.
+  - On Linux X11, `dockspace_os` uses RandR output bounds in `native_monitors` to compute each output's work area, accounting for reserved desktop space. All outputs share the X desktop-wide scale factor. Independent per-monitor fractional DPI scaling is unsupported.
 - **macOS (`AppKit`)**: `desktop_coordinates_are_logical == true`. `dockspace_os` converts AppKit's bottom-left point coordinates to global top-left logical points (`1:1` with GPUI `Pixels`), and each `MonitorWorkArea` records its Retina `scale_factor` alongside `desktop_unit_scale == 1.0` (`MonitorWorkArea::logical_desktop`). All AppKit entry points verify `objc2::MainThreadMarker` and fail closed (`None` / `false`) if called off the main thread.
 
 ## Feature selection for `gpui_dockspace`
@@ -45,7 +46,7 @@ All `dockspace_os` desktop coordinates use a **global top-left origin** (negativ
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.6", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+gpui_kit_dockspace = { version = "0.10", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 - Enable `native-multiview` to turn on live desktop tear-off via `dockspace_os` (this automatically forwards the `x11` feature to both `dockspace_os` and `gpui-kit` on Linux while remaining a no-op on Windows and macOS).

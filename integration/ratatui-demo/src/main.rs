@@ -61,7 +61,10 @@ fn run_headless_smoke() -> Result<(), Box<dyn std::error::Error>> {
     assert!(rendered.contains("editor.rs"));
     assert!(rendered.contains("Cargo.toml"));
     assert!(rendered.contains("Terminal"));
-    println!("ratatui-demo v0.4.0 headless smoke passed (100x30 buffer rendered).");
+    println!(
+        "ratatui-demo v{} headless smoke passed (100x30 buffer rendered).",
+        env!("CARGO_PKG_VERSION")
+    );
     Ok(())
 }
 

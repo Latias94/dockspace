@@ -1,6 +1,6 @@
 # Relay Workbench
 
-Relay Workbench v0.9.0 is a standalone GPUI 0.3 desktop demo for `gpui_dockspace`. It opens a sample pipeline configuration alongside a 2×2 telemetry grid, Explorer and Diagnostics drawers, and a floating command palette.
+Relay Workbench v0.10.0 is a standalone GPUI 0.3 desktop demo for `gpui_dockspace`. It opens a sample pipeline configuration alongside a 2×2 telemetry grid, Explorer and Diagnostics drawers, and a floating command palette.
 
 ```sh
 cargo run --manifest-path integration/gpui-demo/Cargo.toml

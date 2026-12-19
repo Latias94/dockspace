@@ -27,7 +27,7 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 ## Architecture
 
-Dockspace `0.9` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, three-layer customizable theming, first-class chrome slot geometry, and multi-viewport capabilities across Rust UI toolkits:
+Dockspace `0.10` is a clean, sharply layered 6-crate architecture providing Dear ImGui-class docking, Island ↔ Docked overlay drawers, three-layer customizable theming, first-class chrome slot geometry, and multi-viewport capabilities across Rust UI toolkits:
 
 | Crate | Purpose | Safety & Dependencies |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.9", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.10", features = ["motion", "serde", "native-multiview"] }
 ```
 
 ```rust
@@ -126,10 +126,10 @@ fn build_workspace(cx: &mut App) -> gpui::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.9", features = ["gpui-pre", "motion", "native-multiview"] }
+gpui_kit_dockspace = { version = "0.10", features = ["gpui-pre", "motion", "native-multiview"] }
 
 # Or switch backend to gpui-fast (IMPORTANT: set default-features = false so gpui-pre is never pulled in):
-# gpui_kit_dockspace = { version = "0.9", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+# gpui_kit_dockspace = { version = "0.10", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 ```rust
@@ -171,7 +171,7 @@ fn build_workspace(cx: &mut App) -> gpui_kit::Entity<DockSurfaceView> {
 
 ```toml
 [dependencies]
-egui_dockspace = "0.9" # egui 0.38 + eframe 0.38 (Rust 1.95+)
+egui_dockspace = "0.10" # egui 0.38 + eframe 0.38 (Rust 1.95+)
 ```
 
 ```rust

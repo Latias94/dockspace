@@ -1,8 +1,8 @@
-# Maintaining Dockspace (`v0.9.0`)
+# Maintaining Dockspace (`v0.10.0`)
 
 ## Workspace layout and crate ownership
 
-Dockspace lives in a Rust 2024 root workspace (`rust-version = "1.88"` for core/chrome/os, `"1.95"` for `gpui_dockspace`, `egui_dockspace`, and standalone `gpui_kit_dockspace`, dual-licensed `MIT OR Apache-2.0`) with five root workspace crates, one standalone adapter workspace (`crates/gpui_kit_dockspace`, isolated so `gpui-kit 1.0`'s `gpui_platform_web =0.3.0` `unicode-properties =0.1.3` pin does not collide with `egui 0.38` in root `Cargo.lock`), plus three standalone verification workspaces:
+Dockspace lives in a Rust 2024 root workspace (`rust-version = "1.88"` for core/chrome/os, `"1.95"` for `gpui_dockspace`, `egui_dockspace`, and standalone `gpui_kit_dockspace`, dual-licensed `MIT OR Apache-2.0`) with five root workspace crates, one standalone adapter workspace (`crates/gpui_kit_dockspace`, isolated so `gpui-kit 1.0`'s `gpui_platform_web =0.3.0` `unicode-properties =0.1.3` pin does not collide with `egui 0.38` in root `Cargo.lock`), three standalone demos, and separate allocation and fuzz test workspaces:
 
 | Crate | Path | Safety & Dependency Boundary | Role |
 | --- | --- | --- | --- |
@@ -15,6 +15,8 @@ Dockspace lives in a Rust 2024 root workspace (`rust-version = "1.88"` for core/
 | `dockspace-gpui-demo` | `integration/gpui-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Relay Workbench showcasing `gpui_dockspace` on `gpui 0.3` + `gpui_platform 0.3` |
 | `dockspace-eframe-multiview-demo` | `integration/eframe-multiview-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Optional local ~85-line `eframe` patch verification without modifying root `Cargo.lock` |
 | `dockspace-ratatui-demo` | `integration/ratatui-demo` | Standalone workspace (`#![forbid(unsafe_code)]`) | Independent third-party TUI integration proof |
+| `dockspace-allocation-tests` | `crates/dockspace/tests/allocations` | Standalone test workspace | Isolates the counting allocator for close preflight and traversal |
+| `dockspace-fuzz` | `fuzz` | Standalone fuzz workspace | Fuzz targets for core and chrome |
 
 ## Core architecture invariants
 
@@ -32,10 +34,13 @@ Run all gates before tagging or publishing:
 # 1. Dependency boundary & formatting
 python scripts/check_core_dependencies.py
 cargo fmt --all -- --check
+cargo fmt --manifest-path crates/dockspace/tests/allocations/Cargo.toml --all --check
 cargo fmt --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all -- --check
 
 # 2. Core, chrome, OS bridge, and egui adapter tests + feature matrix
 cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_os -p egui_dockspace --all-features
+# Verify zero allocations during close preflight and scope traversal.
+cargo nextest run --manifest-path crates/dockspace/tests/allocations/Cargo.toml --locked
 cargo check -p dockspace --no-default-features
 cargo check -p dockspace --no-default-features --features motion
 cargo check -p dockspace --no-default-features --features serde
@@ -72,4 +77,4 @@ Publish crates to crates.io in dependency order:
 
 1. `dockspace`
 2. `dockspace_chrome` & `dockspace_os`
-3. `egui_dockspace` & `gpui_kit_dockspace`
+3. `egui_dockspace`, `gpui_dockspace` & `gpui_kit_dockspace`

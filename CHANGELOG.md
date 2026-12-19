@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-19
+
+Lockstep **Workspace-Scoped Close Approvals, Adapter Sessions & Drop Revalidation** release across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`), binding deferred work to the workspace and gesture that created it, eliminating allocations from close preflight, and stabilizing persisted layout weights.
+
+### Breaking Changes & Migration from `0.9.x`
+
+- **Opaque close credentials (`dockspace`)**:
+  - `CloseToken` and `CloseRequestId` are workspace-scoped. Removed public raw integer constructors, conversions, `get()` / `as_nonzero()`, and `Serialize` / `Deserialize`. Keep the values issued by `ClosePlan` in memory and use `workspace()` / `sequence()` for diagnostics. Foreign or mixed credentials return `CloseResolution::Stale`.
+  - `Dockspace::clone` starts an independent close session and filters pending/cancelled close events. Use `try_transaction` to stage edits that share the current session.
+- **Runtime session checks (`egui_dockspace`)**:
+  - Call `EguiDockWorkspace::{has_active_gesture, supports_live_tear_off, is_external_dragging, last_external_drop_target}` at runtime. These queries now check the bound controller and lost their `const` qualifier.
+
+### Added
+
+- **Core queries (`dockspace`)**:
+  - Added `WorkspaceInstanceId` and `Dockspace::{instance_id, reset_generation, active_drag_id}` to distinguish replacement, successful reset/load, and a restarted drag from the same source.
+  - Added read-only `Dockspace::resolve_external_drop` and allocation-free `Dockspace::{can_close_item, visit_scope_items}`. `can_close_scope` shares the O(log N) single-item path and short-circuits group checks, including hidden and inactive members.
+- **Adapter lifecycle**:
+  - Added `replace_dockspace` to all three adapters with primary surface validation and automatic reconciliation on direct swaps, resets and loads. Added `DockWorkspace::{host_session, provisional_surface_id}` under `gpui_kit_dockspace`'s `test-support` feature.
+
+### Changed & Fixed
+
+- **Core (`dockspace`)**:
+  - Prevented close ID reuse after resets and rollback. Transaction guards invalidate escaped stages, batches and individual `SurfaceCloseBatch` approvals on error, unwind or stage displacement.
+  - Revalidated drag targets, hover dwell and `ContainedFloat` bounds against current measurements. Rejected resize updates preserve the last valid preview, failed activation preserves drawer resizing, and toggling a drawer respects its committed state.
+  - Made Schema v4 `Split` and `Grid` weight round trips idempotent, preserving exact junctions beside heavy hidden siblings and avoiding floating-point oscillation, overflow and loss of tiny tracks.
+- **Adapters & demos**:
+  - Guarded callbacks and interactive controls by host session, reconciled reused windows and provisional ghosts, retained post-reset focus and honored accepted shutdown. Both GPUI adapters defer derived titles, redirect confirmations after dock-back and recheck external drops against the current frame while preserving valid drops across unrelated pop-out edits.
+  - Bound egui cross-viewport releases to the active drag and exact preview or tab gap, pruned stale primary close batches and synchronized custom viewport effects. The adapters and `ratatui-demo` share core close preflight, covered by an isolated zero-allocation CI test.
+
 ## [0.9.0] - 2026-12-19
 
 Lockstep **Fine-Grained Revision Tracking, Floating Z-Order Events & Drag-Revalidation Hardening** release across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`), separating layout geometry, floating Z-order, and durable persistence revisions (`WorkspaceRevision`), splitting `DockEvent::FloatingRaised` from `DockEvent::FloatingUpdated`, and closing cross-surface drag invalidation, zero-net resize, and no-op idempotency gaps.

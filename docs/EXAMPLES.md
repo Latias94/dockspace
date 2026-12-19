@@ -1,4 +1,4 @@
-# Dockspace Examples (`v0.9.0`)
+# Dockspace Examples (`v0.10.0`)
 
 ## 1. Official `gpui 0.3` Relay Workbench (`gpui_dockspace`)
 
@@ -10,7 +10,7 @@ cargo run --manifest-path integration/gpui-demo/Cargo.toml
 
 ## 2. `gpui-kit 1.0` Desktop Workbench (`gpui_kit_dockspace`)
 
-Demonstrates every core `dockspace v0.9.0` capability in a live native desktop application:
+Demonstrates every core `dockspace v0.10.0` capability in a live native desktop application:
 collapsible Left & Bottom `EdgeDock`s, `Central` anchor (`PreferCentral`), named nested `Layout` tab (`Compare Split`), 2x2 shared-track `Grid` with atomic 4-way center `Junction`, contained floating `Quick Palette` (move, 8-way resize, `Alt`-drag to redock, Pop-Out to OS window), 5-way `DropGuides`, `Shift`-to-float, Dark/Light `gpui-component` theme toggle, and LTR/RTL mirroring.
 
 ```sh
@@ -43,7 +43,7 @@ cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml \
 
 ## 4. Terminal `ratatui` Workbench (`dockspace` + `dockspace_chrome`)
 
-Demonstrates integrating `dockspace v0.9.0` into a non-GPU character-cell UI framework using `dockspace_chrome::SolvedTabStrip` with `#![forbid(unsafe_code)]`:
+Demonstrates integrating `dockspace v0.10.0` into a non-GPU character-cell UI framework using `dockspace_chrome::SolvedTabStrip` with `#![forbid(unsafe_code)]`:
 
 ```sh
 # Interactive TUI
