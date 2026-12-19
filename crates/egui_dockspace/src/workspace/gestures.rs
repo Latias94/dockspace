@@ -13,12 +13,13 @@ use crate::style::EguiDockStyle;
 use dockspace::SurfaceKind;
 use dockspace::{
     DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragTarget, DragUpdate,
-    ExternalDropTarget, FloatingId, ItemId, LogicalPoint, LogicalRect, NodeId, SurfaceId,
-    TabDropSlot, TabKey,
+    ExternalDropTarget, FloatingId, ItemId, LogicalPoint, LogicalRect, NodeId, SurfaceHitOwner,
+    SurfaceId, TabDropSlot, TabKey,
 };
 use dockspace_chrome::TabDropHit;
 use egui::{Context, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 pub(super) struct Blocked;
@@ -147,6 +148,8 @@ pub(super) struct PendingDrag {
 }
 
 pub(super) struct CrossViewportDrop {
+    drag_id: NonZeroU64,
+    source: DragSource,
     pub(super) surface: SurfaceId,
     pub(super) first_target_pass: Option<u64>,
     viewport: egui::ViewportId,
@@ -154,12 +157,22 @@ pub(super) struct CrossViewportDrop {
     point: LogicalPoint,
     modifiers: DragModifiers,
     target: DragTarget,
+    preview: (Option<SurfaceHitOwner>, Option<LogicalRect>),
     gap: Option<MeasuredGap>,
+}
+
+impl CrossViewportDrop {
+    fn matches_drag(&self, core: &dockspace::Dockspace) -> bool {
+        core.active_drag_id() == Some(self.drag_id)
+            && core.active_drag_source() == Some(self.source)
+    }
 }
 
 #[derive(PartialEq)]
 struct MeasuredGap {
-    slot: TabDropSlot,
+    surface: SurfaceId,
+    tabs_node: NodeId,
+    index: usize,
     header: LogicalRect,
     before: Option<TabKey>,
     after: Option<TabKey>,
@@ -246,6 +259,9 @@ impl EguiDockWorkspace {
     /// Cancels any active drag, resize, or external drag gesture cleanly.
     pub fn cancel_active_gestures(&mut self) -> bool {
         self.reconcile_core_identity();
+        if self.discard_stale_cross_viewport_drop() {
+            return false;
+        }
         let cancelled = !matches!(self.gesture, Gesture::Idle)
             || self.dockspace.is_dragging()
             || self.dockspace.is_resizing();
@@ -493,27 +509,6 @@ impl EguiDockWorkspace {
                     .map_or(&style.metrics, |resolved| &resolved.0),
             };
             let updated = self.dockspace.update_drag(&update, &metrics);
-            if !pointer.released
-                && updated.as_ref().is_ok_and(|status| {
-                    matches!(status.target, Some(dockspace::DragTarget::TabGap { .. }))
-                })
-                && let Some((_, local)) = target
-                && let Some(slot) = tab_slot.filter(|slot| slot.surface == surface)
-                && let Some(bar) = tab_bars.get_mut(&slot.tabs_node)
-                && self.scroll_tabs_during_drag(slot, local, bar, ui, style, viewer)
-            {
-                // The insertion marker and the next release must use the strip we paint now.
-                let hit = self.tab_slot_at(surface, local);
-                update.over_own_chrome = hit.is_err();
-                update.tab_slot = hit.ok().flatten();
-                let _ = self.dockspace.update_drag(
-                    &update,
-                    &ViewerMetrics {
-                        viewer,
-                        metrics: &style.metrics,
-                    },
-                );
-            }
             if let Some((target_surf, _)) = desktop_target
                 && target_surf != surface
                 && let Some(viewport) = self
@@ -534,30 +529,88 @@ impl EguiDockWorkspace {
                     && let Some(viewport) = mount.viewport
                     && viewport != ctx.viewport_id()
                 {
-                    self.pending_cross_viewport_drop = Some(CrossViewportDrop {
-                        surface,
-                        point,
-                        viewport,
-                        origin: mount.rect.min,
-                        modifiers: drag_modifiers,
-                        target,
-                        gap: tab_slot.and_then(|slot| self.measured_gap(slot)),
-                        first_target_pass: None,
-                    });
+                    if let Some(preview) = self.drop_preview(surface, mount.rect, &metrics)
+                        && let Some(drag_id) = self.dockspace.active_drag_id()
+                        && let Some(source) = self.dockspace.active_drag_source()
+                    {
+                        self.pending_cross_viewport_drop = Some(CrossViewportDrop {
+                            drag_id,
+                            source,
+                            surface,
+                            point,
+                            viewport,
+                            origin: mount.rect.min,
+                            modifiers: drag_modifiers,
+                            target,
+                            preview,
+                            gap: tab_slot.and_then(|slot| self.measured_gap(slot)),
+                            first_target_pass: None,
+                        });
+                    } else {
+                        self.finish_tab_drag(false, ctx);
+                    }
                 } else {
                     self.finish_tab_drag(accepted.is_some(), ctx);
                 }
+            } else if updated.as_ref().is_ok_and(|status| {
+                matches!(status.target, Some(dockspace::DragTarget::TabGap { .. }))
+            }) && let Some((_, local)) = target
+                && let Some(slot) = tab_slot.filter(|slot| slot.surface == surface)
+                && let Some(bar) = tab_bars.get_mut(&slot.tabs_node)
+                && self.scroll_tabs_during_drag(slot, local, bar, ui, style, viewer)
+            {
+                // The insertion marker and the next release must use the strip we paint now.
+                let hit = self.tab_slot_at(surface, local);
+                update.over_own_chrome = hit.is_err();
+                update.tab_slot = hit.ok().flatten();
+                let _ = self.dockspace.update_drag(
+                    &update,
+                    &ViewerMetrics {
+                        viewer,
+                        metrics: &style.metrics,
+                    },
+                );
             }
             self.drain_core_outputs();
             ctx.request_repaint();
         }
     }
 
+    pub(super) fn discard_stale_cross_viewport_drop(&mut self) -> bool {
+        if self
+            .pending_cross_viewport_drop
+            .take_if(|drop| !drop.matches_drag(&self.dockspace))
+            .is_some()
+        {
+            self.gesture = Gesture::Idle;
+            return true;
+        }
+        false
+    }
+
+    fn drop_preview(
+        &self,
+        surface: SurfaceId,
+        rect: Rect,
+        metrics: &ViewerMetrics<'_, impl PaneViewer>,
+    ) -> Option<(Option<SurfaceHitOwner>, Option<LogicalRect>)> {
+        let overlay = self
+            .dockspace
+            .solve(surface, logical_bounds(rect), self.direction, metrics)
+            .ok()?
+            .overlay?;
+        overlay
+            .drop_allowed
+            .then_some((overlay.target_owner, overlay.drop_preview))
+    }
+
     fn measured_gap(&self, slot: TabDropSlot) -> Option<MeasuredGap> {
         let tabs = self.last_layouts.get(&slot.surface)?.tabs(slot.tabs_node)?;
         let key = |index: usize| tabs.members.get(index).map(|member| member.key);
         Some(MeasuredGap {
-            slot,
+            surface: slot.surface,
+            tabs_node: slot.tabs_node,
+            index: slot.index,
             header: tabs.header_bounds?,
             before: slot.index.checked_sub(1).and_then(key),
             after: key(slot.index),
@@ -571,9 +624,14 @@ impl EguiDockWorkspace {
         now: Duration,
         metrics: &ViewerMetrics<'_, impl PaneViewer>,
     ) -> bool {
+        if !drop.matches_drag(&self.dockspace) {
+            self.gesture = Gesture::Idle;
+            return false;
+        }
         let surface = drop.surface;
         let rect = self.surface_mounts[&surface].rect;
-        let valid = drop.viewport == ctx.viewport_id()
+        let valid = self.dockspace.active_drag_hover_state() == Some(DragHoverState::Target)
+            && drop.viewport == ctx.viewport_id()
             && drop.origin == rect.min
             && self
                 .dock_point(surface, to_egui_pos(drop.point, rect), ctx)
@@ -598,6 +656,7 @@ impl EguiDockWorkspace {
                     .is_ok_and(|status| {
                         status.hover_state == DragHoverState::Target
                             && status.target == Some(drop.target)
+                            && self.drop_preview(surface, rect, metrics) == Some(drop.preview)
                     })
             });
         // Immediate children can run several egui passes within one parent pass.

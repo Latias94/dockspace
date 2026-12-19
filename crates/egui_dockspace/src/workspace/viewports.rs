@@ -5,6 +5,7 @@ use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press};
 use super::paint::{ACTION_BUTTON_WIDTH, ActionIcon, action_button, top_corners};
 use super::paint::{label_anchor, logical_bounds, paint_slot, to_egui_rect};
+use super::surface::SurfaceMount;
 use crate::multiview::{
     EguiScale, InitialPopOutPlacement, fallback_monitor_bounds, placement_to_egui_rect,
     pop_out_viewport_builder, provisional_viewport_builder, viewport_placement_from_egui,
@@ -16,8 +17,8 @@ use crate::multiview::{
 };
 use crate::pane::PaneViewer;
 use dockspace::{
-    CloseScope, DockEffect, DragSource, ItemId, PhysicalRect, SurfaceId, SurfaceKind, TabKey,
-    ViewportPlacement, ViewportWindowState,
+    CloseScope, DockEffect, DockEvent, DragSource, ItemId, PhysicalRect, SurfaceId, SurfaceKind,
+    TabKey, ViewportPlacement, ViewportWindowState,
 };
 use dockspace_chrome::{ContentSlotSpec, HeaderActionId, HeaderActionSlot, SolvedHeader};
 use egui::{
@@ -47,6 +48,7 @@ pub(super) struct PendingPopOutPlacement {
 // Windows actually mounted or handed to the host. Queued opens can still be
 // superseded by another reset before the host consumes them.
 pub(super) struct HostedPopOut {
+    mount: Option<SurfaceMount>,
     placement: Option<ViewportPlacement>,
     title: Option<String>,
     title_item: Option<ItemId>,
@@ -442,7 +444,9 @@ impl EguiDockWorkspace {
             Some(SurfaceKind::Provisional) => self.hosted_provisional = Some(surface),
             Some(SurfaceKind::PopOut) => {
                 let placement = self.dockspace.surface_viewport_placement(surface);
+                let mount = self.surface_mounts.get(&surface).copied();
                 if let Some(hosted) = self.hosted_pop_outs.get_mut(&surface) {
+                    hosted.mount = mount;
                     if self.host_effects.is_none() {
                         hosted.placement = placement;
                     }
@@ -457,6 +461,7 @@ impl EguiDockWorkspace {
                 self.hosted_pop_outs.insert(
                     surface,
                     HostedPopOut {
+                        mount,
                         placement,
                         title,
                         title_item,
@@ -489,7 +494,18 @@ impl EguiDockWorkspace {
     pub(super) fn reconcile_viewports(&mut self) {
         // Reset effects describe the previous core tree, which can differ from
         // the windows the host saw. Rebuild the diff from the durable surfaces.
-        self.dockspace.drain_effects();
+        self.collect_core_events();
+        let mut focus = self.dockspace.drain_effects();
+        focus.retain(|effect| match *effect {
+            DockEffect::FocusItem { surface, item } => self
+                .dockspace
+                .item_location(item)
+                .is_some_and(|location| location.visible && location.surface == surface),
+            DockEffect::ActivateSurface { surface } => {
+                self.dockspace.surface_kind(surface).is_some()
+            }
+            _ => false,
+        });
         self.provisional = None;
         self.pop_out_titles.clear();
         self.initial_pop_out_placements.clear();
@@ -508,9 +524,11 @@ impl EguiDockWorkspace {
             if let Some(surface) = self.hosted_provisional {
                 effects.push(DockEffect::CloseSurface { surface });
             }
-            for &surface in self.hosted_pop_outs.keys() {
+            for (&surface, hosted) in &self.hosted_pop_outs {
                 if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
                     effects.push(DockEffect::CloseSurface { surface });
+                } else if let Some(mount) = hosted.mount {
+                    self.surface_mounts.insert(surface, mount);
                 }
             }
         } else {
@@ -572,12 +590,31 @@ impl EguiDockWorkspace {
                 previous.placement = None;
             }
         }
+        self.apply_core_effects(focus);
+    }
+
+    fn collect_core_events(&mut self) {
+        for event in self.dockspace.drain_events() {
+            if self.host_effects.is_some()
+                && let DockEvent::ViewportPlacementChanged { surface, placement } = event
+                && let Some(hosted) = self.hosted_pop_outs.get_mut(&surface)
+            {
+                hosted.placement = Some(placement);
+            }
+            self.drained_events.push(event);
+        }
     }
 
     pub(super) fn drain_core_outputs(&mut self) {
         self.reconcile_core_identity();
-        self.drained_events.extend(self.dockspace.drain_events());
-        for effect in self.dockspace.drain_effects() {
+        self.collect_core_events();
+        let effects = self.dockspace.drain_effects();
+        self.apply_core_effects(effects);
+    }
+
+    fn apply_core_effects(&mut self, effects: Vec<DockEffect>) {
+        self.discard_stale_cross_viewport_drop();
+        for effect in effects {
             if let Some(effects) = &mut self.host_effects {
                 effects.push(effect.clone());
             }

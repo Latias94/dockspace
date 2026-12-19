@@ -52,6 +52,46 @@ fn mount(ws: &mut EguiDockWorkspace, surface: SurfaceId, viewport: ViewportId) {
 }
 
 #[test]
+fn stale_primary_close_cannot_claim_a_new_child_approval() {
+    let (mut ws, mut viewer, old_token) = pending_primary_close_with_immediate_main(A, B);
+    let main_tabs = ws.dockspace().item_location(A).unwrap().node;
+    ws.dockspace_mut()
+        .add_item(C, main_tabs, DropZone::Center, None)
+        .unwrap();
+    let CloseOutcome::Pending(plan) = ws
+        .request_close(CloseScope::Surface(CHILD), &mut viewer)
+        .unwrap()
+    else {
+        panic!("expected a fresh child confirmation");
+    };
+    let token = plan.pending_items[0].token;
+    assert_ne!(token, old_token);
+    assert_eq!(viewer.pending_tokens.last(), Some(&(B, token)));
+    assert!(matches!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Completed { .. }
+    ));
+    assert_eq!(ws.dockspace().surface_kind(CHILD), None);
+    assert!(ws.dockspace().is_item_open(A));
+    assert!(ws.dockspace().is_item_open(C));
+}
+
+#[test]
+fn explicit_replacement_renews_widget_ids_even_for_the_same_controller() {
+    let layout = DockLayout::single(DockNode::central_tabs([A]));
+    let mut ws = EguiDockWorkspace::new(layout.clone(), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[]);
+    let mut harness = HeadlessHarness::new(900.0, 650.0);
+    harness.step_idle(&mut ws, &mut viewer);
+    let pane = viewer.pane_ids[&A].0;
+    let original = std::mem::replace(ws.dockspace_mut(), core(layout));
+    ws.replace_dockspace(original).unwrap();
+    assert!(ws.last_layout(MAIN_SURFACE).is_none());
+    harness.step_idle(&mut ws, &mut viewer);
+    assert_ne!(viewer.pane_ids[&A].0, pane);
+}
+
+#[test]
 fn replacement_or_direct_reset_before_request_close_forgets_the_old_batch() {
     for reset in [false, true] {
         let (mut ws, mut viewer, token) = pending_primary_close_with_immediate_main(A, B);
@@ -251,6 +291,108 @@ fn custom_host_diffs_delivered_windows_across_repeated_replacements() {
 }
 
 #[test]
+fn custom_host_restores_saved_placement_after_a_reported_move() {
+    let saved = ViewportPlacement::physical(PhysicalRect::new(10.0, 40.0, 640.0, 400.0).unwrap());
+    let moved = ViewportPlacement::physical(PhysicalRect::new(90.0, 60.0, 640.0, 400.0).unwrap());
+    let layout = windows(OLD, None, Some(saved));
+    let mut ws = EguiDockWorkspace::new(layout.clone(), DockPolicy::default()).unwrap();
+    assert_eq!(ws.drain_host_effects().len(), 2);
+    let controller = ws.dockspace_mut();
+    controller.record_viewport_placement(CHILD, moved).unwrap();
+    controller.reset_layout(layout).unwrap();
+    assert_eq!(
+        ws.drain_host_effects(),
+        [DockEffect::UpdateSurfacePlacement {
+            surface: CHILD,
+            placement: saved
+        }]
+    );
+    assert!(
+        ws.drain_events()
+            .contains(&dockspace::DockEvent::ViewportPlacementChanged {
+                surface: CHILD,
+                placement: moved
+            })
+    );
+}
+
+#[test]
+fn custom_mount_survives_an_undelivered_close_only() {
+    let layout = windows(OLD, None, None);
+    let mut ws = EguiDockWorkspace::new(layout.clone(), DockPolicy::default()).unwrap();
+    ws.drain_host_effects();
+    let actual = ViewportId::from_hash_of("custom third window");
+    mount(&mut ws, OLD, actual);
+    ws.replace_dockspace(core(windows(NEW, None, None)))
+        .unwrap();
+    ws.replace_dockspace(core(layout.clone())).unwrap();
+    assert_eq!(ws.viewport_id(OLD), actual);
+    let output = Context::default().run_logic(&RawInput::default(), |ctx| {
+        ws.close_all_pop_out_viewports(ctx);
+    });
+    assert!(output.viewport_commands[&actual].contains(&ViewportCommand::Close));
+    assert_eq!(ws.drain_host_effects(), []);
+    ws.replace_dockspace(core(windows(NEW, None, None)))
+        .unwrap();
+    assert!(
+        ws.drain_host_effects()
+            .contains(&DockEffect::CloseSurface { surface: OLD })
+    );
+    ws.replace_dockspace(core(layout)).unwrap();
+    assert_ne!(ws.viewport_id(OLD), actual);
+}
+
+#[test]
+fn raw_reset_forwards_only_post_reset_focus_and_activation_after_open() {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B]));
+    let mut ws = EguiDockWorkspace::new(layout.clone(), DockPolicy::default()).unwrap();
+    let controller = ws.dockspace_mut();
+    controller.activate_item(A).unwrap();
+    controller.reset_layout(layout).unwrap();
+    controller.activate_item(B).unwrap();
+    let tabs = controller.item_location(A).unwrap().node;
+    controller
+        .begin_drag(
+            DragSource::Tab {
+                tabs,
+                key: A.into(),
+            },
+            dockspace::LogicalPoint::ZERO,
+            None,
+        )
+        .unwrap();
+    controller
+        .update_drag(&tear_off_update(), &dockspace::DefaultMetrics)
+        .unwrap();
+    let dockspace::DragCommitOutcome::PoppedOut(child) = controller.commit_drag().unwrap() else {
+        panic!("expected a native tear-off");
+    };
+    assert!(matches!(
+        ws.drain_host_effects().as_slice(),
+        [DockEffect::OpenSurface { surface: opened, .. },
+         DockEffect::FocusItem { surface: MAIN_SURFACE, item: B },
+         DockEffect::ActivateSurface { surface: activated }] if *opened == child && *activated == child
+    ));
+    assert_eq!(ws.drain_host_effects(), []);
+}
+
+fn tear_off_update() -> dockspace::DragUpdate {
+    dockspace::DragUpdate::desktop(
+        DesktopDragInput {
+            cursor: PhysicalPoint::new(1280.0, 240.0).unwrap(),
+            hovered_surface: None,
+            hovered_local_pos: None,
+            over_foreign_window: false,
+            over_own_chrome: false,
+            monitors: vec![],
+            viewports: vec![],
+        },
+        LayoutDirection::Ltr,
+        Duration::ZERO,
+    )
+}
+
+#[test]
 fn custom_host_closes_the_ghost_before_reusing_its_surface_id() {
     let mut ws = EguiDockWorkspace::new(
         DockLayout::single(DockNode::tabs([A, B])),
@@ -268,19 +410,7 @@ fn custom_host_closes_the_ghost_before_reusing_its_surface_id() {
             None,
         )
         .unwrap();
-    let update = dockspace::DragUpdate::desktop(
-        DesktopDragInput {
-            cursor: PhysicalPoint::new(1280.0, 240.0).unwrap(),
-            hovered_surface: None,
-            hovered_local_pos: None,
-            over_foreign_window: false,
-            over_own_chrome: false,
-            monitors: vec![],
-            viewports: vec![],
-        },
-        LayoutDirection::Ltr,
-        Duration::ZERO,
-    );
+    let update = tear_off_update();
     ws.dockspace_mut()
         .update_drag(&update, &dockspace::DefaultMetrics)
         .unwrap();
@@ -398,6 +528,200 @@ fn close_preflight_includes_hidden_and_inactive_members_and_allows_primary_shutd
     );
 }
 
+fn destination(ws: &mut EguiDockWorkspace, viewer: &mut TestViewer, ctx: &Context, height: f32) {
+    let viewport = ViewportId::from_hash_of("destination");
+    let mut input = RawInput {
+        viewport_id: viewport,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, height))),
+        ..Default::default()
+    };
+    input.viewports.entry(viewport).or_default();
+    ctx.run_ui(input, |ui| ws.show_surface(CHILD, ui, viewer))
+        .textures_delta
+        .clear();
+}
+
+fn release_on_child(
+    child: DockNode,
+    point_for: impl FnOnce(&EguiDockWorkspace, NodeId) -> dockspace::LogicalPoint,
+) -> (
+    EguiDockWorkspace,
+    TestViewer,
+    Context,
+    NodeId,
+    dockspace::LogicalPoint,
+) {
+    let layout = DockLayout::new([
+        DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::tabs([A, B])),
+        ),
+        DockSurface::new(CHILD, DockRoot::new(RootId::const_new::<2>(), child)),
+    ])
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(A, "Moving"), (B, "Stay"), (C, "Above"), (D, "D")]);
+    let mut h = HeadlessHarness::new(900.0, 650.0);
+    let ctx = Context::default();
+    ws.dockspace_mut().config_mut().hover_tab_dwell = Duration::ZERO;
+    let mut source = |ws: &mut EguiDockWorkspace, viewer: &mut TestViewer, events| {
+        h.step_surface(MAIN_SURFACE, ws, viewer, events, Modifiers::NONE, 0.016);
+    };
+    source(&mut ws, &mut viewer, vec![]);
+    destination(&mut ws, &mut viewer, &ctx, 380.0);
+    let tabs = ws.dockspace().item_location(D).unwrap().node;
+    let point = point_for(&ws, tabs);
+    let bounds = PhysicalRect::new(920.0, 0.0, 500.0, 380.0).unwrap();
+    let scale = ScaleFactor::new(1.0).unwrap();
+    let snapshot = ViewportSnapshot::from_element_bounds(
+        CHILD,
+        bounds,
+        bounds,
+        ws.last_layout(CHILD).unwrap().bounds,
+        scale,
+        scale,
+        false,
+    );
+    let start = tab_body_center(&ws, MAIN_SURFACE, main_tree(&ws).tabs[0].node, A.into());
+    let away = start + Vec2::splat(120.0);
+    source(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(start),
+            primary_button(start, true, Modifiers::NONE),
+        ],
+    );
+    source(&mut ws, &mut viewer, vec![Event::PointerMoved(away)]);
+    ws.set_desktop_drag_sampler(move || {
+        Some(DesktopDragInput {
+            cursor: snapshot.local_to_desktop(point).unwrap(),
+            hovered_surface: Some(CHILD),
+            hovered_local_pos: Some(point),
+            over_foreign_window: false,
+            over_own_chrome: false,
+            monitors: vec![],
+            viewports: vec![snapshot],
+        })
+    });
+    source(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(away, false, Modifiers::NONE)],
+    );
+    assert!(ws.dockspace().is_dragging());
+    (ws, viewer, ctx, tabs, point)
+}
+
+fn after_last_tab(ws: &EguiDockWorkspace, tabs: NodeId) -> dockspace::LogicalPoint {
+    let strip = ws.last_tab_strip(CHILD, tabs).unwrap();
+    let tab = strip.tabs.last().unwrap().full_bounds;
+    dockspace::LogicalPoint::new(tab.x() + tab.width() * 0.75, tab.y() + tab.height() * 0.5)
+        .unwrap()
+}
+
+#[test]
+fn cross_viewport_confirmation_never_adopts_a_restarted_drag() {
+    for item in [B, A] {
+        let (mut ws, mut viewer, ctx, _, _) =
+            release_on_child(DockNode::tabs([C, D]), after_last_tab);
+        destination(&mut ws, &mut viewer, &ctx, 380.0);
+        let controller = ws.dockspace_mut();
+        let old_id = controller.active_drag_id().unwrap();
+        assert!(controller.cancel_drag());
+        let source = DragSource::Tab {
+            tabs: controller.item_location(item).unwrap().node,
+            key: item.into(),
+        };
+        controller
+            .begin_drag(source, dockspace::LogicalPoint::ZERO, None)
+            .unwrap();
+        let new_id = controller.active_drag_id().unwrap();
+        assert_ne!(new_id, old_id);
+        let hover = controller.active_drag_hover_state();
+        destination(&mut ws, &mut viewer, &ctx, 380.0);
+        destination(&mut ws, &mut viewer, &ctx, 380.0);
+        assert_eq!(ws.dockspace().active_drag_id(), Some(new_id));
+        assert_eq!(ws.dockspace().active_drag_source(), Some(source));
+        assert_eq!(ws.dockspace().active_drag_hover_state(), hover);
+        for tab in [A, B] {
+            assert_eq!(
+                ws.dockspace().item_location(tab).unwrap().surface,
+                MAIN_SURFACE
+            );
+        }
+    }
+}
+
+#[test]
+fn cross_viewport_gap_survives_dwell_on_release() {
+    let (mut ws, mut viewer, ctx, tabs, _) =
+        release_on_child(DockNode::tabs([C, D]), after_last_tab);
+    assert_eq!(ws.dockspace().active_items(CHILD), [D]);
+    destination(&mut ws, &mut viewer, &ctx, 380.0);
+    assert!(ws.dockspace().is_dragging());
+    destination(&mut ws, &mut viewer, &ctx, 380.0);
+    let location = ws.dockspace().item_location(A).unwrap();
+    assert_eq!(
+        (location.surface, location.node, location.tab_index),
+        (CHILD, tabs, Some(2))
+    );
+}
+
+#[test]
+fn cross_viewport_center_requires_the_same_preview_after_sibling_resize() {
+    for shrink in [false, true] {
+        let child =
+            DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([C]), DockNode::tabs([D])])
+                .unwrap();
+        let (mut ws, mut viewer, ctx, tabs, point) = release_on_child(child, |ws, tabs| {
+            let center = ws
+                .last_layout(CHILD)
+                .unwrap()
+                .tabs(tabs)
+                .unwrap()
+                .bounds
+                .center();
+            dockspace::LogicalPoint::new(center.x() - 20.0, center.y()).unwrap()
+        });
+        destination(&mut ws, &mut viewer, &ctx, 380.0);
+        let layout = ws.last_layout(CHILD).unwrap();
+        let original = layout.tabs(tabs).unwrap().bounds;
+        let overlay = layout.overlay.as_ref().unwrap();
+        assert!(overlay.drop_preview.is_some());
+        assert!(
+            overlay.guide_clusters.iter().any(|cluster| {
+                cluster.scope == GuideClusterScope::LocalNode(tabs)
+                    && cluster
+                        .buttons
+                        .iter()
+                        .any(|button| button.zone == DropZone::Center && button.active)
+            }),
+            "{overlay:?}"
+        );
+        assert!(original.contains(point));
+        if shrink {
+            viewer.sizing.insert(
+                C,
+                dockspace::PaneSizing::builder()
+                    .min_width(265.0)
+                    .build()
+                    .unwrap(),
+            );
+        }
+        destination(&mut ws, &mut viewer, &ctx, 380.0);
+        assert!(!ws.dockspace().is_dragging());
+        let location = ws.dockspace().item_location(A).unwrap();
+        if shrink {
+            let current = ws.last_layout(CHILD).unwrap().tabs(tabs).unwrap().bounds;
+            assert!(current.width() < original.width() && current.contains(point));
+            assert_eq!(location.surface, MAIN_SURFACE);
+        } else {
+            assert_eq!((location.surface, location.node), (CHILD, tabs));
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Reflow {
     Unchanged,
@@ -412,93 +736,11 @@ fn cross_viewport_release_requires_the_measured_gap_on_the_confirming_pass() {
         Reflow::OutsideHeader,
         Reflow::Unchanged,
     ] {
-        let layout = DockLayout::new([
-            DockSurface::new(
-                MAIN_SURFACE,
-                DockRoot::new(MAIN_ROOT, DockNode::tabs([A, B])),
-            ),
-            DockSurface::new(
-                CHILD,
-                DockRoot::new(
-                    RootId::const_new::<2>(),
-                    DockNode::equal_split(
-                        Axis::Vertical,
-                        [DockNode::tabs([C]), DockNode::tabs([D])],
-                    )
-                    .unwrap(),
-                ),
-            ),
-        ])
-        .unwrap();
-        let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
-        let mut viewer = TestViewer::new(&[(A, "Moving"), (B, "Stay"), (C, "Above"), (D, "D")]);
-        let mut h = HeadlessHarness::new(900.0, 650.0);
-        let ctx = Context::default();
-        let viewport = ViewportId::from_hash_of("destination");
-        let destination = |ws: &mut EguiDockWorkspace, viewer: &mut TestViewer, height| {
-            let mut input = RawInput {
-                viewport_id: viewport,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, height))),
-                ..Default::default()
-            };
-            input.viewports.entry(viewport).or_default();
-            ctx.run_ui(input, |ui| ws.show_surface(CHILD, ui, viewer))
-                .textures_delta
-                .clear();
-        };
-        let mut source = |ws: &mut EguiDockWorkspace, viewer: &mut TestViewer, events| {
-            h.step_surface(MAIN_SURFACE, ws, viewer, events, Modifiers::NONE, 0.016);
-        };
-        source(&mut ws, &mut viewer, vec![]);
-        destination(&mut ws, &mut viewer, 380.0);
-        let tabs = ws.dockspace().item_location(D).unwrap().node;
-        let strip = ws.last_tab_strip(CHILD, tabs).unwrap();
-        let tab = strip.tabs[0].full_bounds;
-        let point = dockspace::LogicalPoint::new(
-            tab.x() + tab.width() * 0.75,
-            tab.y() + tab.height() * 0.5,
-        )
-        .unwrap();
-        assert_eq!(strip.drop_index_at(point), 1);
-        let bounds = PhysicalRect::new(920.0, 0.0, 500.0, 380.0).unwrap();
-        let scale = ScaleFactor::new(1.0).unwrap();
-        let snapshot = ViewportSnapshot::from_element_bounds(
-            CHILD,
-            bounds,
-            bounds,
-            ws.last_layout(CHILD).unwrap().bounds,
-            scale,
-            scale,
-            false,
-        );
-        ws.set_desktop_drag_sampler(move || {
-            Some(DesktopDragInput {
-                cursor: snapshot.local_to_desktop(point).unwrap(),
-                hovered_surface: Some(CHILD),
-                hovered_local_pos: Some(point),
-                over_foreign_window: false,
-                over_own_chrome: false,
-                monitors: vec![],
-                viewports: vec![snapshot],
-            })
-        });
-        let start = tab_body_center(&ws, MAIN_SURFACE, main_tree(&ws).tabs[0].node, A.into());
-        let away = start + Vec2::splat(120.0);
-        source(
-            &mut ws,
-            &mut viewer,
-            vec![
-                Event::PointerMoved(start),
-                primary_button(start, true, Modifiers::NONE),
-            ],
-        );
-        source(&mut ws, &mut viewer, vec![Event::PointerMoved(away)]);
-        source(
-            &mut ws,
-            &mut viewer,
-            vec![primary_button(away, false, Modifiers::NONE)],
-        );
-        destination(&mut ws, &mut viewer, 380.0);
+        let child =
+            DockNode::equal_split(Axis::Vertical, [DockNode::tabs([C]), DockNode::tabs([D])])
+                .unwrap();
+        let (mut ws, mut viewer, ctx, tabs, point) = release_on_child(child, after_last_tab);
+        destination(&mut ws, &mut viewer, &ctx, 380.0);
         let gap = ws
             .last_layout(CHILD)
             .unwrap()
@@ -520,7 +762,7 @@ fn cross_viewport_release_requires_the_measured_gap_on_the_confirming_pass() {
         } else {
             380.0
         };
-        destination(&mut ws, &mut viewer, height);
+        destination(&mut ws, &mut viewer, &ctx, height);
         assert!(!ws.has_active_gesture());
         let location = ws.dockspace().item_location(A).unwrap();
         let strip = ws.last_tab_strip(CHILD, tabs).unwrap();

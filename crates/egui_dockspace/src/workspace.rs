@@ -238,7 +238,7 @@ impl EguiDockWorkspace {
         &mut self.dockspace
     }
 
-    /// Replaces the controller and reconciles the mounted windows and interaction state.
+    /// Starts a new host session and reconciles mounted windows even for the same controller.
     ///
     /// Returns [`DockError::InvalidLayout`] if the primary surface ID differs.
     pub fn replace_dockspace(&mut self, dockspace: Dockspace) -> Result<(), DockError> {
@@ -248,6 +248,7 @@ impl EguiDockWorkspace {
             ));
         }
         self.dockspace = dockspace;
+        self.drained_events.clear();
         self.rebind_core();
         Ok(())
     }

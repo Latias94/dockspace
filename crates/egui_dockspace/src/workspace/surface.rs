@@ -493,7 +493,6 @@ impl EguiDockWorkspace {
         viewport: Option<ViewportId>,
         ui: &Ui,
     ) {
-        self.record_hosted_window(surface);
         let rect = ui.available_rect_before_wrap();
         self.surface_mounts.insert(
             surface,
@@ -515,6 +514,7 @@ impl EguiDockWorkspace {
                     .input(|input| input.viewport().focused.unwrap_or(true)),
             },
         );
+        self.record_hosted_window(surface);
     }
 
     fn solve_layout(
