@@ -9,6 +9,7 @@ use egui::{Context, Event, Id, Key, LayerId, Painter, Pos2, Rect, Shape, Ui, Vie
 #[derive(Clone, Copy)]
 struct KeyboardOwner {
     instance: u64,
+    session: u64,
     surface: SurfaceId,
     pass: u64,
 }
@@ -168,7 +169,8 @@ impl EguiDockWorkspace {
         let available = owner.is_none_or(|owner| {
             ctx.cumulative_pass_nr().saturating_sub(owner.pass) > 1
                 || (owner.instance == self.instance_id
-                    && self.dockspace.surface_kind(owner.surface).is_none())
+                    && (owner.session != self.host_session
+                        || self.dockspace.surface_kind(owner.surface).is_none()))
         });
         let requested = self
             .pending_focus_items
@@ -188,7 +190,10 @@ impl EguiDockWorkspace {
         let previous_accents = ctx.data_mut(|data| {
             let previous = data.get_temp::<KeyboardOwner>(id);
             if previous.is_some_and(|owner| {
-                owner.instance == self.instance_id && owner.surface == surface && owner.pass == pass
+                owner.instance == self.instance_id
+                    && owner.session == self.host_session
+                    && owner.surface == surface
+                    && owner.pass == pass
             }) {
                 return None;
             }
@@ -196,6 +201,7 @@ impl EguiDockWorkspace {
                 id,
                 KeyboardOwner {
                     instance: self.instance_id,
+                    session: self.host_session,
                     surface,
                     pass,
                 },
@@ -214,7 +220,11 @@ impl EguiDockWorkspace {
 
     pub(super) fn owns_keyboard(&self, surface: SurfaceId, ctx: &Context) -> bool {
         ctx.data(|data| data.get_temp::<KeyboardOwner>(keyboard_owner_id(ctx.viewport_id())))
-            .is_some_and(|owner| owner.instance == self.instance_id && owner.surface == surface)
+            .is_some_and(|owner| {
+                owner.instance == self.instance_id
+                    && owner.session == self.host_session
+                    && owner.surface == surface
+            })
     }
 
     fn os_viewport_focused(ui: &Ui) -> bool {

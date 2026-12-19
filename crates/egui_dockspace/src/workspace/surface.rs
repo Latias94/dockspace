@@ -3,7 +3,7 @@
 use super::EguiDockWorkspace;
 use super::focus::{FocusTarget, allows_workspace_interaction};
 use super::gestures::{Gesture, PointerSample, any_pointer_press};
-use super::paint::{logical_bounds, to_egui_pos, to_local_point};
+use super::paint::{logical_bounds, to_local_point};
 use super::tab_bar::{TabBar, drawer_for_tabs, tab_hit_test, tab_viewport_clip};
 #[cfg(feature = "native-multiview")]
 use crate::multiview::NativeViewportHandles;
@@ -145,31 +145,6 @@ impl EguiDockWorkspace {
         {
             self.middle_tab_press = None;
         }
-        if let Some(mut drop) = self
-            .pending_cross_viewport_drop
-            .take_if(|drop| drop.surface == surface)
-        {
-            let valid = self
-                .dock_point(surface, to_egui_pos(drop.point, avail), &ctx)
-                .is_some()
-                && self.tab_slot_at(surface, drop.point).is_ok();
-            // All immediate children share the enclosing workspace pass. A child can run
-            // more than one egui pass while the source is still on its original pass.
-            let pass = if self.host_effects.is_none() && surface != self.dockspace.primary_surface()
-            {
-                ctx.cumulative_pass_nr_for(ctx.parent_viewport_id())
-            } else {
-                ctx.cumulative_pass_nr()
-            };
-            if valid && drop.first_target_pass.is_none_or(|first| first == pass) {
-                drop.first_target_pass = Some(pass);
-                self.pending_cross_viewport_drop = Some(drop);
-                ctx.request_repaint();
-            } else {
-                self.finish_tab_drag(valid, &ctx);
-                self.drain_core_outputs();
-            }
-        }
         if !interactive {
             if self
                 .overflow_menu
@@ -186,7 +161,13 @@ impl EguiDockWorkspace {
                 self.dismiss_context_menu(&ctx);
             }
         }
+        let incoming = self
+            .pending_cross_viewport_drop
+            .take_if(|drop| drop.surface == surface);
         if avail.width() < 1.0 || avail.height() < 1.0 {
+            if incoming.is_some() {
+                self.cancel_active_gestures();
+            }
             self.clear_elevated_layers(surface, &ctx);
             return;
         }
@@ -199,10 +180,24 @@ impl EguiDockWorkspace {
 
         let now = Duration::from_secs_f64(ctx.input(|i| i.time.max(0.0)));
         let Some(mut solved) = self.solve_layout(surface, avail, now, &style, viewer) else {
+            if incoming.is_some() {
+                self.cancel_active_gestures();
+            }
             self.clear_elevated_layers(surface, &ctx);
             return;
         };
         let mut tab_bars = self.prepare_surface(&solved, ui, &style, viewer);
+        let finished_drop = incoming.is_some_and(|drop| {
+            self.confirm_cross_viewport_drop(
+                drop,
+                &ctx,
+                now,
+                &ViewerMetrics {
+                    viewer,
+                    metrics: &style.metrics,
+                },
+            )
+        });
 
         let pressed_float = presented_press.map_or_else(
             || {
@@ -239,7 +234,7 @@ impl EguiDockWorkspace {
                 ctx.request_repaint_after(deadline.saturating_sub(now));
             }
         }
-        if lifted || observing_gesture {
+        if finished_drop || lifted || observing_gesture {
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
                 return;
             };
@@ -498,6 +493,7 @@ impl EguiDockWorkspace {
         viewport: Option<ViewportId>,
         ui: &Ui,
     ) {
+        self.record_hosted_window(surface);
         let rect = ui.available_rect_before_wrap();
         self.surface_mounts.insert(
             surface,

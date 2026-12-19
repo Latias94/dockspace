@@ -25,6 +25,7 @@ use egui::{
     Sense, Ui, UiBuilder, Vec2,
 };
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 const LAYOUT_ICON_WIDTH: f64 = 16.0;
 
@@ -911,11 +912,16 @@ impl EguiDockWorkspace {
     pub(super) fn tab_is_dirty(&self, key: TabKey, viewer: &impl PaneViewer) -> bool {
         match key {
             TabKey::Item(item) => viewer.is_dirty(item),
-            TabKey::Layout(node) => self
+            TabKey::Layout(_) => self
                 .dockspace
-                .items_in_node(node)
-                .into_iter()
-                .any(|item| viewer.is_dirty(item)),
+                .visit_scope_items(key.close_scope(), |item| {
+                    if viewer.is_dirty(item) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_ok_and(|flow| flow.is_break()),
         }
     }
 

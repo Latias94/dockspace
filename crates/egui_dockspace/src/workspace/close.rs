@@ -8,6 +8,7 @@ use dockspace::{
     SurfaceCloseBatch, SurfaceCloseStart, SurfaceId,
 };
 use egui::{Context, ViewportCommand, ViewportId};
+use std::ops::ControlFlow;
 
 pub(super) struct PrimaryClose {
     ctx: Context,
@@ -19,7 +20,11 @@ impl EguiDockWorkspace {
     /// Returns pending deferred close approval plans awaiting user confirmation.
     #[must_use]
     pub fn pending_close_plans(&self) -> Vec<ClosePlan> {
-        match &self.primary_close {
+        match self
+            .primary_close
+            .as_ref()
+            .filter(|_| self.core_is_current())
+        {
             Some(close) => close.batch.pending_plans(&self.dockspace),
             None => self.dockspace.pending_close_plans(),
         }
@@ -34,6 +39,7 @@ impl EguiDockWorkspace {
         scope: CloseScope,
         viewer: &mut impl PaneViewer,
     ) -> Result<CloseOutcome, DockError> {
+        self.reconcile_core_identity();
         if self
             .primary_close
             .as_ref()
@@ -105,6 +111,7 @@ impl EguiDockWorkspace {
         decision: CloseDecision,
         viewer: &impl PaneViewer,
     ) -> CloseResolution {
+        self.reconcile_core_identity();
         if let Some(resolution) = self.resolve_primary_close(token, decision, viewer) {
             return resolution;
         }
@@ -125,6 +132,9 @@ impl EguiDockWorkspace {
     }
 
     pub(super) fn can_close_scope(&self, scope: CloseScope, viewer: &impl PaneViewer) -> bool {
+        if let CloseScope::Item(item) = scope {
+            return self.dockspace.can_close_item(item).is_ok() && viewer.closable(item);
+        }
         // Explicit requests to close every item on the primary surface are also used
         // for shutdown. The interactive preflight deliberately rejects that surface.
         let primary = scope == CloseScope::Surface(self.dockspace.primary_surface());
@@ -132,12 +142,17 @@ impl EguiDockWorkspace {
         if policy.locked || (!primary && self.dockspace.can_close_scope(scope).is_err()) {
             return false;
         }
-        self.dockspace.close_scope_items(scope).is_ok_and(|items| {
-            items.into_iter().all(|item| {
-                (!primary || policy.effective_close(item) != dockspace::ClosePolicy::Disabled)
+        self.dockspace
+            .visit_scope_items(scope, |item| {
+                if (!primary || policy.effective_close(item) != dockspace::ClosePolicy::Disabled)
                     && viewer.closable(item)
+                {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
             })
-        })
+            .is_ok_and(|flow| flow.is_continue())
     }
 
     /// Handles a close request from the primary viewport, including pane close confirmations.
@@ -152,6 +167,7 @@ impl EguiDockWorkspace {
         ctx: &Context,
         viewer: &mut impl PaneViewer,
     ) -> bool {
+        self.reconcile_core_identity();
         let requested = ctx.input(|input| input.viewport().close_requested());
         if let Some(close) = self.primary_close.take() {
             if self.primary_close_is_valid(&close, viewer) {
@@ -319,6 +335,7 @@ impl EguiDockWorkspace {
     /// Use [`Self::handle_primary_viewport_close_request`] to consult pane close policies.
     /// Standard `eframe` stops all viewports when its root exits, even without this hook.
     pub fn on_primary_viewport_closing(&mut self, ctx: &Context) {
+        self.reconcile_core_identity();
         if self.pop_out_close_behavior == PopOutCloseBehavior::CloseWithMain {
             self.close_all_pop_out_viewports(ctx);
         }
@@ -326,6 +343,7 @@ impl EguiDockWorkspace {
 
     /// Sends `ViewportCommand::Close` to every open pop-out and provisional OS viewport.
     pub fn close_all_pop_out_viewports(&mut self, ctx: &Context) {
+        self.reconcile_core_identity();
         let viewports = self.pop_out_viewports();
         let _ = self.cancel_active_gestures();
         for viewport in viewports {

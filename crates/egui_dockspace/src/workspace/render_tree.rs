@@ -524,7 +524,31 @@ impl EguiDockWorkspace {
                     highlight,
                     style,
                 );
-                if let Some((start_local, cur_local)) = response
+                // A locked workspace rejects resize updates, but the drawer can
+                // still allow a drag to its outer edge to toggle it closed.
+                if self.dockspace.policy().locked {
+                    if dock.can_collapse()
+                        && self.dockspace.policy().allow_resizing
+                        && response
+                            .as_ref()
+                            .is_some_and(|r| r.drag_stopped_by(PointerButton::Primary))
+                        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+                    {
+                        let point = to_local_point(pos, avail);
+                        let extent = match dock.physical_side {
+                            DockSide::Left => point.x() - dock.bounds.x(),
+                            DockSide::Right => dock.bounds.max().x() - point.x(),
+                            DockSide::Top => point.y() - dock.bounds.y(),
+                            DockSide::Bottom => dock.bounds.max().y() - point.y(),
+                        };
+                        if extent < self.dockspace.config().edge_dock_collapse_threshold
+                            && extent < dock.bounds.axis_extent(axis)
+                        {
+                            let _ = self.dockspace.set_edge_dock_open(surface, dock.side, false);
+                            self.drain_core_outputs();
+                        }
+                    }
+                } else if let Some((start_local, cur_local)) = response
                     .as_ref()
                     .and_then(|resp| resize_drag_points(resp, avail))
                 {
