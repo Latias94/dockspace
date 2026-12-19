@@ -529,6 +529,7 @@ impl DockWorkspace {
             ));
         }
         self.dockspace = dockspace;
+        self.begin_host_session(cx);
         self.sync_and_notify(cx);
         Ok(())
     }
@@ -632,6 +633,7 @@ impl DockWorkspace {
 
         self.last_layouts.insert(surface, solved.clone());
         self.prune_focus_for_layout(surface, &solved);
+        self.resume_pending_focus(instance, cx);
         // Keep scroll handle map pruned to live tab containers across surfaces.
         if self.tab_scroll_handles.len() > 64 {
             let live_tabs: std::collections::BTreeSet<NodeId> = self
@@ -733,21 +735,25 @@ impl DockWorkspace {
         }
     }
 
+    fn begin_host_session(&mut self, cx: &mut Context<Self>) {
+        self.host_session = self
+            .host_session
+            .checked_add(1)
+            .expect("host session exhausted");
+        self.bound_core = (
+            self.dockspace.instance_id(),
+            self.dockspace.reset_generation(),
+        );
+        self.primary_close = None;
+        self.reset_interaction_state();
+        self.sync_gesture_capture(cx);
+        self.rebind_surface_windows(cx);
+    }
+
     /// Publishes semantic events and queues window effects against their exact surface instance.
     fn sync_and_notify(&mut self, cx: &mut Context<Self>) {
         if !self.core_is_current() {
-            self.host_session = self
-                .host_session
-                .checked_add(1)
-                .expect("host session exhausted");
-            self.bound_core = (
-                self.dockspace.instance_id(),
-                self.dockspace.reset_generation(),
-            );
-            self.primary_close = None;
-            self.reset_interaction_state();
-            self.sync_gesture_capture(cx);
-            self.rebind_surface_windows(cx);
+            self.begin_host_session(cx);
         }
         self.cancel_stale_primary_close();
         if self.has_active_gesture() {

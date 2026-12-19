@@ -207,7 +207,7 @@ impl DockWorkspace {
     }
 
     /// Requests closing `scope`, scheduling per-panel `on_close_request` hooks and optional
-    /// app-level close handlers outside the [`DockWorkspace`] borrow via `window.defer`.
+    /// app-level close handlers outside the [`DockWorkspace`] borrow on the owning window.
     pub fn request_close(
         &mut self,
         scope: CloseScope,
