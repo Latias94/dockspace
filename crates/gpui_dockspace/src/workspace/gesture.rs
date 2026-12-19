@@ -18,6 +18,7 @@ struct TabGapContext {
     tabs_node: NodeId,
     index: usize,
     header_bounds: LogicalRect,
+    visible_tab_keys: Vec<TabKey>,
     before: Option<TabKey>,
     after: Option<TabKey>,
 }
@@ -31,6 +32,12 @@ impl TabGapContext {
             tabs_node: tabs.node,
             index,
             header_bounds: tabs.header_bounds?,
+            visible_tab_keys: tabs
+                .members
+                .iter()
+                .filter(|member| member.visible)
+                .map(|member| member.key)
+                .collect(),
             before: before.last().map(|member| member.key),
             after: after.first().map(|member| member.key),
         })
@@ -41,7 +48,36 @@ struct AcceptedDrop {
     session: WindowSession,
     position: Point<Pixels>,
     target: ExternalDropTarget,
-    gap: Option<TabGapContext>,
+    direction: dockspace::LayoutDirection,
+    viewport: gpui::Size<Pixels>,
+    scale: f32,
+    context: DropContext,
+}
+
+#[derive(PartialEq)]
+enum DropContext {
+    Gap(TabGapContext),
+    Area {
+        owner: Option<dockspace::SurfaceHitOwner>,
+        preview: Option<LogicalRect>,
+    },
+}
+
+impl DropContext {
+    fn at(
+        layout: &SurfaceLayout,
+        target: ExternalDropTarget,
+        overlay: &SolvedOverlay,
+    ) -> Option<Self> {
+        if target.tab_index.is_some() {
+            TabGapContext::at(layout, target).map(Self::Gap)
+        } else {
+            Some(Self::Area {
+                owner: overlay.target_owner,
+                preview: overlay.drop_preview,
+            })
+        }
+    }
 }
 
 impl AcceptedDrop {
@@ -51,7 +87,11 @@ impl AcceptedDrop {
         window: &Window,
         cx: &App,
     ) -> Option<ExternalDropTarget> {
-        if !self.session.matches(ws, window) {
+        if !self.session.matches(ws, window)
+            || self.direction != ws.direction
+            || self.viewport != window.viewport_size()
+            || (self.scale - window.scale_factor()).abs() > f32::EPSILON
+        {
             return None;
         }
         let stamp = self.session.stamp;
@@ -74,7 +114,7 @@ impl AcceptedDrop {
         // Drag feedback can disappear on release without moving the painted hit regions.
         live.overlay.clone_from(&layout.overlay);
         live.motion_active = layout.motion_active;
-        if live != *layout || TabGapContext::at(&live, self.target) != self.gap {
+        if live != *layout {
             return None;
         }
         let mut update = DragUpdate::local(
@@ -89,11 +129,9 @@ impl AcceptedDrop {
             DropHit::Gap(slot) => Some(slot),
             DropHit::Outside => None,
         };
-        ws.core
-            .resolve_external_drop(&update, &metrics)
-            .ok()?
-            .target
-            .filter(|target| *target == self.target)
+        let preview = ws.core.resolve_external_drop(&update, &metrics).ok()?;
+        let target = preview.target.filter(|target| *target == self.target)?;
+        (DropContext::at(&live, target, &preview.overlay)? == self.context).then_some(target)
     }
 }
 
@@ -337,7 +375,10 @@ impl DockWorkspace {
             || self
                 .last_tab_click
                 .is_some_and(|click| click.target.stamp == stamp)
-            || self.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
+            || self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.session.stamp == stamp)
             || self.hover.is_some_and(|hover| hover.stamp == stamp)
             || self.chrome_pointer == Some(stamp)
             || self
@@ -1057,25 +1098,23 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<ExternalDropTarget> {
-        let target = self
+        let preview = self
             .update_external_drag(surface, position, window, cx)
-            .ok()
-            .and_then(|preview| preview.target);
+            .ok();
         self.clear_external_drag(cx);
-        if let Some(target) = target
-            && let Some(handler) = self.external_drop_handler.clone()
-        {
+        let preview = preview?;
+        let target = preview.target?;
+        if let Some(handler) = self.external_drop_handler.clone() {
             let weak = cx.weak_entity();
             let stamp = self.window_stamp(window)?;
-            let gap = TabGapContext::at(self.last_layout(surface)?, target);
-            if target.tab_index.is_some() && gap.is_none() {
-                return None;
-            }
             let accepted = AcceptedDrop {
                 session: self.window_session(stamp),
                 position,
                 target,
-                gap,
+                direction: self.direction,
+                viewport: window.viewport_size(),
+                scale: window.scale_factor(),
+                context: DropContext::at(self.last_layout(surface)?, target, &preview.overlay)?,
             };
             window.defer(cx, move |window, cx| {
                 let live = weak
@@ -1086,7 +1125,7 @@ impl DockWorkspace {
                 }
             });
         }
-        target
+        Some(target)
     }
 
     /// Clears the external data drag preview.

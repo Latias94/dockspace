@@ -112,6 +112,7 @@ pub(crate) struct WindowSlot {
     ready: bool,
     apply_queued: bool,
     activate: bool,
+    pub(crate) pending_focus: Option<ItemId>,
 }
 
 impl WindowSlot {
@@ -133,6 +134,7 @@ impl WindowSlot {
             ready: false,
             apply_queued: false,
             activate: false,
+            pending_focus: None,
         }
     }
 
@@ -294,11 +296,25 @@ impl DockWorkspace {
             slot.layout = None;
             slot.apply_queued = false;
             slot.activate = false;
+            slot.pending_focus = None;
         }
         // Reset diffs may refer to an old ghost or an intermediate layout in the edit.
         // Rebuild native window requests from the final durable surfaces, including titles.
-        self.core.drain_effects();
+        let effects = self.core.drain_effects();
         self.core.emit_open_pop_out_effects();
+        for effect in self
+            .core
+            .drain_effects()
+            .into_iter()
+            .chain(effects.into_iter().filter(|effect| {
+                matches!(
+                    effect,
+                    DockEffect::FocusItem { .. } | DockEffect::ActivateSurface { .. }
+                )
+            }))
+        {
+            self.apply_effect(effect, cx);
+        }
     }
 
     /// Closes live pop-outs and recovers their panels to the primary surface, even under locked policy.
@@ -412,7 +428,7 @@ impl DockWorkspace {
             } => {
                 if self.is_pop_out(surface) {
                     let derive = title.is_none();
-                    let title = self.pop_out_title(surface, title, cx);
+                    let title = title.map_or_else(|| self.labels().window.clone(), Into::into);
                     if let Some(slot) = self.windows.slots.get_mut(&surface) {
                         let stamp = slot.stamp(surface);
                         slot.title = title;
@@ -428,6 +444,9 @@ impl DockWorkspace {
                     }
                     if let Some(slot) = self.windows.slots.get_mut(&surface) {
                         slot.derived_title = derive;
+                    }
+                    if derive {
+                        self.defer_derived_title(surface, cx);
                     }
                 }
             }
@@ -497,11 +516,14 @@ impl DockWorkspace {
             }
             DockEffect::UpdateSurfaceTitle { surface, title } => {
                 let derive = title.is_none();
-                let title = self.pop_out_title(surface, title, cx);
+                let title = title.map_or_else(|| self.labels().window.clone(), Into::into);
                 self.change_window(surface, cx, |slot| {
                     slot.title = title;
                     slot.derived_title = derive;
                 });
+                if derive {
+                    self.defer_derived_title(surface, cx);
+                }
             }
             DockEffect::ActivateSurface { surface } => {
                 self.activate_surface_window(surface, cx);
@@ -523,55 +545,78 @@ impl DockWorkspace {
                             .unwrap_or(location.node)
                     };
                     self.focus_node(surface, focus_node, cx);
-                }
-                if let Some(stamp) = self.stamp_for(surface) {
-                    let weak = cx.weak_entity();
-                    let session = self.window_session(stamp);
-                    cx.defer(move |cx| {
-                        let Some(ws) = weak.upgrade() else { return };
-                        if !session.current(ws.read(cx)) {
-                            return;
+                    if let Some(slot) = self.windows.slots.get_mut(&surface) {
+                        if slot.frame.is_none() {
+                            slot.pending_focus = Some(item);
+                        } else {
+                            let stamp = slot.stamp(surface);
+                            self.defer_focus(stamp, item, cx);
                         }
-                        let handle = ws.read(cx).windows.get(stamp).and_then(|slot| slot.handle);
-                        if let Some(handle) = handle {
-                            let _ = handle.update(cx, |_, window, cx| {
-                                if let Some(target) =
-                                    ws.read(cx).focus_target(stamp, item, window, cx)
-                                {
-                                    target.focus(window, cx);
-                                }
-                            });
-                        }
-                    });
+                    }
                 }
             }
         }
     }
 
-    pub(crate) fn refresh_derived_titles(&mut self, cx: &mut Context<Self>) {
-        let changes: Vec<_> = self
-            .windows
-            .slots
-            .iter()
-            .filter(|(_, slot)| slot.derived_title && !slot.closing)
-            .filter_map(|(&surface, slot)| {
-                let title = self.pop_out_title(surface, None, cx);
-                (title != slot.title).then_some((surface, title))
-            })
-            .collect();
-        for (surface, title) in changes {
-            self.change_window(surface, cx, |slot| slot.title = title);
+    pub(crate) fn defer_focus(&self, stamp: Stamp, item: ItemId, cx: &mut Context<Self>) {
+        let session = self.window_session(stamp);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(workspace) = weak.upgrade() else {
+                return;
+            };
+            let ws = workspace.read(cx);
+            if session.current(ws)
+                && let Some(handle) = ws.surface_window_handle(stamp.surface)
+            {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(target) = workspace.read(cx).focus_target(stamp, item, window, cx) {
+                        target.focus(window, cx);
+                    }
+                });
+            }
+        });
+    }
+
+    pub(crate) fn refresh_derived_titles(&self, cx: &mut Context<Self>) {
+        for (&surface, slot) in &self.windows.slots {
+            if slot.derived_title && !slot.closing {
+                self.defer_derived_title(surface, cx);
+            }
         }
     }
 
-    fn pop_out_title(&self, surface: SurfaceId, title: Option<String>, cx: &App) -> SharedString {
-        if let Some(title) = title {
-            return title.into();
-        }
+    fn defer_derived_title(&self, surface: SurfaceId, cx: &mut Context<Self>) {
+        let Some(stamp) = self.stamp_for(surface) else {
+            return;
+        };
+        let session = self.window_session(stamp);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                if !session.current(ws) || !ws.is_pop_out(surface) {
+                    return;
+                }
+                let Some(slot) = ws.windows.get(stamp).filter(|slot| slot.derived_title) else {
+                    return;
+                };
+                let title = ws.pop_out_title(surface, cx);
+                if title != slot.title {
+                    ws.change_window(surface, cx, |slot| slot.title = title);
+                }
+            });
+        });
+    }
+
+    fn pop_out_title(&self, surface: SurfaceId, cx: &App) -> SharedString {
         if let Some(root) = self.core.main_root(surface) {
             let mut visible = self.core.items_in_root(root);
             visible.retain(|item| self.core.is_item_open(*item));
             if let [item] = visible.as_slice()
+                && self
+                    .core
+                    .item_location(*item)
+                    .is_some_and(|location| location.active && location.surface == surface)
                 && let Some(panel) = self.panel(*item)
             {
                 return panel.title(cx);

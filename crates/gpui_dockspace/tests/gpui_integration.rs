@@ -34,6 +34,8 @@ mod chrome_edges;
 mod islands;
 #[path = "gpui_integration/regressions.rs"]
 mod regressions;
+#[path = "gpui_integration/sessions.rs"]
+mod sessions;
 #[path = "gpui_integration/theming.rs"]
 mod theming;
 #[path = "gpui_integration/wave2.rs"]

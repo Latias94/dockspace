@@ -45,7 +45,7 @@ impl Painter<'_> {
         let source = ws.core.active_drag_source();
         let title = source.map(|source| ws.source_title(source, self.cx));
         let state = ws.core.active_drag_hover_state();
-        let pointer = ws.drag_pointer(self.stamp);
+        let pointer = ws.drag_pointer(self.session.stamp);
         let docking_with_shift = ws.docking_with_shift();
         if let Some(bounds) = overlay.floating_preview {
             let frame = self.skin.render_floating_preview(

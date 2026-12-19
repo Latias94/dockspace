@@ -23,7 +23,7 @@ use gpui::{
     TextRun, Window, div, point, px, size,
 };
 
-use crate::multiview_bridge::Stamp;
+use crate::multiview_bridge::{Stamp, WindowSession};
 use crate::skin::edge_icon;
 use crate::workspace::{ResizeControl, ResizeHover, TabPress, TabPressPart, TabTarget};
 use crate::{
@@ -219,14 +219,15 @@ enum Action {
 impl Action {
     fn run(
         &self,
-        stamp: Stamp,
+        session: WindowSession,
         ws: &mut DockWorkspace,
         window: &mut Window,
         cx: &mut Context<DockWorkspace>,
     ) {
-        if ws.window_stamp(window) != Some(stamp) {
+        if !session.matches(ws, window) {
             return;
         }
+        let stamp = session.stamp;
         if !matches!(self, Self::Menu(..)) {
             ws.dismiss_menu(window, cx);
         }
@@ -281,7 +282,7 @@ impl Action {
                     .is_some_and(|menu| menu.matches(stamp, kind));
                 ws.dismiss_menu(window, cx);
                 if !was_open {
-                    ws.menu = Some(Menu::open(stamp, kind, anchor, window, cx));
+                    ws.menu = Some(Menu::open(session, kind, anchor, window, cx));
                 }
             }
         }
@@ -322,7 +323,7 @@ pub(crate) struct Painting {
     panes: Vec<(NodeId, ItemId, Hitbox)>,
     tab_targets: Vec<(TabTarget, Hitbox)>,
     popup: Option<(Bounds<Pixels>, f64)>,
-    valid: bool,
+    session: Option<WindowSession>,
     animation: bool,
 }
 
@@ -330,7 +331,7 @@ struct Painter<'a> {
     window: &'a mut Window,
     cx: &'a mut App,
     workspace: &'a Entity<DockWorkspace>,
-    stamp: Stamp,
+    session: WindowSession,
     painting: Painting,
     frame: FrameGeometry,
     skin: Rc<dyn DockChromeSkin>,
@@ -389,7 +390,7 @@ impl Painter<'_> {
 
     fn tab_target(&mut self, node: NodeId, part: TabPressPart, bounds: LogicalRect) {
         let target = TabTarget {
-            stamp: self.stamp,
+            stamp: self.session.stamp,
             node,
             part,
         };
@@ -445,13 +446,13 @@ impl Painter<'_> {
         if !self.frame.has_tab_header {
             let mut buttons = Vec::new();
             let ws = self.workspace.read(self.cx);
-            if ws.is_pop_out(self.stamp.surface) {
+            if ws.is_pop_out(self.session.stamp.surface) {
                 buttons.push((
                     HeaderActionId::DockBack,
                     (
                         DockIcon::DockBack,
                         self.style.labels.dock_back_to_main.clone(),
-                        ws.core.can_dock_back(self.stamp.surface).is_ok(),
+                        ws.core.can_dock_back(self.session.stamp.surface).is_ok(),
                         Action::DockBack(None),
                     ),
                 ));
@@ -477,12 +478,10 @@ impl Painter<'_> {
                 self.header_controls(&solved, plane, SurfaceHitOwner::Main, buttons, "surface");
             }
         }
-        if let Some(menu) = self
-            .workspace
-            .read(self.cx)
-            .menu
-            .clone()
-            .filter(|menu| menu.stamp == self.stamp && menu.is_focused(self.window))
+        if let Some(menu) =
+            self.workspace.read(self.cx).menu.clone().filter(|menu| {
+                menu.session.stamp == self.session.stamp && menu.is_focused(self.window)
+            })
         {
             self.popup(&menu, layout.bounds);
         }
@@ -619,7 +618,7 @@ impl Painter<'_> {
             let active =
                 ws.core.active_resize_target() == Some(ActiveResizeTarget::Splitter(splitter.id));
             let hovered = splitter.operable
-                && ws.resize_hovered(self.stamp, &ResizeHover::Splitter(splitter.id));
+                && ws.resize_hovered(self.session.stamp, &ResizeHover::Splitter(splitter.id));
             let line = splitter.draw_bounds;
             if line.width() > 0.0
                 && line.height() > 0.0
@@ -656,8 +655,10 @@ impl Painter<'_> {
                 let ws = self.workspace.read(self.cx);
                 let active = ws.core.active_resize_target()
                     == Some(ActiveResizeTarget::Junction(junction.id.clone()));
-                let hovered =
-                    ws.resize_hovered(self.stamp, &ResizeHover::Junction(junction.id.clone()));
+                let hovered = ws.resize_hovered(
+                    self.session.stamp,
+                    &ResizeHover::Junction(junction.id.clone()),
+                );
                 if (hovered || active) && junction.has_horizontal && junction.has_vertical {
                     let center = junction.hit_bounds.center();
                     if let Ok(marker) =
@@ -739,10 +740,11 @@ impl Painter<'_> {
                 let ws = self.workspace.read(self.cx);
                 let active = ws.core.active_resize_target()
                     == Some(ActiveResizeTarget::EdgeDock {
-                        surface: self.stamp.surface,
+                        surface: self.session.stamp.surface,
                         side: dock.side,
                     });
-                let hovered = ws.resize_hovered(self.stamp, &ResizeHover::EdgeDock(dock.side));
+                let hovered =
+                    ws.resize_hovered(self.session.stamp, &ResizeHover::EdgeDock(dock.side));
                 self.draw(
                     self.skin
                         .render_edge_dock_handle(dock, hovered, active, &self.style),
@@ -769,9 +771,11 @@ impl Painter<'_> {
     }
 
     fn drawer_mode_pill(&mut self, dock: &SolvedEdgeDock, clip: LogicalRect) {
-        let Some((icon, label, enabled, action)) =
-            drawer_mode_control(self.workspace.read(self.cx), self.stamp.surface, dock)
-        else {
+        let Some((icon, label, enabled, action)) = drawer_mode_control(
+            self.workspace.read(self.cx),
+            self.session.stamp.surface,
+            dock,
+        ) else {
             return;
         };
         let size = CONTROL_WIDTH.min(clip.width()).min(clip.height());
@@ -908,13 +912,13 @@ impl Painter<'_> {
                 self.frame.floating_grips.push((floating.id, grip));
                 let kind = MenuKind::FloatingGrip(floating.id);
                 let workspace = self.workspace.clone();
-                let stamp = self.stamp;
+                let session = self.session;
                 self.draw(
                     div()
                         .size_full()
                         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                Action::Menu(kind, grip).run(stamp, ws, window, cx);
+                                Action::Menu(kind, grip).run(session, ws, window, cx);
                             });
                             cx.stop_propagation();
                         })
@@ -1231,7 +1235,7 @@ impl Painter<'_> {
         self.draw(self.skin.render_tab_bar(&self.style), header, header_clip);
         let ws = self.workspace.read(self.cx);
         let focused = self.focused_node == Some(tabs.node);
-        let hovered = ws.hovered_tab(self.stamp);
+        let hovered = ws.hovered_tab(self.session.stamp);
         let source = ws.core.active_drag_source();
         let active = tabs
             .selected
@@ -1247,24 +1251,24 @@ impl Painter<'_> {
             ));
         }
         if let Some(dock) = drawer {
-            buttons.extend(drawer_mode_control(ws, self.stamp.surface, dock));
+            buttons.extend(drawer_mode_control(ws, self.session.stamp.surface, dock));
         }
-        if ws.is_pop_out(self.stamp.surface) {
+        if ws.is_pop_out(self.session.stamp.surface) {
             buttons.push((
                 DockIcon::DockBack,
                 self.style.labels.dock_back_to_main.clone(),
-                ws.core.can_dock_back(self.stamp.surface).is_ok(),
+                ws.core.can_dock_back(self.session.stamp.surface).is_ok(),
                 Action::DockBack(None),
             ));
         }
-        if ws.core.can_unzoom(self.stamp.surface) {
+        if ws.core.can_unzoom(self.session.stamp.surface) {
             buttons.push((
                 DockIcon::Minimize,
                 self.style.labels.unzoom.clone(),
                 true,
                 Action::Unzoom,
             ));
-        } else if ws.can_zoom(self.stamp.surface, tabs.node, self.cx) {
+        } else if ws.can_zoom(self.session.stamp.surface, tabs.node, self.cx) {
             buttons.push((
                 DockIcon::Maximize,
                 self.style.labels.zoom.clone(),
@@ -1614,7 +1618,8 @@ impl Painter<'_> {
             dragging,
             close_inset: inset,
         } = appearance;
-        let stamp = self.stamp;
+        let session = self.session;
+        let stamp = session.stamp;
         let key = tab.key;
         let opacity = if dragging {
             self.style.theme.tabs.dragging_opacity
@@ -1652,22 +1657,22 @@ impl Painter<'_> {
             .child(content)
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 open_menu.update(cx, |ws, cx| {
-                    if ws.window_stamp(window) == Some(stamp)
+                    if session.matches(ws, window)
                         && let Some(anchor) = ws.menu_anchor(stamp, event.position)
                     {
                         ws.focus_node(stamp.surface, node, cx);
                         Action::Menu(MenuKind::Context(node, key), anchor)
-                            .run(stamp, ws, window, cx);
+                            .run(session, ws, window, cx);
                     }
                 });
                 cx.stop_propagation();
             })
             .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                 let closed = middle.update(cx, |ws, cx| {
-                    if ws.has_active_gesture() {
+                    if !session.matches(ws, window) || ws.has_active_gesture() {
                         return false;
                     }
-                    Action::Close(key.close_scope()).run(stamp, ws, window, cx);
+                    Action::Close(key.close_scope()).run(session, ws, window, cx);
                     true
                 });
                 if closed {
@@ -1827,9 +1832,9 @@ impl Painter<'_> {
         action: Action,
     ) -> AnyElement {
         let ws = self.workspace.clone();
-        let stamp = self.stamp;
+        let session = self.session;
         self.click_button(id, label, element, enabled, move |window, cx| {
-            ws.update(cx, |ws, cx| action.run(stamp, ws, window, cx));
+            ws.update(cx, |ws, cx| action.run(session, ws, window, cx));
         })
     }
 
@@ -1948,9 +1953,9 @@ impl Element for DockspaceElement {
                 focused_item,
                 direction,
                 workspace: &self.workspace,
-                stamp: self.stamp,
+                session,
                 painting: Painting {
-                    valid: true,
+                    session: Some(session),
                     animation: layout.motion_active
                         || layout.overlay.as_ref().is_some_and(|overlay| {
                             overlay
@@ -1996,9 +2001,12 @@ impl Element for DockspaceElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if !painting.valid {
+        let Some(session) = painting
+            .session
+            .filter(|session| session.matches(self.workspace.read(cx), window))
+        else {
             return;
-        }
+        };
         self.workspace.update(cx, |ws, cx| {
             if ws.chrome_pointer == Some(self.stamp) {
                 track_chrome_hover(
@@ -2011,7 +2019,7 @@ impl Element for DockspaceElement {
                 );
             }
         });
-        self.install_input(painting, window);
+        self.install_input(painting, session, window);
         for child in &mut painting.children {
             window.with_content_mask(Some(ContentMask { bounds: child.clip }), |window| {
                 child.element.paint(window, cx);
@@ -2030,12 +2038,13 @@ impl Element for DockspaceElement {
 }
 
 impl DockspaceElement {
-    fn install_input(&self, painting: &Painting, window: &mut Window) {
+    fn install_input(&self, painting: &Painting, session: WindowSession, window: &mut Window) {
         let ws = self.workspace.clone();
         let stamp = self.stamp;
         window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
             let key = &event.keystroke;
             if phase != DispatchPhase::Bubble
+                || !session.matches(ws.read(cx), window)
                 || !matches!(key.key.as_str(), "w" | "tab")
                 || !(key.modifiers.control || key.modifiers.platform)
             {
@@ -2061,7 +2070,7 @@ impl DockspaceElement {
                 return;
             }
             let started = ws.update(cx, |ws, cx| {
-                if ws.window_stamp(window) != Some(stamp) {
+                if !session.matches(ws, window) {
                     return false;
                 }
                 ws.tab_press = None;
@@ -2077,7 +2086,7 @@ impl DockspaceElement {
                     // A mouse-opened menu restores the focus from before the trigger was pressed.
                     window.prevent_default();
                 }
-                if let Some(menu) = ws.menu.as_ref().filter(|menu| menu.stamp == stamp) {
+                if let Some(menu) = ws.menu.as_ref().filter(|menu| menu.session.stamp == stamp) {
                     if popup.is_some_and(|(bounds, _)| bounds.contains(&event.position)) {
                         return false;
                     }
@@ -2167,7 +2176,7 @@ impl DockspaceElement {
         let ws = self.workspace.clone();
         let resize = painting.resize.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture {
+            if phase == DispatchPhase::Capture && session.matches(ws.read(cx), window) {
                 ws.update(cx, |ws, cx| {
                     ws.pointer_move(stamp, event, window, cx);
                     ws.chrome_pointer = Some(stamp);
@@ -2176,8 +2185,8 @@ impl DockspaceElement {
             }
         });
         let ws = self.workspace.clone();
-        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
-            if phase == DispatchPhase::Capture {
+        window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && session.matches(ws.read(cx), window) {
                 ws.update(cx, |ws, cx| {
                     if ws.chrome_pointer == Some(stamp) {
                         ws.chrome_pointer = None;
@@ -2200,8 +2209,9 @@ impl DockspaceElement {
             }
         });
         let ws = self.workspace.clone();
-        window.on_mouse_event(move |event: &FileDropEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &FileDropEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
+                && session.matches(ws.read(cx), window)
                 && matches!(event, FileDropEvent::Exited | FileDropEvent::Ended)
             {
                 ws.update(cx, |ws, cx| ws.clear_external_hover(stamp, cx));
@@ -2210,7 +2220,7 @@ impl DockspaceElement {
         let ws = self.workspace.clone();
         let resize = painting.resize.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture {
+            if phase == DispatchPhase::Capture && session.matches(ws.read(cx), window) {
                 let consumed = ws.update(cx, |ws, cx| {
                     let press = ws.tab_press.take_if(|press| press.target.stamp == stamp);
                     let consumed = ws.pointer_up(stamp, event, window, cx);
@@ -2220,7 +2230,7 @@ impl DockspaceElement {
                         && press.stationary(event.position)
                         && press.target.is_live(ws, window)
                     {
-                        finish_tab_press(ws, press, window, cx);
+                        finish_tab_press(session, ws, press, window, cx);
                     }
                     ws.chrome_pointer = Some(stamp);
                     track_chrome_hover(ws, stamp, &resize, event.position, window, cx);
@@ -2233,13 +2243,16 @@ impl DockspaceElement {
         });
         let ws = self.workspace.clone();
         window.on_modifiers_changed(move |event, window, cx| {
+            if !session.matches(ws.read(cx), window) {
+                return;
+            }
             ws.update(cx, |ws, cx| {
                 ws.modifiers_changed(stamp, event.modifiers, window, cx);
             });
         });
         let ws = self.workspace.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture {
+            if phase != DispatchPhase::Capture || !session.matches(ws.read(cx), window) {
                 return;
             }
             let handled = ws.update(cx, |ws, cx| {
@@ -2249,7 +2262,7 @@ impl DockspaceElement {
                 }
                 if let Some((bounds, max_scroll)) = popup
                     && bounds.contains(&event.position)
-                    && let Some(menu) = ws.menu.as_mut().filter(|menu| menu.stamp == stamp)
+                    && let Some(menu) = ws.menu.as_mut().filter(|menu| menu.session.stamp == stamp)
                 {
                     menu.scroll = (menu.scroll - f64::from(event.delta.pixel_delta(px(24.0)).y))
                         .clamp(0.0, max_scroll);
@@ -2269,8 +2282,11 @@ impl DockspaceElement {
             }
         });
         let ws = self.workspace.clone();
-        window.on_mouse_event(move |_: &PinchEvent, phase, _, cx| {
-            if phase == DispatchPhase::Capture && ws.read(cx).blocks_canvas_input(stamp) {
+        window.on_mouse_event(move |_: &PinchEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && session.matches(ws.read(cx), window)
+                && ws.read(cx).blocks_canvas_input(stamp)
+            {
                 cx.stop_propagation();
             }
         });
@@ -2278,6 +2294,7 @@ impl DockspaceElement {
 }
 
 fn finish_tab_press(
+    session: WindowSession,
     ws: &mut DockWorkspace,
     press: TabPress,
     window: &mut Window,
@@ -2287,7 +2304,7 @@ fn finish_tab_press(
     if let TabPressPart::Close(key) = part
         && !press.double_click
     {
-        Action::Close(key.close_scope()).run(stamp, ws, window, cx);
+        Action::Close(key.close_scope()).run(session, ws, window, cx);
         return;
     }
     if let TabPressPart::Body(key) | TabPressPart::Close(key) = part {

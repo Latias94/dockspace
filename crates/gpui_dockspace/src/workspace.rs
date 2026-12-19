@@ -204,7 +204,9 @@ impl DockWorkspace {
                 "primary surface id does not match workspace main surface",
             ));
         }
-        self.edit(cx, |current| *current = core);
+        self.core = core;
+        self.rebind(cx);
+        self.flush_effects(cx);
         Ok(())
     }
 
@@ -215,22 +217,26 @@ impl DockWorkspace {
         result
     }
 
+    fn rebind(&mut self, cx: &mut Context<Self>) {
+        self.host_session = self
+            .host_session
+            .checked_add(1)
+            .expect("host session exhausted");
+        self.bound_core = (self.core.instance_id(), self.core.reset_generation());
+        self.menu = None;
+        self.clear_interaction(cx);
+        self.scroll.clear();
+        self.focused_nodes.clear();
+        self.focused_panes.clear();
+        self.last_geometry_version = self.core.geometry_version();
+        self.reconcile_windows(cx);
+    }
+
     /// Distributes pending core effects and refreshes all mounted surfaces.
     pub fn flush_effects(&mut self, cx: &mut Context<Self>) {
         let identity = (self.core.instance_id(), self.core.reset_generation());
         if self.bound_core != identity {
-            self.host_session = self
-                .host_session
-                .checked_add(1)
-                .expect("host session exhausted");
-            self.bound_core = identity;
-            self.menu = None;
-            self.clear_interaction(cx);
-            self.scroll.clear();
-            self.focused_nodes.clear();
-            self.focused_panes.clear();
-            self.last_geometry_version = self.core.geometry_version();
-            self.reconcile_windows(cx);
+            self.rebind(cx);
         }
         self.cancel_stale_primary_close();
         for surface in self.core.surfaces() {
@@ -1155,7 +1161,8 @@ impl DockWorkspace {
                     .any(|item| old.mounted.contains(&item) && !frame.mounted.contains(&item))
             });
         if self.menu.as_ref().is_some_and(|menu| {
-            menu.stamp == stamp && (!menu.is_focused(window) || menu.anchor(&frame).is_none())
+            menu.session.stamp == stamp
+                && (!menu.is_focused(window) || menu.anchor(&frame).is_none())
         }) {
             self.clear_menu(cx);
         }
@@ -1163,6 +1170,9 @@ impl DockWorkspace {
             first_pop_out_frame =
                 slot.frame.is_none() && stamp.surface != self.core.primary_surface();
             slot.frame = Some(frame);
+            if let Some(item) = slot.pending_focus.take() {
+                self.defer_focus(stamp, item, cx);
+            }
         }
         if self
             .tab_press
@@ -1227,7 +1237,10 @@ impl DockWorkspace {
     ) -> bool {
         if !self.focused_within_surface(stamp, window, cx)
             || self.has_active_gesture()
-            || self.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
+            || self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.session.stamp == stamp)
             || key.modifiers.alt
             || key.modifiers.function
         {
@@ -1431,6 +1444,22 @@ mod revision_tests {
     use super::*;
     use dockspace::{DockNode, DockPolicy, MAIN_SURFACE};
     use gpui::{AppContext as _, TestAppContext};
+    #[gpui::test]
+    fn explicit_replacement_always_starts_a_new_session(cx: &mut TestAppContext) {
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let core = || Dockspace::from_layout(layout.clone(), DockPolicy::default()).unwrap();
+        let workspace = cx.new(|cx| DockWorkspace::new(core(), cx));
+        workspace.update(cx, |ws, cx| {
+            let node = ws.core.item_location(item).unwrap().node;
+            ws.focus_node(MAIN_SURFACE, node, cx);
+            let session = ws.window_session(ws.stamp_for(MAIN_SURFACE).unwrap());
+            let original = std::mem::replace(&mut ws.core, core());
+            ws.replace_dockspace(original, cx).unwrap();
+            assert!(!session.current(ws));
+            assert!(ws.focused_nodes.is_empty());
+        });
+    }
 
     #[gpui::test]
     fn direct_reset_and_replacement_clear_reused_node_state(cx: &mut TestAppContext) {

@@ -120,10 +120,15 @@ impl Render for DockSurfaceView {
                         .update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
                 }
             });
+            self.workspace
+                .update(cx, |ws, cx| ws.observe_placement(stamp, window, cx));
             let focus = cx.on_focus_out(&self.focus, window, move |this, _, _, cx| {
                 this.workspace.update(cx, |ws, cx| {
                     if session.current(ws)
-                        && ws.menu.as_ref().is_some_and(|menu| menu.stamp == stamp)
+                        && ws
+                            .menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.session.stamp == stamp)
                     {
                         ws.clear_menu(cx);
                     }
