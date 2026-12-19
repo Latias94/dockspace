@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use dockspace::{
     DockEffect, DragSource, ItemId, PaneSizing, PhysicalRect, SurfaceId, SurfaceKind,
-    ViewportPlacement,
+    ViewportPlacement, WorkspaceInstanceId,
 };
 use gpui::{
     AnyView, AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, EntityId,
@@ -28,7 +28,10 @@ struct SurfaceInstanceId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SurfaceInstance {
     pub(crate) surface: SurfaceId,
+    // A physical window may survive a reset. Callbacks retain its original binding.
     id: SurfaceInstanceId,
+    host_session: u64,
+    core: WorkspaceInstanceId,
 }
 
 struct PendingSurfaceOpen {
@@ -42,6 +45,7 @@ struct PendingSurfaceOpen {
 #[derive(Default)]
 struct DesiredPlacement {
     placement: Option<ViewportPlacement>,
+    cleared_bounds: Option<ViewportPlacement>,
     minimized: bool,
     revision: u64,
     bounds_revision: u64,
@@ -52,6 +56,7 @@ struct DesiredPlacement {
 
 impl DesiredPlacement {
     fn request(&mut self, placement: ViewportPlacement, minimized: bool) {
+        self.cleared_bounds = None;
         self.revision += 1;
         if self.placement.is_none_or(|current| {
             current.bounds != placement.bounds
@@ -178,6 +183,7 @@ impl DockWorkspace {
     /// Closes all pop-out windows and cancels outstanding opens for workspace shutdown.
     /// This preserves the durable pop-out layout for persistence.
     pub fn shutdown_pop_out_windows(&mut self, cx: &mut Context<Self>) {
+        self.ensure_bound_core(cx);
         self.shutting_down = true;
         self.close_pop_out_windows(cx);
     }
@@ -185,6 +191,7 @@ impl DockWorkspace {
     /// Closes all pop-out windows while the primary workspace remains active. Panels are recovered
     /// into the primary surface when each window closes, including surfaces still waiting to open.
     pub fn close_all_pop_out_windows(&mut self, cx: &mut Context<Self>) {
+        self.ensure_bound_core(cx);
         self.close_pop_out_windows(cx);
     }
 
@@ -222,6 +229,7 @@ impl DockWorkspace {
         minimized: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.ensure_bound_core(cx);
         let Some(state) = self
             .effect_state(surface)
             .filter(|state| state.kind == SurfaceKind::PopOut)
@@ -247,6 +255,8 @@ impl DockWorkspace {
         let instance = SurfaceInstance {
             surface,
             id: SurfaceInstanceId(self.next_surface_instance),
+            host_session: self.host_session,
+            core: self.bound_core.0,
         };
         self.next_surface_instance += 1;
         self.surface_windows.insert(
@@ -280,7 +290,69 @@ impl DockWorkspace {
         Some(self.allocate_surface_instance(surface, SurfaceKind::Main))
     }
 
+    fn session_matches(&self, instance: SurfaceInstance) -> bool {
+        instance.host_session == self.host_session
+            && instance.core == self.bound_core.0
+            && self.core_is_current()
+    }
+
+    // Only the mounted view can adopt a new binding, and only for its own physical window.
+    pub(crate) fn mounted_instance(&self, previous: SurfaceInstance) -> Option<SurfaceInstance> {
+        [previous.surface, self.dockspace.primary_surface()]
+            .into_iter()
+            .filter_map(|surface| self.current_surface_instance(surface))
+            .find(|instance| instance.id == previous.id)
+    }
+
+    pub(super) fn rebind_surface_windows(&mut self, cx: &mut Context<Self>) {
+        // Rebuild from the final durable snapshot. Queued effects can describe a ghost or
+        // an intermediate layout whose IDs have already been recycled.
+        let _ = self.dockspace.drain_effects();
+        self.shutting_down = false;
+        for (surface, mut state) in std::mem::take(&mut self.surface_windows) {
+            let old = state.instance;
+            let surface = match state.kind {
+                SurfaceKind::Main => self.dockspace.primary_surface(),
+                SurfaceKind::PopOut
+                    if !state.closing
+                        && state.pending.is_none()
+                        && self.windows.windows.contains_key(&old)
+                        && self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut) =>
+                {
+                    surface
+                }
+                _ => {
+                    schedule_close(old, cx);
+                    continue;
+                }
+            };
+            let instance = SurfaceInstance {
+                surface,
+                host_session: self.host_session,
+                core: self.bound_core.0,
+                ..old
+            };
+            if let Some(record) = self.windows.windows.remove(&old) {
+                self.windows.windows.insert(instance, record);
+            }
+            state.instance = instance;
+            state.activate = false;
+            state.focus_item = None;
+            if state.kind == SurfaceKind::PopOut {
+                state.title_changed = true;
+                state.placement = DesiredPlacement::default();
+                // Apply normal presentation even when the restored placement is absent.
+                state.placement.request_minimized(false);
+            }
+            self.surface_windows.insert(surface, state);
+        }
+        self.dockspace.emit_open_pop_out_effects();
+    }
+
     pub(crate) fn live_surface_instance(&self, instance: SurfaceInstance) -> bool {
+        if !self.session_matches(instance) {
+            return false;
+        }
         self.surface_windows
             .get(&instance.surface)
             .is_some_and(|state| {
@@ -337,6 +409,9 @@ impl DockWorkspace {
         }
         let previous = self.dockspace.surface_viewport_placement(instance.surface);
         let observed = viewport_placement(window, previous);
+        if previous.is_none() && state.placement.cleared_bounds == observed.placement {
+            return;
+        }
         if let Some(minimized) = observed.minimized {
             self.surface_windows
                 .get_mut(&instance.surface)
@@ -393,6 +468,10 @@ impl DockWorkspace {
             return;
         };
         self.windows.windows.remove(&instance);
+        if !self.core_is_current() {
+            self.ensure_bound_core(cx);
+            return;
+        }
         self.release_live_preview(instance);
         self.forget_tab_context_menu(instance);
         let surface = instance.surface;
@@ -464,6 +543,7 @@ impl DockWorkspace {
             let workspace = cx.weak_entity();
             cx.defer(move |cx| {
                 if let Some(workspace) = workspace.upgrade()
+                    && workspace.read(cx).session_matches(instance)
                     && workspace
                         .read(cx)
                         .surface_windows
@@ -522,7 +602,9 @@ impl DockWorkspace {
         for effect in effects {
             let instance = match effect {
                 DockEffect::CloseSurface { surface } => {
-                    if let Some(state) = self.surface_windows.get(&surface) {
+                    if let Some(state) = self.surface_windows.get(&surface)
+                        && state.kind != SurfaceKind::Main
+                    {
                         let instance = state.instance;
                         self.remove_surface_state(instance);
                         schedule_close(instance, cx);
@@ -543,6 +625,10 @@ impl DockWorkspace {
                     else {
                         continue;
                     };
+                    let title = title.or_else(|| {
+                        let item = self.dockspace.active_items(surface).first().copied()?;
+                        Some(self.title_for_item(item, cx))
+                    });
                     let state = self
                         .surface_windows
                         .get_mut(&surface)
@@ -855,8 +941,19 @@ fn schedule_close(instance: SurfaceInstance, cx: &mut Context<DockWorkspace>) {
         let Some(workspace) = weak.upgrade() else {
             return;
         };
-        let handle = workspace
-            .read(cx)
+        let ws = workspace.read(cx);
+        // Retired bindings still own their exact handle until the platform reports closure.
+        // A surviving window was rekeyed, so an old close cannot reach its new binding.
+        if ws
+            .surface_windows
+            .get(&instance.surface)
+            .is_some_and(|state| {
+                state.instance == instance && (!state.closing || !ws.session_matches(instance))
+            })
+        {
+            return;
+        }
+        let handle = ws
             .windows
             .windows
             .get(&instance)
@@ -1031,15 +1128,24 @@ fn build_window_content(
         Some(wrap) => wrap(instance.surface, view, window, cx),
         None => view,
     };
-    let weak = weak.clone();
+    install_pop_out_close(weak.clone(), instance, window, cx);
+    Some(view)
+}
+
+fn install_pop_out_close(
+    weak: WeakEntity<DockWorkspace>,
+    instance: SurfaceInstance,
+    window: &Window,
+    cx: &App,
+) {
     window.on_window_should_close(cx, move |window, cx| {
         weak.update(cx, |ws, cx| {
-            !ws.matches_window(instance, window)
-                || ws.request_close_surface(instance.surface, window, cx)
+            ws.ensure_bound_core(cx);
+            ws.matches_window(instance, window)
+                && ws.request_close_surface(instance.surface, window, cx)
         })
         .unwrap_or(true)
     });
-    Some(view)
 }
 
 fn reconcile_window(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance, cx: &mut App) {
@@ -1096,10 +1202,14 @@ fn reconcile_window(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance
     if placement.is_none() && title.is_none() && !activate && focus.is_none() {
         return;
     }
+    let mut cleared_bounds = None;
     if handle
         .update(cx, |_, window, cx| {
             if let Some((_, placement, minimized, update_bounds)) = placement {
                 apply_window_placement(window, placement, minimized, update_bounds, cx);
+                if placement.is_none() {
+                    cleared_bounds = viewport_placement(window, None).placement;
+                }
             }
             if let Some(title) = title {
                 window.set_window_title(&title);
@@ -1116,11 +1226,13 @@ fn reconcile_window(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance
     {
         workspace.update(cx, |ws, _| {
             if ws.live_surface_instance(instance) {
-                ws.surface_windows
+                let desired = &mut ws
+                    .surface_windows
                     .get_mut(&instance.surface)
                     .expect("live window state")
-                    .placement
-                    .mark_applied(revision, placement);
+                    .placement;
+                desired.cleared_bounds = cleared_bounds;
+                desired.mark_applied(revision, placement);
             }
         });
         schedule_geometry_sync(workspace, instance, handle, cx);
@@ -1216,6 +1328,11 @@ fn schedule_geometry_sync(
             if workspace.read(cx).live_surface_instance(instance) {
                 let _ = handle.update(cx, |_, window, cx| {
                     if workspace.read(cx).matches_window(instance, window) {
+                        if workspace.read(cx).dockspace.surface_kind(instance.surface)
+                            == Some(SurfaceKind::PopOut)
+                        {
+                            install_pop_out_close(workspace.downgrade(), instance, window, cx);
+                        }
                         window.bounds_changed(cx);
                         workspace.update(cx, |ws, cx| {
                             ws.observe_window_placement(instance, window, cx);

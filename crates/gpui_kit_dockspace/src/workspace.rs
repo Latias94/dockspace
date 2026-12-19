@@ -14,7 +14,7 @@ use dockspace::{
     DockLayout, DockPolicy, Dockspace, DragModifiers, DragSource, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
     LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabDropSlot, TabKey,
+    SurfaceLayout, TabDropSlot, TabKey, WorkspaceInstanceId,
 };
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
@@ -121,6 +121,8 @@ type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
 /// Shared GPUI entity owning a `dockspace` workspace, registered [`DockPanel`](crate::DockPanel) views,
 /// chrome skin, active gestures, and all open OS windows (main + pop-outs).
 pub struct DockWorkspace {
+    bound_core: (WorkspaceInstanceId, u64),
+    host_session: u64,
     dockspace: Dockspace,
     panels: BTreeMap<ItemId, DockPanelHandle>,
     skin: Arc<dyn DockChromeSkin>,
@@ -243,6 +245,8 @@ impl DockWorkspace {
             });
 
             Self {
+                bound_core: (dockspace.instance_id(), dockspace.reset_generation()),
+                host_session: 0,
                 dockspace,
                 panels: BTreeMap::new(),
                 skin: Arc::new(GpuiKitDockSkin::default()),
@@ -459,6 +463,18 @@ impl DockWorkspace {
         self.ghost_window_state()
     }
 
+    /// Returns the provisional surface ID associated with the current tear-off window.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn provisional_surface_id(&self) -> Option<SurfaceId> {
+        let (handle, _, _) = self.ghost_window_state()?;
+        Some(
+            self.windows
+                .instance_for_window(handle.window_id())?
+                .surface,
+        )
+    }
+
     /// Returns the most recent programmatic placement applied to the current window instance.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -500,9 +516,50 @@ impl DockWorkspace {
         &mut self.dockspace
     }
 
+    /// Replaces the controller and reconciles mounted windows with the new layout.
+    /// The replacement must have the same primary surface ID.
+    pub fn replace_dockspace(
+        &mut self,
+        dockspace: Dockspace,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        if dockspace.primary_surface() != self.dockspace.primary_surface() {
+            return Err(DockError::InvalidLayout(
+                "primary surface id does not match workspace main surface",
+            ));
+        }
+        self.dockspace = dockspace;
+        self.sync_and_notify(cx);
+        Ok(())
+    }
+
+    /// Returns the current host session for lifecycle tests.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub const fn host_session(&self) -> u64 {
+        self.host_session
+    }
+
+    fn core_is_current(&self) -> bool {
+        self.bound_core
+            == (
+                self.dockspace.instance_id(),
+                self.dockspace.reset_generation(),
+            )
+    }
+
+    pub(crate) fn ensure_bound_core(&mut self, cx: &mut Context<Self>) {
+        if !self.core_is_current() {
+            self.sync_and_notify(cx);
+        }
+    }
+
     /// Returns the most recently solved [`SurfaceLayout`] for `surface`, if solved.
     #[must_use]
     pub fn last_layout(&self, surface: SurfaceId) -> Option<&SurfaceLayout> {
+        if !self.core_is_current() {
+            return None;
+        }
         self.last_layouts.get(&surface)
     }
 
@@ -678,6 +735,20 @@ impl DockWorkspace {
 
     /// Publishes semantic events and queues window effects against their exact surface instance.
     fn sync_and_notify(&mut self, cx: &mut Context<Self>) {
+        if !self.core_is_current() {
+            self.host_session = self
+                .host_session
+                .checked_add(1)
+                .expect("host session exhausted");
+            self.bound_core = (
+                self.dockspace.instance_id(),
+                self.dockspace.reset_generation(),
+            );
+            self.primary_close = None;
+            self.reset_interaction_state();
+            self.sync_gesture_capture(cx);
+            self.rebind_surface_windows(cx);
+        }
         self.cancel_stale_primary_close();
         if self.has_active_gesture() {
             self.resize_hover = None;

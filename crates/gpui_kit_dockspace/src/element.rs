@@ -1099,6 +1099,16 @@ impl Element for DockspaceElement {
         let style = Rc::new(ResolvedMetrics::new(skin.resolve_style(cx), cx.theme()));
         let _scope = StyleScope::enter(Arc::clone(&skin), Rc::clone(&style));
         let (instance, solved, chrome) = self.workspace.update(cx, |ws, cx| {
+            ws.ensure_bound_core(cx);
+            // A directly hosted element can still be constructed with the previous
+            // primary ID after a raw controller swap. Follow its registered host.
+            let primary = ws.dockspace().primary_surface();
+            if self.instance.is_none()
+                && self.surface != primary
+                && ws.surface_window_handle(primary) == Some(window.window_handle())
+            {
+                self.surface = primary;
+            }
             let instance = self
                 .instance
                 .or_else(|| ws.host_surface_instance(self.surface));
@@ -1495,9 +1505,13 @@ impl Element for DockspaceElement {
                             })
                         {
                             let scope = scope.clone();
+                            let workspace = ws_down.downgrade();
                             window.defer(cx, move |window, cx| {
                                 // A widget that took focus during this click keeps it.
-                                if window.focused(cx) == previous_focus
+                                if workspace
+                                    .upgrade()
+                                    .is_some_and(|ws| ws.read(cx).matches_window(instance, window))
+                                    && window.focused(cx) == previous_focus
                                     && !window.has_active_prompt()
                                 {
                                     window.focus(&scope, cx);

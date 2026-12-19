@@ -56,7 +56,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &App,
     ) -> Option<ItemId> {
-        let layout = self.last_layouts.get(&surface)?;
+        let layout = self.last_layout(surface)?;
         let focus = self.focused_nodes.get(&surface)?;
         if let Some(focused) = window.focused(cx) {
             for (owner, handle) in &focus.handles {
@@ -79,7 +79,7 @@ impl DockWorkspace {
     /// A focused pane inside a layout tab resolves to its enclosing tabs container.
     #[must_use]
     pub fn focused_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
-        let layout = self.last_layouts.get(&surface)?;
+        let layout = self.last_layout(surface)?;
         let focus = self.focused_nodes.get(&surface)?;
         if let Some(focused) = window.focused(cx) {
             for (owner, handle) in &focus.handles {
@@ -116,7 +116,7 @@ impl DockWorkspace {
     fn cyclable_tabs_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
         let node = self.focused_node(surface, window, cx)?;
         self.dockspace
-            .cyclable_tabs_node(self.last_layouts.get(&surface)?, node)
+            .cyclable_tabs_node(self.last_layout(surface)?, node)
     }
 
     pub(crate) fn focus_pane(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
@@ -167,6 +167,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.ensure_bound_core(cx);
         let Some(node) = self.cyclable_tabs_node(surface, window, cx) else {
             return false;
         };
@@ -194,6 +195,7 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.ensure_bound_core(cx);
         let Some((node, member)) = self
             .focused_tabs_node(surface, window, cx)
             .and_then(|node| {
@@ -225,7 +227,7 @@ impl DockWorkspace {
     /// [`compute_occlusion_bounds`] helper directly without re-borrowing [`DockWorkspace`].
     #[must_use]
     pub fn occlusion_bounds(&self, surface: SurfaceId) -> Vec<Bounds<Pixels>> {
-        let Some(layout) = self.last_layouts.get(&surface) else {
+        let Some(layout) = self.last_layout(surface) else {
             return Vec::new();
         };
         let origin = self.surface_origin(surface).unwrap_or_default();

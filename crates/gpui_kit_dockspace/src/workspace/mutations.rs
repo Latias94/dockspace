@@ -330,7 +330,6 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         self.dockspace.reset_layout(layout)?;
-        self.reset_interaction_state();
         self.sync_and_notify(cx);
         Ok(())
     }
@@ -606,7 +605,7 @@ impl DockWorkspace {
         }
     }
 
-    fn title_for_item(&self, item: ItemId, cx: &App) -> String {
+    pub(super) fn title_for_item(&self, item: ItemId, cx: &App) -> String {
         self.panels.get(&item).map_or_else(
             || {
                 format!(
@@ -665,7 +664,6 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<RestoreReport, DockError> {
         let report = self.dockspace.load_document(doc, keys, is_known)?;
-        self.reset_interaction_state();
         self.sync_and_notify(cx);
         Ok(report)
     }
@@ -685,7 +683,6 @@ impl DockWorkspace {
         let report =
             self.dockspace
                 .load_document_with_policy(doc, keys, unknown_policy, is_known)?;
-        self.reset_interaction_state();
         self.sync_and_notify(cx);
         Ok(report)
     }
