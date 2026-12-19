@@ -59,7 +59,14 @@ pub(super) fn render(
     ctx.tab_slot_recorder
         .record_layout_direction(gpui_rtl, usize::from(gpui_rtl));
 
-    let mut bar = TabBar::new(("dockspace-tabbar", node_id.get()))
+    let Some(instance) = ctx.workspace.read(cx).current_surface_instance(surface) else {
+        return div().into_any_element();
+    };
+    let binding = menu::TabBinding {
+        instance,
+        node: node_id,
+    };
+    let mut bar = TabBar::new(instance.menu_id("dockspace-tabbar", node_id.get()))
         .with_variant(metrics.tab_variant)
         .menu(false)
         .when_some(metrics.tab_max_width, |bar, w| bar.max_width(px(w)))
@@ -102,8 +109,7 @@ pub(super) fn render(
     );
     let actions = TabActions {
         workspace: ctx.workspace.clone(),
-        surface,
-        node: node_id,
+        binding,
         dock_back: ctx.can_dock_surface_back,
         edge_mode: ctx.edge_mode,
         labels: skin.labels.clone(),
@@ -240,6 +246,9 @@ pub(super) fn render(
                                 .tooltip(close_tooltip)
                                 .capture_any_mouse_down(move |ev, window, cx| {
                                     ws_press.update(cx, |ws, _| {
+                                        if !binding.matches(ws, key, window) {
+                                            return;
+                                        }
                                         ws.press_tab(
                                             surface,
                                             (node_id, key),
@@ -256,6 +265,9 @@ pub(super) fn render(
                                 .on_click(move |event, window, cx| {
                                     cx.stop_propagation();
                                     ws_close.update(cx, |ws, cx| {
+                                        if !binding.matches(ws, key, window) {
+                                            return;
+                                        }
                                         ws.activate_tab_control(
                                             surface,
                                             (node_id, key),
@@ -317,6 +329,9 @@ pub(super) fn render(
             })
             .capture_any_mouse_down(move |ev, window, cx| {
                 ws_drag.update(cx, |ws, _| {
+                    if !binding.matches(ws, key, window) {
+                        return;
+                    }
                     ws.press_tab(
                         surface,
                         (node_id, key),
@@ -330,7 +345,11 @@ pub(super) fn render(
             .when(*can_close, |tab| {
                 tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                     cx.stop_propagation();
-                    ws_middle.update(cx, |ws, cx| ws.request_close_tab_key(key, window, cx));
+                    ws_middle.update(cx, |ws, cx| {
+                        if binding.matches(ws, key, window) {
+                            ws.request_close_tab_key(key, window, cx);
+                        }
+                    });
                 })
             })
             .on_hover(move |hovered, _, cx| {
@@ -341,6 +360,9 @@ pub(super) fn render(
             .child(measured_content)
             .on_click(move |event, window, cx| {
                 ws_select.update(cx, |ws, cx| {
+                    if !binding.matches(ws, key, window) {
+                        return;
+                    }
                     ws.activate_tab_control(
                         surface,
                         (node_id, key),
@@ -372,7 +394,7 @@ pub(super) fn render(
             .map(|(k, title, ..)| (*k, title.clone(), Some(*k) == ctx.tabs.selected))
             .collect();
         suffix = suffix.child(
-            Button::new(("dockspace-tab-list", node_id.get()))
+            Button::new(instance.menu_id("dockspace-tab-list", node_id.get()))
                 .custom(suffix_button_variant)
                 .xsmall()
                 .compact()
@@ -388,7 +410,9 @@ pub(super) fn render(
                                 .checked(*selected)
                                 .on_click(move |_, window, cx| {
                                     ws.update(cx, |ws, cx| {
-                                        let _ = ws.select_tab(node_id, key, window, cx);
+                                        if binding.matches(ws, key, window) {
+                                            let _ = ws.select_tab(node_id, key, window, cx);
+                                        }
                                     });
                                 }),
                         );

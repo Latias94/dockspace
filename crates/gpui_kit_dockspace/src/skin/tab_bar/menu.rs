@@ -1,8 +1,7 @@
 //! Tab actions shared by the overflow button and context menu.
 
 use dockspace::{
-    DockSide, DragSource, DropZone, EdgeDockMode, LayoutDirection, NodeId, SurfaceId, TabKey,
-    ZoomTarget,
+    DockSide, DragSource, DropZone, EdgeDockMode, LayoutDirection, NodeId, TabKey, ZoomTarget,
 };
 use gpui::{App, Entity, IntoElement, Pixels, Point, Window};
 use gpui_kit::component::{
@@ -14,7 +13,7 @@ use gpui_kit::component::{
 use crate::skin::{
     DOCK_BACK_SVG, DockSkinLabels, FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG,
 };
-use crate::workspace::DockWorkspace;
+use crate::workspace::{DockWorkspace, SurfaceInstance};
 use dockspace::TabSelection;
 
 const SPLIT_RIGHT_SVG: &[u8] = GUIDE_SPLIT_RIGHT_SVG;
@@ -51,11 +50,33 @@ fn split_tab_actions(
     menu
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TabBinding {
+    pub(super) instance: SurfaceInstance,
+    pub(super) node: NodeId,
+}
+
+impl TabBinding {
+    pub(super) fn matches(self, ws: &DockWorkspace, key: TabKey, window: &Window) -> bool {
+        let core = ws.dockspace();
+        ws.matches_window(self.instance, window)
+            && core.tabs_members(self.node).is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|member| member.visible && member.key == key)
+            })
+            && core
+                .items_in_node(self.node)
+                .first()
+                .and_then(|&item| core.item_location(item))
+                .is_some_and(|location| location.surface == self.instance.surface)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct TabActions {
     pub(super) workspace: Entity<DockWorkspace>,
-    pub(super) surface: SurfaceId,
-    pub(super) node: NodeId,
+    pub(super) binding: TabBinding,
     pub(super) dock_back: bool,
     pub(super) edge_mode: Option<(DockSide, EdgeDockMode)>,
     pub(super) labels: DockSkinLabels,
@@ -70,23 +91,37 @@ impl TabActions {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if !self.binding.matches(self.workspace.read(cx), key, window) {
+            return;
+        }
         let menu = PopupMenu::build(window, cx, |menu, window, cx| {
             self.menu(key, menu, window, cx)
         });
         self.workspace.update(cx, |ws, cx| {
-            ws.open_tab_context_menu(self.surface, (self.node, key), position, menu, window, cx);
+            ws.open_tab_context_menu(
+                self.binding.instance.surface,
+                (self.binding.node, key),
+                position,
+                menu,
+                window,
+                cx,
+            );
         });
     }
 
     pub(super) fn button(self, key: TabKey) -> impl IntoElement {
         let button_variant = self.button_variant;
-        Button::new(("dockspace-more", self.node.get()))
-            .custom(button_variant)
-            .xsmall()
-            .compact()
-            .icon(IconName::Ellipsis)
-            .tooltip(self.labels.panel_actions.clone())
-            .dropdown_menu(move |menu, window, cx| self.menu(key, menu, window, cx))
+        Button::new(
+            self.binding
+                .instance
+                .menu_id("dockspace-more", self.binding.node.get()),
+        )
+        .custom(button_variant)
+        .xsmall()
+        .compact()
+        .icon(IconName::Ellipsis)
+        .tooltip(self.labels.panel_actions.clone())
+        .dropdown_menu(move |menu, window, cx| self.menu(key, menu, window, cx))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -99,24 +134,18 @@ impl TabActions {
     ) -> PopupMenu {
         let Self {
             workspace,
-            surface,
-            node,
+            binding,
             dock_back,
             edge_mode,
             labels,
             button_variant: _,
         } = self;
-        let (surface, node) = (*surface, *node);
+        let binding = *binding;
+        let (surface, node) = (binding.instance.surface, binding.node);
         let mut menu = menu.scrollable(true);
         let ws = workspace.read(cx);
         let dockspace = ws.dockspace();
-        let Some(members) = dockspace.tabs_members(node) else {
-            return menu;
-        };
-        if !members
-            .iter()
-            .any(|member| member.visible && member.key == key)
-        {
+        if !binding.matches(ws, key, window) {
             return menu;
         }
         let source = DragSource::Tab { tabs: node, key };
@@ -223,7 +252,11 @@ impl TabActions {
                 PopupMenuItem::new(labels.close_tab.clone())
                     .icon(IconName::Close)
                     .on_click(move |_, window, cx| {
-                        workspace.update(cx, |ws, cx| ws.request_close_tab_key(key, window, cx));
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window) {
+                                ws.request_close_tab_key(key, window, cx);
+                            }
+                        });
                     }),
             );
         }
@@ -232,7 +265,11 @@ impl TabActions {
             menu = menu.item(
                 PopupMenuItem::new(labels.close_other_tabs.clone()).on_click(
                     move |_, window, cx| {
-                        workspace.update(cx, |ws, cx| ws.close_other_tabs(node, key, window, cx));
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window) {
+                                ws.close_other_tabs(node, key, window, cx);
+                            }
+                        });
                     },
                 ),
             );
@@ -242,8 +279,11 @@ impl TabActions {
             menu = menu.item(
                 PopupMenuItem::new(labels.close_tabs_to_right.clone()).on_click(
                     move |_, window, cx| {
-                        workspace
-                            .update(cx, |ws, cx| ws.close_tabs_to_right(node, key, window, cx));
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window) {
+                                ws.close_tabs_to_right(node, key, window, cx);
+                            }
+                        });
                     },
                 ),
             );
@@ -252,7 +292,11 @@ impl TabActions {
             let workspace = workspace.clone();
             menu = menu.item(PopupMenuItem::new(labels.close_all_tabs.clone()).on_click(
                 move |_, window, cx| {
-                    workspace.update(cx, |ws, cx| ws.close_all_tabs(node, window, cx));
+                    workspace.update(cx, |ws, cx| {
+                        if binding.matches(ws, key, window) {
+                            ws.close_all_tabs(node, window, cx);
+                        }
+                    });
                 },
             ));
         }

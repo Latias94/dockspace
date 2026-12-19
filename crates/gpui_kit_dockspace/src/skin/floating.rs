@@ -16,7 +16,7 @@ use gpui_kit::component::{
     v_flex,
 };
 
-use crate::workspace::DockWorkspace;
+use crate::workspace::{DockWorkspace, SurfaceInstance};
 
 use super::tab_bar::tab_plain_title;
 use super::{
@@ -76,6 +76,9 @@ pub(super) fn render_title_bar(
         FloatingTitleTarget::Pane(item) => (TabKey::Item(item), ZoomTarget::Item(item)),
     });
     let ws = ctx.workspace.read(cx);
+    let Some(instance) = ws.current_surface_instance(surface) else {
+        return div().into_any_element();
+    };
     let rtl = ws.direction() == LayoutDirection::Rtl;
     let is_dirty = panel.is_some_and(|(key, _)| ws.tab_is_dirty(key, cx));
     let title = if let Some(title) = &ctx.floating.title {
@@ -107,6 +110,7 @@ pub(super) fn render_title_bar(
     );
     let actions = FloatingActions {
         workspace: ctx.workspace.clone(),
+        instance,
         surface,
         id: fl_id,
         root: ctx.floating.root,
@@ -189,7 +193,7 @@ pub(super) fn render_title_bar(
     if panel_menu || compact {
         let actions = actions.clone();
         controls = controls.child(
-            Button::new(("dockspace-float-more", fl_id.get()))
+            Button::new(instance.menu_id("dockspace-float-more", fl_id.get()))
                 .custom(button_variant)
                 .xsmall()
                 .compact()
@@ -256,6 +260,7 @@ impl FloatingAction {
 #[derive(Clone)]
 struct FloatingActions {
     workspace: Entity<DockWorkspace>,
+    instance: SurfaceInstance,
     surface: SurfaceId,
     id: FloatingId,
     root: RootId,
@@ -268,14 +273,26 @@ struct FloatingActions {
 impl FloatingActions {
     fn run(&self, action: FloatingAction, window: &mut Window, cx: &mut App) {
         cx.stop_propagation();
-        self.workspace.update(cx, |ws, cx| match action {
-            FloatingAction::DockBack => {
-                let _ = ws.dock_floating_back(self.surface, self.id, window, cx);
+        self.workspace.update(cx, |ws, cx| {
+            if !ws.matches_window(self.instance, window)
+                || ws
+                    .dockspace()
+                    .items_in_root(self.root)
+                    .first()
+                    .and_then(|&item| ws.dockspace().item_location(item))
+                    .is_none_or(|location| location.surface != self.surface)
+            {
+                return;
             }
-            FloatingAction::PopOut => {
-                let _ = ws.pop_out_floating(self.id, window, cx);
+            match action {
+                FloatingAction::DockBack => {
+                    let _ = ws.dock_floating_back(self.surface, self.id, window, cx);
+                }
+                FloatingAction::PopOut => {
+                    let _ = ws.pop_out_floating(self.id, window, cx);
+                }
+                FloatingAction::Close => ws.request_close_root(self.root, window, cx),
             }
-            FloatingAction::Close => ws.request_close_root(self.root, window, cx),
         });
     }
 

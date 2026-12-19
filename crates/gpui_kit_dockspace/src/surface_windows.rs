@@ -30,8 +30,18 @@ pub(crate) struct SurfaceInstance {
     pub(crate) surface: SurfaceId,
     // A physical window may survive a reset. Callbacks retain its original binding.
     id: SurfaceInstanceId,
-    host_session: u64,
+    pub(super) host_session: u64,
     core: WorkspaceInstanceId,
+}
+
+impl SurfaceInstance {
+    pub(crate) fn menu_id(self, name: &'static str, id: u64) -> gpui::ElementId {
+        if self.host_session == 0 {
+            (name, id).into()
+        } else {
+            SharedString::from(format!("{name}:{}:{id}", self.host_session)).into()
+        }
+    }
 }
 
 struct PendingSurfaceOpen {
@@ -307,8 +317,13 @@ impl DockWorkspace {
     pub(super) fn rebind_surface_windows(&mut self, cx: &mut Context<Self>) {
         // Rebuild from the final durable snapshot. Queued effects can describe a ghost or
         // an intermediate layout whose IDs have already been recycled.
-        let _ = self.dockspace.drain_effects();
-        self.shutting_down = false;
+        let mut requests = self.dockspace.drain_effects();
+        requests.retain(|effect| {
+            matches!(
+                effect,
+                DockEffect::FocusItem { .. } | DockEffect::ActivateSurface { .. }
+            )
+        });
         for (surface, mut state) in std::mem::take(&mut self.surface_windows) {
             let old = state.instance;
             let surface = match state.kind {
@@ -347,6 +362,46 @@ impl DockWorkspace {
             self.surface_windows.insert(surface, state);
         }
         self.dockspace.emit_open_pop_out_effects();
+        let mut effects = self.dockspace.drain_effects();
+        effects.extend(requests);
+        self.queue_window_effects(effects, cx);
+    }
+
+    pub(super) fn resume_pending_focus(&self, instance: SurfaceInstance, cx: &mut Context<Self>) {
+        if self.surface_windows[&instance.surface].focus_item.is_some()
+            && self.windows.windows[&instance].focus_scope.is_some()
+        {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                if let Some(workspace) = weak.upgrade() {
+                    reconcile_window(&workspace, instance, cx);
+                }
+            });
+        }
+    }
+
+    fn defer_pop_out_title(&self, instance: SurfaceInstance, cx: &mut Context<Self>) {
+        let surface = instance.surface;
+        let Some(&item) = self.dockspace.active_items(surface).first() else {
+            return;
+        };
+        let handle = self.surface_window_handle(surface);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                if !ws.live_surface_instance(instance)
+                    || handle.is_some_and(|old| ws.surface_window_handle(surface) != Some(old))
+                    || ws.surface_windows[&surface].title.is_some()
+                    || ws.dockspace.active_items(surface).first() != Some(&item)
+                {
+                    return;
+                }
+                let title = ws.title_for_item(item, cx);
+                let state = ws.surface_windows.get_mut(&surface).expect("live pop-out");
+                state.title = Some(title);
+                state.title_changed = true;
+            });
+        });
     }
 
     pub(crate) fn live_surface_instance(&self, instance: SurfaceInstance) -> bool {
@@ -625,10 +680,9 @@ impl DockWorkspace {
                     else {
                         continue;
                     };
-                    let title = title.or_else(|| {
-                        let item = self.dockspace.active_items(surface).first().copied()?;
-                        Some(self.title_for_item(item, cx))
-                    });
+                    if title.is_none() {
+                        self.defer_pop_out_title(instance, cx);
+                    }
                     let state = self
                         .surface_windows
                         .get_mut(&surface)
@@ -1196,7 +1250,11 @@ fn reconcile_window(workspace: &Entity<DockWorkspace>, instance: SurfaceInstance
             placement,
             title,
             std::mem::take(&mut state.activate),
-            state.focus_item.take(),
+            if ws.windows.windows[&instance].focus_scope.is_some() {
+                state.focus_item.take()
+            } else {
+                None
+            },
         )
     });
     if placement.is_none() && title.is_none() && !activate && focus.is_none() {

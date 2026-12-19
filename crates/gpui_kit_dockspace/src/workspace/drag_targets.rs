@@ -55,9 +55,10 @@ fn normalize_desktop_sample(
     sample
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 struct TabGapContext {
     gap: TabGapIndicator,
+    visible_tab_keys: Vec<TabKey>,
     before: Option<TabKey>,
     after: Option<TabKey>,
 }
@@ -78,6 +79,11 @@ impl TabGapContext {
         let (before, after) = members.split_at_checked(gap.index)?;
         Some(Self {
             gap,
+            visible_tab_keys: members
+                .iter()
+                .filter(|member| member.visible)
+                .map(|member| member.key)
+                .collect(),
             before: before.last().map(|member| member.key),
             after: after.first().map(|member| member.key),
         })
@@ -208,12 +214,16 @@ impl DockWorkspace {
     ) -> Option<ExternalDropTarget> {
         self.ensure_bound_core(cx);
         let pointer = self.external_drag_pointer.take();
+        let mut accepted_overlay = None;
         if commit {
             if let Some(pointer) = pointer {
                 let hit = self.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
                     == Some(true);
-                if self.refresh_external_drag(pointer, hit, cx).is_err() {
-                    self.dockspace.clear_external_drag();
+                match self.refresh_external_drag(pointer, hit, cx) {
+                    Ok(preview) => accepted_overlay = Some(preview.overlay),
+                    Err(_) => {
+                        self.dockspace.clear_external_drag();
+                    }
                 }
             } else {
                 self.dockspace.clear_external_drag();
@@ -221,9 +231,13 @@ impl DockWorkspace {
         }
         let target = self.dockspace.clear_external_drag();
         if commit
+            && let Some(overlay) = accepted_overlay
             && let (Some(pointer), Some(target), Some(handler)) =
                 (pointer, target, self.external_drop_handler.clone())
         {
+            let viewport_size = window.viewport_size();
+            let scale_factor = window.scale_factor().to_bits();
+            let direction = self.direction;
             let accepted_gap = self
                 .last_layout(target.surface)
                 .and_then(|frame| TabGapContext::at(frame, target));
@@ -235,15 +249,22 @@ impl DockWorkspace {
                 // Cross-window hit testing needs mutable App access. Drop both entity
                 // borrows before handing control to a possibly reentrant application.
                 let hit = ws.update(cx, |ws, cx| {
-                    ws.live_surface_instance(pointer.instance)
+                    window.viewport_size() == viewport_size
+                        && window.scale_factor().to_bits() == scale_factor
+                        && ws.direction == direction
+                        && ws.live_surface_instance(pointer.instance)
                         && ws.last_layout(pointer.instance.surface).is_some()
                         && ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
                             == Some(true)
                 });
                 if hit
-                    && ws
-                        .read(cx)
-                        .external_drop_matches(pointer, target, accepted_gap, cx)
+                    && ws.read(cx).external_drop_matches(
+                        pointer,
+                        target,
+                        accepted_gap.as_ref(),
+                        &overlay,
+                        cx,
+                    )
                 {
                     handler(target, window, cx);
                 }
@@ -257,7 +278,8 @@ impl DockWorkspace {
         &self,
         pointer: ExternalDragPointer,
         target: ExternalDropTarget,
-        accepted_gap: Option<TabGapContext>,
+        accepted_gap: Option<&TabGapContext>,
+        accepted_overlay: &SolvedOverlay,
         cx: &App,
     ) -> bool {
         let surface = pointer.instance.surface;
@@ -285,7 +307,8 @@ impl DockWorkspace {
             return false;
         }
         if target.tab_index.is_none() {
-            return true;
+            return preview.overlay.target_owner == accepted_overlay.target_owner
+                && preview.overlay.drop_preview == accepted_overlay.drop_preview;
         }
         // A same-tick edit may precede prepaint. The resolver supplies fresh header
         // geometry, while the live members reveal changes on either side of the gap.
@@ -296,11 +319,13 @@ impl DockWorkspace {
             && self
                 .last_layout(surface)
                 .and_then(|frame| TabGapContext::at(frame, target))
+                .as_ref()
                 == accepted_gap
             && self
                 .dockspace
                 .tabs_members(gap.tabs_node)
                 .and_then(|members| TabGapContext::new(gap, &members))
+                .as_ref()
                 == accepted_gap
     }
 
