@@ -123,6 +123,12 @@ impl Dockspace {
     /// Atomically activates every enclosing layout tab (and opens any collapsed edge dock) for `item`.
     /// Exits zoom on the owning surface when it excludes `item`.
     pub fn activate_item(&mut self, item: ItemId) -> Result<bool, DockError> {
+        self.tree
+            .item_generation(item)
+            .ok_or(DockError::UnknownItem(item))?;
+        if self.tree.is_item_hidden(item) {
+            return Err(DockError::ItemHidden(item));
+        }
         if let Some(ActiveResize::EdgeDock { surface, side, .. }) = &self.active_resize
             && let Some(loc) = self.tree.item_location(item)
             && loc.surface == *surface
@@ -665,7 +671,7 @@ impl Dockspace {
             return Ok(true);
         }
         let open = !dock.open;
-        self.commit_edge_dock_open(surface, side, open)?;
+        self.set_edge_dock_open(surface, side, open)?;
         Ok(open)
     }
 

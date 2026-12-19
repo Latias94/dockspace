@@ -4,6 +4,7 @@ use super::{NodeKind, Surface, TabEntry, WorkspaceTree};
 use crate::error::DockError;
 use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::model::{ItemLocation, SurfaceKind, TabMemberInfo, ZoomTarget};
+use std::ops::ControlFlow;
 
 impl WorkspaceTree {
     pub(crate) fn persistent_surface(&self, id: SurfaceId) -> Result<&Surface, DockError> {
@@ -194,29 +195,34 @@ impl WorkspaceTree {
 
     /// Collects all items in visual preorder under `node_id` (including hidden and inactive tabs).
     pub(crate) fn collect_node_items(&self, node_id: NodeId, out: &mut Vec<ItemId>) {
+        let _ = self.visit_node_items(node_id, &mut |item| {
+            out.push(item);
+            ControlFlow::<()>::Continue(())
+        });
+    }
+
+    pub(crate) fn visit_node_items<B>(
+        &self,
+        node_id: NodeId,
+        f: &mut impl FnMut(ItemId) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         let Some(node) = self.nodes.get(&node_id) else {
-            return;
+            return ControlFlow::Continue(());
         };
         match &node.kind {
-            NodeKind::Pane { item } => out.push(*item),
+            NodeKind::Pane { item } => f(*item),
             NodeKind::Tabs { children, .. } => {
-                for entry in children {
-                    match entry.key {
-                        TabKey::Item(item) => out.push(item),
-                        TabKey::Layout(sub) => self.collect_node_items(sub, out),
-                    }
-                }
+                children.iter().try_for_each(|entry| match entry.key {
+                    TabKey::Item(item) => f(item),
+                    TabKey::Layout(sub) => self.visit_node_items(sub, f),
+                })
             }
-            NodeKind::Split { children, .. } => {
-                for child in children {
-                    self.collect_node_items(child.node, out);
-                }
-            }
-            NodeKind::Grid { children, .. } => {
-                for child in children {
-                    self.collect_node_items(*child, out);
-                }
-            }
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .try_for_each(|child| self.visit_node_items(child.node, f)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .try_for_each(|&child| self.visit_node_items(child, f)),
         }
     }
 

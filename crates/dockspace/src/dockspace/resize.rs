@@ -11,8 +11,8 @@ use crate::layout::{FrozenLayout, LayoutMetrics, SurfaceLayout, solve_surface};
 use crate::resize::{
     ActiveResize, ActiveResizeTarget, SplitterAdjustment, SplitterRange, apply_edge_dock_resize,
     apply_junction_delta, apply_splitter_adjustment, apply_splitter_delta,
-    compute_floating_resized_bounds, query_splitter_range, restore_weights_snapshot,
-    weights_changed_from_snapshot,
+    compute_floating_resized_bounds, query_splitter_range, record_node_weights_if_absent,
+    restore_weights_snapshot, weights_changed_from_snapshot,
 };
 use crate::tree::WorkspaceTree;
 
@@ -292,25 +292,39 @@ impl Dockspace {
         pointer: LogicalPoint,
         metrics: &dyn LayoutMetrics,
     ) -> Result<bool, DockError> {
-        let Some(mut active) = self.active_resize.take() else {
-            return Err(DockError::GestureConflict("no active resize session"));
-        };
-        let surface = active.surface();
-        // Returning to the origin restores the old weights before applying a zero delta.
-        // The delta alone then reports no movement, even though the preview moved.
-        let restored_preview = self
-            .external_drag
+        let surface = self
+            .active_resize
             .as_ref()
-            .is_some_and(|drag| drag.viewport.surface == surface)
-            && match &active {
-                ActiveResize::Splitter {
-                    initial_weights, ..
-                }
-                | ActiveResize::Junction {
-                    initial_weights, ..
-                } => weights_changed_from_snapshot(&self.tree, initial_weights),
-                _ => false,
-            };
+            .ok_or(DockError::GestureConflict("no active resize session"))?
+            .surface();
+        if self.policy.locked || !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        self.tree.persistent_surface(surface)?;
+        self.config.surface_padding.validate()?;
+        let mut active = self.active_resize.take().expect("checked active resize");
+        // Only split and junction updates rewind to the gesture origin. Keep the
+        // live weights of touched nodes in case measurement or a later arm fails.
+        let mut preview = BTreeMap::new();
+        let mut restored_preview = false;
+        if let ActiveResize::Splitter {
+            initial_weights, ..
+        }
+        | ActiveResize::Junction {
+            initial_weights, ..
+        } = &active
+        {
+            for &node in initial_weights.keys() {
+                record_node_weights_if_absent(&mut preview, &self.tree, node);
+            }
+            // A zero delta can still move the preview back to the origin.
+            restored_preview = self
+                .external_drag
+                .as_ref()
+                .is_some_and(|drag| drag.viewport.surface == surface)
+                && weights_changed_from_snapshot(&self.tree, initial_weights);
+            restore_weights_snapshot(&mut self.tree, initial_weights);
+        }
         let result = match &mut active {
             ActiveResize::Splitter {
                 surface,
@@ -322,7 +336,6 @@ impl Dockspace {
                 initial_weights,
                 frozen,
             } => {
-                restore_weights_snapshot(&mut self.tree, initial_weights);
                 let raw_delta = match axis {
                     Axis::Horizontal => pointer.x() - origin.x(),
                     Axis::Vertical => pointer.y() - origin.y(),
@@ -355,7 +368,6 @@ impl Dockspace {
                 initial_weights,
                 frozen,
             } => {
-                restore_weights_snapshot(&mut self.tree, initial_weights);
                 let dx_raw = pointer.x() - origin.x();
                 let dx = if *direction == LayoutDirection::Rtl {
                     -dx_raw
@@ -472,8 +484,21 @@ impl Dockspace {
                 .map(|bounds| self.write_floating_bounds(*surface, *floating, bounds))
             }
         };
+        if result.is_err()
+            && matches!(
+                active,
+                ActiveResize::Splitter { .. } | ActiveResize::Junction { .. }
+            )
+        {
+            // Restore newly touched nodes first, then the previous preview.
+            active.restore(&mut self.tree);
+            restore_weights_snapshot(&mut self.tree, &preview);
+        }
         self.active_resize = Some(active);
-        if restored_preview || matches!(result, Ok(true)) {
+        if result
+            .as_ref()
+            .is_ok_and(|&changed| changed || restored_preview)
+        {
             self.discard_drop_target(surface);
         }
         result

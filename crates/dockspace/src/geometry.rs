@@ -7,7 +7,7 @@ use thiserror::Error;
 mod sizing;
 
 pub use sizing::{AxisSizing, PaneSizing, PaneSizingBuilder, PaneSizingError};
-pub(crate) use sizing::{scaled_sum, weight_share};
+pub(crate) use sizing::{canonical_weight_sum, compact_weights, scaled_sum, weight_share};
 
 /// Split or resize orientation axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

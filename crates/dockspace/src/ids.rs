@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -129,11 +130,74 @@ define_id!(
     FloatingId,
     "Stable identifier for one contained floating presentation inside a surface."
 );
-define_id!(
+
+/// Process-local identity of a workspace, independent of its layout and revisions.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct WorkspaceInstanceId(NonZeroU64);
+
+impl WorkspaceInstanceId {
+    pub(crate) fn allocate() -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Self(next_identifier(&LAST).expect("workspace instance identifier space exhausted"))
+    }
+}
+
+/// Reserve a nonzero sequence number without wrapping, even under contention.
+pub(crate) fn next_identifier(counter: &AtomicU64) -> Option<NonZeroU64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return NonZeroU64::new(next),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+impl fmt::Display for WorkspaceInstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+macro_rules! close_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        pub struct $name {
+            workspace: WorkspaceInstanceId,
+            seq: NonZeroU64,
+        }
+
+        impl $name {
+            pub(crate) const fn new(workspace: WorkspaceInstanceId, seq: NonZeroU64) -> Self {
+                Self { workspace, seq }
+            }
+
+            /// Returns the workspace that issued this credential.
+            pub const fn workspace(self) -> WorkspaceInstanceId {
+                self.workspace
+            }
+
+            /// Returns the sequence number within the issuing workspace.
+            pub const fn sequence(self) -> NonZeroU64 {
+                self.seq
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}:{}", self.workspace, self.seq)
+            }
+        }
+    };
+}
+
+close_id!(
     CloseRequestId,
     "Monotonic identifier for a pending asynchronous close plan."
 );
-define_id!(
+close_id!(
     CloseToken,
     "Single-use approval token minted for one item inside a pending close plan."
 );

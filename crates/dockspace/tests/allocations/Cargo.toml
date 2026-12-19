@@ -1,0 +1,16 @@
+# Isolate the counting allocator from the workspace dependency graph and test binaries.
+[workspace]
+
+[package]
+name = "dockspace-allocation-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "preflight"
+path = "preflight.rs"
+
+[dev-dependencies]
+allocation-counter = "0.8.1"
+dockspace = { path = "../..", default-features = false }

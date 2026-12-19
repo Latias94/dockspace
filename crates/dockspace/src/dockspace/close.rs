@@ -1,5 +1,7 @@
 //! Deferred close requests, approval tokens, and atomic removal.
 
+use std::ops::ControlFlow;
+
 use super::Dockspace;
 use crate::close::{
     CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope, EvaluatedClose,
@@ -22,7 +24,8 @@ impl Dockspace {
     /// Returns whether `token` can still be resolved under the current layout and close policy.
     #[must_use]
     pub fn is_close_token_valid(&self, token: CloseToken) -> bool {
-        self.close.is_token_valid(&self.tree, &self.policy, token)
+        token.workspace() == self.instance_id
+            && self.close.is_token_valid(&self.tree, &self.policy, token)
     }
 
     /// Returns the live pending close plans with their outstanding approval tokens.
@@ -36,7 +39,10 @@ impl Dockspace {
         if let CloseScope::Surface(surface) = scope {
             self.tree.persistent_surface(surface)?;
         }
-        match self.close.evaluate(&self.tree, &self.policy, scope)? {
+        match self
+            .close
+            .evaluate(self.instance_id, &self.tree, &self.policy, scope)?
+        {
             EvaluatedClose::Existing(plan) => Ok(CloseOutcome::Pending(plan)),
             EvaluatedClose::Vetoed => Ok(CloseOutcome::Vetoed),
             EvaluatedClose::Immediate { items } => {
@@ -55,6 +61,9 @@ impl Dockspace {
 
     /// Resolves one [`CloseToken`] from a pending [`crate::ClosePlan`].
     pub fn resolve_close(&mut self, token: CloseToken, decision: CloseDecision) -> CloseResolution {
+        if token.workspace() != self.instance_id {
+            return CloseResolution::Stale;
+        }
         let action = self
             .close
             .resolve_batch(&self.tree, &self.policy, &[(token, decision)]);
@@ -68,6 +77,9 @@ impl Dockspace {
         request_id: CloseRequestId,
         decision: CloseDecision,
     ) -> CloseResolution {
+        if request_id.workspace() != self.instance_id {
+            return CloseResolution::Stale;
+        }
         let action = self
             .close
             .resolve_plan(&self.tree, &self.policy, request_id, decision);
@@ -84,10 +96,14 @@ impl Dockspace {
         &mut self,
         decisions: impl IntoIterator<Item = (CloseToken, CloseDecision)>,
     ) -> CloseResolution {
-        let decisions: Vec<_> = decisions.into_iter().collect();
-        let action = self
-            .close
-            .resolve_batch(&self.tree, &self.policy, &decisions);
+        let mut local = Vec::new();
+        for (token, decision) in decisions {
+            if token.workspace() != self.instance_id {
+                return CloseResolution::Stale;
+            }
+            local.push((token, decision));
+        }
+        let action = self.close.resolve_batch(&self.tree, &self.policy, &local);
         self.apply_close_action(action)
     }
 
@@ -105,13 +121,28 @@ impl Dockspace {
         collect_scope_items(&self.tree, scope)
     }
 
+    /// Visits all scope members in layout order, including hidden and inactive items.
+    /// Returning [`ControlFlow::Break`] stops traversal immediately.
+    pub fn visit_scope_items<B>(
+        &self,
+        scope: CloseScope,
+        mut f: impl FnMut(ItemId) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, DockError> {
+        self.tree.visit_scope_items(scope, &mut f)
+    }
+
+    /// Checks item membership and interactive close policy without allocating.
+    pub fn can_close_item(&self, item: ItemId) -> Result<(), DockError> {
+        self.tree
+            .preflight_close(&self.policy, CloseScope::Item(item))
+    }
+
     /// Preflights an interactive close without creating or changing approval plans.
     /// The primary surface and its main root are persistent. Use a surface close batch
     /// for application shutdown. Items requiring confirmation are eligible.
     pub fn can_close_scope(&self, scope: CloseScope) -> Result<(), DockError> {
-        let items = self.close_scope_items(scope)?;
-        if matches!(scope, CloseScope::Node(_)) && items.is_empty() {
-            return Err(DockError::PolicyRejected("node has no items to close"));
+        if let CloseScope::Item(item) = scope {
+            return self.can_close_item(item);
         }
         if let CloseScope::Surface(surface) = scope {
             self.tree.persistent_surface(surface)?;
@@ -123,16 +154,7 @@ impl Dockspace {
                 "cannot close the primary surface or its main root",
             ));
         }
-        if self.policy.locked {
-            return Err(DockError::PolicyRejected("workspace is locked"));
-        }
-        if items
-            .iter()
-            .any(|&item| self.policy.effective_close(item) == crate::ClosePolicy::Disabled)
-        {
-            return Err(DockError::PolicyRejected("close is disabled"));
-        }
-        Ok(())
+        self.tree.preflight_close(&self.policy, scope)
     }
 
     pub(crate) fn surface_close_members(
@@ -158,7 +180,7 @@ impl Dockspace {
         self.close.instance(id)
     }
 
-    pub(crate) const fn close_batch_epoch(&self) -> u64 {
+    pub(crate) const fn close_batch_epoch(&self) -> Option<u64> {
         self.close.batch_epoch()
     }
 

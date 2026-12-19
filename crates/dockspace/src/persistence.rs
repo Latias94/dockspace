@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{DockError, PersistenceError};
 use crate::geometry::{Axis, DockSide, LogicalRect, PhysicalRect};
-use crate::geometry::{scaled_sum, weight_share};
+use crate::geometry::{canonical_weight_sum, compact_weights, scaled_sum, weight_share};
 use crate::ids::{FloatingId, ItemId, RootId, SurfaceId};
 use crate::model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockPolicy, EdgeDockSpec, FloatingSpec,
@@ -862,57 +862,37 @@ impl DockDocument {
     }
 }
 
-/// Normalizes positive finite track weights to sum to `1.0` rounded to 6 decimal places,
+/// Normalizes positive weights, using millionths only when they preserve proportions,
 /// returning an empty `Vec` (omitted in JSON) when all weights are uniform.
 fn normalize_saved_weights(weights: &[f64]) -> Vec<f64> {
-    const UNITS: usize = 1_000_000;
-
     if weights.len() <= 1 {
         return Vec::new();
     }
     if weights.iter().any(|w| *w <= 0.0 || !w.is_finite()) {
         return weights.to_vec();
     }
-    let Some((scale, sum)) = scaled_sum(weights.iter().copied()) else {
-        return weights.to_vec();
-    };
-    let share = |weight: f64| (weight / scale) / sum;
-    let mean = 1.0 / (weights.len() as f64);
-    if weights
+    let count = weights.len();
+    let sum = canonical_weight_sum(weights.iter().copied());
+    let shares = weights
         .iter()
-        .all(|&weight| (share(weight) - mean).abs() <= mean * 1e-9 + 1e-12)
-    {
+        .map(|&weight| weight_share(weight, sum, count));
+    let mean = 1.0 / count as f64;
+    if shares.clone().all(|w| (w - mean).abs() <= mean * 1e-12) {
         return Vec::new();
     }
-    if weights.len() > UNITS {
-        // There are too many tracks to represent all of them with positive millionths.
-        return weights.to_vec();
+    if let Some(compact) = compact_weights(shares.clone()) {
+        // A compact uniform vector would disappear on the next save.
+        let uniform = compact.iter().all(|w| w.to_bits() == compact[0].to_bits());
+        let accurate = !uniform
+            && shares
+                .clone()
+                .zip(&compact)
+                .all(|(w, rounded)| (w - rounded).abs() <= w * 1e-9);
+        if accurate || shares.clone().any(|w| w == 0.0) {
+            return compact;
+        }
     }
-
-    // Round cumulative shares so the encoded tracks add up to exactly one. Rounding each
-    // weight independently can change the proportions on every save/restore cycle.
-    let mut prefix = 0.0;
-    let mut assigned = 0;
-    let saved: Vec<_> = weights
-        .iter()
-        .enumerate()
-        .map(|(index, w)| {
-            prefix += share(*w);
-            let remaining = weights.len() - index - 1;
-            let boundary = if remaining == 0 {
-                UNITS
-            } else {
-                ((prefix * UNITS as f64).round() as usize).clamp(assigned + 1, UNITS - remaining)
-            };
-            let share = boundary - assigned;
-            assigned = boundary;
-            share as f64 / UNITS as f64
-        })
-        .collect();
-    if saved.iter().all(|w| w.to_bits() == saved[0].to_bits()) {
-        return Vec::new();
-    }
-    saved
+    shares.map(|w| w.max(f64::from_bits(1))).collect()
 }
 
 fn validate_positive_weights(weights: &[f64]) -> Result<(), DockError> {

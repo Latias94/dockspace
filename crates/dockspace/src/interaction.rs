@@ -312,8 +312,9 @@ pub struct ExternalDragPreview {
     pub next_timer: Option<Duration>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DwellTimer {
+    pub(crate) header_bounds: LogicalRect,
     pub(crate) tabs_node: NodeId,
     pub(crate) tab: TabKey,
     started: Duration,
@@ -356,6 +357,15 @@ impl DwellTimer {
     }
 }
 
+/// The resolved sample and hysteresis input. The accompanying static overlay
+/// holds the hit owner and exact header or preview bounds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DropSample {
+    pub(crate) point: LogicalPoint,
+    pub(crate) previous: Option<DragTarget>,
+    pub(crate) target: DragTarget,
+}
+
 /// Internal state of an active internal drag session.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveDrag {
@@ -366,6 +376,7 @@ pub(crate) struct ActiveDrag {
     pub(crate) viewport: Option<DragViewport>,
     pub(crate) modifiers: DragModifiers,
     pub(crate) target: Option<DragTarget>,
+    pub(crate) sample: Option<DropSample>,
     pub(crate) overlay: SolvedOverlay,
     pub(crate) dwell: Option<DwellTimer>,
     #[cfg(feature = "multiview")]
@@ -380,6 +391,7 @@ impl ActiveDrag {
 
     pub(crate) fn invalidate_target(&mut self) {
         self.target = None;
+        self.sample = None;
         self.overlay = SolvedOverlay::rejected();
         self.dwell = None;
     }
@@ -403,6 +415,7 @@ impl ActiveDrag {
 pub(crate) struct ExternalDragState {
     pub(crate) viewport: DragViewport,
     pub(crate) target: Option<ExternalDropTarget>,
+    pub(crate) sample: Option<DropSample>,
     pub(crate) overlay: SolvedOverlay,
     pub(crate) dwell: Option<DwellTimer>,
 }
@@ -410,6 +423,7 @@ pub(crate) struct ExternalDragState {
 impl ExternalDragState {
     pub(crate) fn invalidate_target(&mut self) {
         self.target = None;
+        self.sample = None;
         self.overlay = SolvedOverlay::external_rejected();
         self.dwell = None;
     }
@@ -1369,17 +1383,18 @@ pub(crate) fn update_dwell_timer(
     tree: &WorkspaceTree,
     config: &LayoutConfig,
     current: &mut Option<DwellTimer>,
-    target: Option<DragTarget>,
+    gap: Option<TabGapIndicator>,
     tab_slot: Option<TabDropSlot>,
     now: Duration,
 ) -> Option<Duration> {
     if let (
         Some(slot),
-        Some(DragTarget::TabGap {
-            surface, tabs_node, ..
+        Some(TabGapIndicator {
+            tabs_node,
+            header_bounds,
+            ..
         }),
-    ) = (tab_slot, target)
-        && slot.surface == surface
+    ) = (tab_slot, gap)
         && slot.tabs_node == tabs_node
         && let Some(hovered_key) = slot.hovered_tab
         && is_inactive_visible_tab(tree, tabs_node, hovered_key)
@@ -1387,11 +1402,13 @@ pub(crate) fn update_dwell_timer(
         if let Some(existing) = current
             && existing.tabs_node == slot.tabs_node
             && existing.tab == hovered_key
+            && existing.header_bounds == header_bounds
         {
             existing.sample(now);
             return Some(existing.deadline());
         }
         let timer = DwellTimer {
+            header_bounds,
             tabs_node: slot.tabs_node,
             tab: hovered_key,
             started: now,
@@ -1526,13 +1543,18 @@ pub(crate) fn step_active_drag(
         } else {
             DragHoverState::PolicyRejected
         };
+        drag.sample = target.map(|target| DropSample {
+            point,
+            previous: drag.target,
+            target,
+        });
         drag.target = target;
         drag.overlay = overlay;
         update_dwell_timer(
             tree,
             config,
             &mut drag.dwell,
-            target,
+            drag.overlay.tab_gap,
             update.tab_slot,
             update.now,
         )

@@ -6,12 +6,11 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use dockspace::{
-    Axis, ChromeInsets, CloseDecision, ClosePolicy, CloseScope, ContainerChromeKind,
-    ContainerChromeQuery, DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide,
-    DockSurface, Dockspace, DragModifiers, DragSource, DragUpdate, EdgeDockSpec, ItemId,
-    LayoutConfig, LayoutDirection, LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize,
-    MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree, SurfaceHitOwner, SurfaceLayout, TabKey,
-    TabMemberInfo,
+    Axis, ChromeInsets, CloseDecision, CloseScope, ContainerChromeKind, ContainerChromeQuery,
+    DockError, DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace,
+    DragModifiers, DragSource, DragUpdate, EdgeDockSpec, ItemId, LayoutConfig, LayoutDirection,
+    LayoutMetrics, LogicalPoint, LogicalRect, LogicalSize, MAIN_ROOT, MAIN_SURFACE, NodeId, RootId,
+    SolvedTree, SurfaceHitOwner, SurfaceLayout, TabKey, TabMemberInfo,
 };
 use dockspace_chrome::{
     PopupMenuConfig, PopupMenuHit, PopupMenuRequest, SolvedPopupMenu, SolvedTabStrip, TabDropHit,
@@ -802,14 +801,7 @@ impl RatatuiDockApp {
     }
 
     fn tab_can_close(&self, key: TabKey) -> bool {
-        let allowed = |item| self.dockspace.policy().effective_close(item) != ClosePolicy::Disabled;
-        match key {
-            TabKey::Item(item) => allowed(item),
-            TabKey::Layout(node) => {
-                let items = self.dockspace.items_in_node(node);
-                !items.is_empty() && items.into_iter().all(allowed)
-            }
-        }
+        self.dockspace.can_close_scope(key.close_scope()).is_ok()
     }
 
     fn resolve_pending_close(&mut self, decision: CloseDecision) {

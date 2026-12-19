@@ -303,7 +303,9 @@ fn malformed_close_batches_preserve_valid_plans_and_purge_referenced_stale_plans
     let second = pending(&mut ds, CloseScope::Item(B));
     let a = (first.pending_items[0].token, CloseDecision::Approve);
     let b = (second.pending_items[0].token, CloseDecision::Veto);
-    let unknown = (CloseToken::const_new::<100>(), CloseDecision::Approve);
+    let revoked = pending(&mut ds, CloseScope::Root(MAIN_ROOT));
+    ds.resolve_close_plan(revoked.request_id, CloseDecision::Veto);
+    let unknown = (revoked.pending_items[0].token, CloseDecision::Approve);
     ds.drain_events();
 
     for decisions in [vec![], vec![a, b], vec![a, a], vec![b, unknown]] {

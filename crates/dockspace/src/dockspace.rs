@@ -2,12 +2,14 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::close::CloseManager;
 use crate::error::DockError;
 use crate::events::{DockEffect, DockEvent, WorkspaceRevision};
 use crate::geometry::{DockSide, LayoutDirection, LogicalRect};
-use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId};
+use crate::ids::{FloatingId, ItemId, NodeId, RootId, SurfaceId, WorkspaceInstanceId};
 #[cfg(feature = "motion")]
 use crate::interaction::DragTarget;
 use crate::interaction::{
@@ -79,14 +81,48 @@ impl std::ops::BitOr for RevisionChanges {
     }
 }
 
+pub(crate) type TxGate = Arc<AtomicU8>;
+const STAGED: u8 = 0;
+const COMMITTED: u8 = 1;
+const ABORTED: u8 = 2;
+
+struct TxCommitGuard(TxGate);
+
+impl TxCommitGuard {
+    fn commit(self) {
+        self.0.store(COMMITTED, Ordering::Release);
+    }
+}
+
+impl Drop for TxCommitGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .compare_exchange(STAGED, ABORTED, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn batch_gate_live(captured: &[TxGate], active: &[TxGate]) -> bool {
+    captured
+        .iter()
+        .all(|gate| match gate.load(Ordering::Acquire) {
+            COMMITTED => true,
+            STAGED => active.iter().any(|current| Arc::ptr_eq(current, gate)),
+            _ => false,
+        })
+}
+
 /// Complete renderer-neutral docking workspace controller.
 ///
 /// `Dockspace` owns layout topology, sizing constraints, active interactive gestures,
 /// deferred close approval plans, optional motion trajectories, and multiview surface state.
 /// Hosts supply container metrics, forward semantic intents, render [`SurfaceLayout`], and
 /// execute drained [`DockEffect`]s.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Dockspace {
+    instance_id: WorkspaceInstanceId,
+    reset_generation: u64,
+    pub(crate) tx_gates: Vec<TxGate>,
     revision: WorkspaceRevision,
     tree: WorkspaceTree,
     policy: DockPolicy,
@@ -104,7 +140,78 @@ pub struct Dockspace {
     effects: Vec<DockEffect>,
 }
 
+/// A clone preserves the presentation and gestures and starts an independent close session.
+impl Clone for Dockspace {
+    fn clone(&self) -> Self {
+        let events = self
+            .events
+            .iter()
+            .filter(|event| {
+                !matches!(
+                    event,
+                    DockEvent::ClosePending { .. } | DockEvent::CloseCancelled { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        self.clone_with_session(
+            WorkspaceInstanceId::allocate(),
+            Vec::new(),
+            CloseManager::default(),
+            events,
+        )
+    }
+}
+
 impl Dockspace {
+    fn clone_for_transaction(&self) -> Self {
+        self.clone_with_session(
+            self.instance_id,
+            self.tx_gates.clone(),
+            self.close.clone(),
+            self.events.clone(),
+        )
+    }
+
+    fn clone_with_session(
+        &self,
+        instance_id: WorkspaceInstanceId,
+        tx_gates: Vec<TxGate>,
+        close: CloseManager,
+        events: Vec<DockEvent>,
+    ) -> Self {
+        Self {
+            instance_id,
+            reset_generation: self.reset_generation,
+            tx_gates,
+            revision: self.revision,
+            tree: self.tree.clone(),
+            policy: self.policy.clone(),
+            config: self.config.clone(),
+            close,
+            active_drag: self.active_drag.clone(),
+            active_resize: self.active_resize.clone(),
+            external_drag: self.external_drag.clone(),
+            #[cfg(feature = "motion")]
+            motion: self.motion.clone(),
+            last_surface_bounds: self.last_surface_bounds.clone(),
+            last_floating_title_heights: self.last_floating_title_heights.clone(),
+            last_surface_floating_title_heights: self.last_surface_floating_title_heights.clone(),
+            events,
+            effects: self.effects.clone(),
+        }
+    }
+
+    /// Returns the runtime identity shared by this workspace and its transaction stages.
+    pub const fn instance_id(&self) -> WorkspaceInstanceId {
+        self.instance_id
+    }
+
+    /// Starts at one and advances on each successful layout reset or document load.
+    pub const fn reset_generation(&self) -> u64 {
+        self.reset_generation
+    }
+
     /// Creates a new workspace from a declarative [`DockLayout`] and [`DockPolicy`].
     pub fn from_layout(layout: DockLayout, policy: DockPolicy) -> Result<Self, DockError> {
         Self::from_layout_with_config(layout, policy, LayoutConfig::default())
@@ -118,6 +225,9 @@ impl Dockspace {
     ) -> Result<Self, DockError> {
         let tree = WorkspaceTree::from_layout(layout)?;
         Ok(Self {
+            instance_id: WorkspaceInstanceId::allocate(),
+            reset_generation: 1,
+            tx_gates: Vec::new(),
             revision: WorkspaceRevision {
                 version: 1,
                 geometry: 1,
@@ -226,8 +336,20 @@ impl Dockspace {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, DockError>,
     ) -> Result<T, DockError> {
-        let mut staged = self.clone();
+        let mut staged = self.clone_for_transaction();
+        let guard = TxCommitGuard(Arc::new(AtomicU8::new(STAGED)));
+        staged.tx_gates.push(Arc::clone(&guard.0));
         let value = f(&mut staged)?;
+        // A replacement workspace owns its own session. Abort the displaced stage's gate.
+        if staged.instance_id == self.instance_id
+            && staged
+                .tx_gates
+                .last()
+                .is_some_and(|gate| Arc::ptr_eq(gate, &guard.0))
+        {
+            staged.tx_gates.pop();
+            guard.commit();
+        }
         *self = staged;
         Ok(value)
     }
@@ -614,21 +736,23 @@ impl Dockspace {
         }) {
             self.external_drag = None;
         }
-        if let Some(drag) = &mut self.active_drag
+        if let Some(drag) = &self.active_drag
             && drag.viewport.as_ref() == Some(&viewport)
-            && drag
-                .overlay
-                .tab_gap
-                .is_some_and(|gap| !layout.tab_header_visible(gap.tabs_node, Some(drag.source)))
+            && !self.target_matches_frame(
+                layout,
+                &viewport,
+                drag.sample,
+                &drag.overlay,
+                Some(drag.source),
+            )
+            && let Some(drag) = &mut self.active_drag
         {
             drag.invalidate_target();
         }
-        if let Some(drag) = &mut self.external_drag
+        if let Some(drag) = &self.external_drag
             && drag.viewport == viewport
-            && drag
-                .overlay
-                .tab_gap
-                .is_some_and(|gap| !layout.has_visible_tab_header(gap.tabs_node))
+            && !self.target_matches_frame(layout, &viewport, drag.sample, &drag.overlay, None)
+            && let Some(drag) = &mut self.external_drag
         {
             drag.invalidate_target();
         }

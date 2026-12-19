@@ -1,6 +1,9 @@
 //! Atomic close coordination for hosts managing multiple surfaces.
 
+use crate::WorkspaceInstanceId;
+use crate::dockspace::{TxGate, batch_gate_live};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::{CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope};
@@ -26,6 +29,8 @@ pub enum SurfaceCloseStart {
 
 #[derive(Clone, Debug)]
 struct SurfaceCloseBatchInner {
+    workspace: WorkspaceInstanceId,
+    tx_gates: Vec<TxGate>,
     surfaces: Vec<SurfaceId>,
     members: BTreeMap<SurfaceId, Vec<(ItemId, u64)>>,
     plans: Vec<ClosePlan>,
@@ -84,6 +89,8 @@ impl SurfaceCloseBatch {
 
         let mut batch = Self {
             inner: Box::new(SurfaceCloseBatchInner {
+                workspace: dockspace.instance_id(),
+                tx_gates: dockspace.tx_gates.clone(),
                 surfaces,
                 members,
                 plans: Vec::new(),
@@ -102,7 +109,7 @@ impl SurfaceCloseBatch {
                             adopted.insert(surface, plan);
                         }
                     }
-                    scope if batch.contains_scope(staged, scope) => {
+                    scope if batch.overlaps(staged, scope) => {
                         staged.resolve_close_plan(plan.request_id, CloseDecision::Veto);
                     }
                     _ => {}
@@ -149,7 +156,7 @@ impl SurfaceCloseBatch {
                 let closed_items = batch.close_surfaces(staged)?;
                 Ok(SurfaceCloseStart::Immediate { closed_items })
             } else {
-                batch.inner.validated_epoch = Some(staged.close_batch_epoch());
+                batch.inner.validated_epoch = staged.close_batch_epoch();
                 Ok(SurfaceCloseStart::Pending { batch, new_plans })
             }
         })
@@ -209,10 +216,14 @@ impl SurfaceCloseBatch {
     }
 
     /// Returns the workspace's live plans with staged approvals omitted from their pending items.
-    /// Plans with no remaining tokens are omitted as well.
+    /// Plans with no remaining tokens are omitted as well. A stale batch returns
+    /// the workspace's live plans without filtering them.
     #[must_use]
     pub fn pending_plans(&self, dockspace: &Dockspace) -> Vec<ClosePlan> {
         let mut plans = dockspace.pending_close_plans();
+        if !self.is_current(dockspace, self.surfaces()) {
+            return plans;
+        }
         for plan in &mut plans {
             if !self.same_plan(dockspace, plan.request_id) {
                 continue;
@@ -224,31 +235,45 @@ impl SurfaceCloseBatch {
         plans
     }
 
-    /// Returns whether `scope` names a participating surface or targets any of its items.
+    /// Returns whether this batch is current and the scope overlaps a participating surface.
     #[must_use]
     pub fn contains_scope(&self, dockspace: &Dockspace, scope: CloseScope) -> bool {
-        let item = match scope {
-            CloseScope::Surface(surface) => return self.inner.members.contains_key(&surface),
-            CloseScope::Item(item) => Some(item),
-            // Items in a node or root all share one owning surface.
-            CloseScope::Node(_) | CloseScope::Root(_) => dockspace
-                .close_scope_items(scope)
-                .ok()
-                .and_then(|items| items.first().copied()),
+        self.is_current(dockspace, self.surfaces()) && self.overlaps(dockspace, scope)
+    }
+
+    fn overlaps(&self, dockspace: &Dockspace, scope: CloseScope) -> bool {
+        if let CloseScope::Surface(surface) = scope {
+            return self.inner.members.contains_key(&surface);
+        }
+        // Every item in a node or root belongs to the same surface.
+        let Ok(ControlFlow::Break(item)) = dockspace.visit_scope_items(scope, ControlFlow::Break)
+        else {
+            return false;
         };
-        item.and_then(|item| dockspace.item_location(item))
-            .is_some_and(|location| self.inner.members.contains_key(&location.surface))
+        self.inner
+            .members
+            .values()
+            .any(|members| members.binary_search_by_key(&item, |&(id, _)| id).is_ok())
+    }
+
+    fn session_live(&self, dockspace: &Dockspace) -> bool {
+        self.inner.workspace == dockspace.instance_id()
+            && batch_gate_live(&self.inner.tx_gates, &dockspace.tx_gates)
     }
 
     /// Checks the ordered surface list, exact item instances, live plans, and close policy.
     /// Reordering tabs within a surface preserves the captured membership.
     #[must_use]
     pub fn is_current(&self, dockspace: &Dockspace, expected_surfaces: &[SurfaceId]) -> bool {
-        if dockspace.policy().locked || self.inner.surfaces != expected_surfaces {
+        if !self.session_live(dockspace)
+            || dockspace.policy().locked
+            || self.inner.surfaces != expected_surfaces
+        {
             return false;
         }
         if !self.inner.plans.is_empty()
-            && self.inner.validated_epoch == Some(dockspace.close_batch_epoch())
+            && self.inner.validated_epoch.is_some()
+            && self.inner.validated_epoch == dockspace.close_batch_epoch()
             && self
                 .inner
                 .plans
@@ -301,6 +326,9 @@ impl SurfaceCloseBatch {
 
     /// Vetoes all captured plans that are still live.
     pub fn cancel(&self, dockspace: &mut Dockspace) {
+        if !self.session_live(dockspace) {
+            return;
+        }
         for plan in &self.inner.plans {
             if self.same_plan(dockspace, plan.request_id) {
                 dockspace.resolve_close_plan(plan.request_id, CloseDecision::Veto);
@@ -328,7 +356,7 @@ impl SurfaceCloseBatch {
             self.cancel(dockspace);
             return Some(CloseResolution::Stale);
         }
-        self.inner.validated_epoch = Some(dockspace.close_batch_epoch());
+        self.inner.validated_epoch = dockspace.close_batch_epoch();
         if decision == CloseDecision::Veto || !can_close_all {
             self.cancel(dockspace);
             return Some(CloseResolution::Cancelled { request_id });

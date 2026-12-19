@@ -309,6 +309,68 @@ pub(crate) fn weight_share(weight: f64, scaled_sum: Option<(f64, f64)>, count: u
     })
 }
 
+/// Use a common scale for split normalization and serialization. A second division
+/// by a near-unit sum can make adjacent binary representations oscillate.
+pub(crate) fn canonical_weight_sum(
+    weights: impl ExactSizeIterator<Item = f64> + Clone,
+) -> Option<(f64, f64)> {
+    let (scale, sum) = scaled_sum(weights.clone())?;
+    if weights.len() >= 2
+        && scale.to_bits() == 1.0_f64.to_bits()
+        && (sum - 1.0).abs() <= 4.0 * f64::EPSILON
+        && weights.clone().all(|w| w > 0.0)
+    {
+        return Some((1.0, 1.0));
+    }
+    // Compensate rounding on long track lists.
+    let mut total = 0.0;
+    let mut correction = 0.0;
+    for weight in weights {
+        let adjusted = weight / scale - correction;
+        let next = total + adjusted;
+        correction = (next - total) - adjusted;
+        total = next;
+    }
+    // A compensated sum can overflow even when the ordinary sum rounded down.
+    if !total.is_finite() {
+        return Some((scale, sum));
+    }
+    if scale.to_bits() == 1.0_f64.to_bits() && (total - 1.0).abs() <= 4.0 * f64::EPSILON {
+        return Some((1.0, 1.0));
+    }
+    Some((scale, total))
+}
+
+const UNITS: usize = 1_000_000;
+
+/// Round cumulative boundaries while reserving at least one unit per track.
+pub(crate) fn compact_weights(shares: impl ExactSizeIterator<Item = f64>) -> Option<Vec<f64>> {
+    let count = shares.len();
+    if count > UNITS {
+        return None;
+    }
+    let mut prefix = 0.0;
+    let mut assigned = 0;
+    Some(
+        shares
+            .enumerate()
+            .map(|(index, share)| {
+                prefix += share;
+                let remaining = count - index - 1;
+                let boundary = if remaining == 0 {
+                    UNITS
+                } else {
+                    ((prefix * UNITS as f64).round() as usize)
+                        .clamp(assigned + 1, UNITS - remaining)
+                };
+                let units = boundary - assigned;
+                assigned = boundary;
+                units as f64 / UNITS as f64
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1204,6 +1204,15 @@ fn close_policy_hides_disabled_buttons_and_confirms_veto_or_approval() {
             ItemPolicyRule::default().with_close(ClosePolicy::Disabled),
         );
     *app.dockspace_mut().policy_mut() = policy;
+    app.dockspace_mut().policy_mut().locked = true;
+    assert!(!render(&mut terminal, &mut app).contains('×'));
+    assert!(
+        app.last_strips()
+            .values()
+            .flat_map(|strip| &strip.tabs)
+            .all(|tab| tab.close_bounds().is_none())
+    );
+    app.dockspace_mut().policy_mut().locked = false;
 
     let screen = render(&mut terminal, &mut app);
     let strip = app.last_strips().values().next().unwrap();

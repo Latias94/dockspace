@@ -409,19 +409,8 @@ pub(super) fn solve_node(
             );
             let (header_bounds, content_bounds) = tabs_geometry(bounds, insets, show_bar)?;
             let content_clip = content_bounds.clamp_to(clip);
-            let can_close_active = active_key.is_some_and(|k| match k {
-                TabKey::Item(item) => {
-                    policy.effective_close(item) != crate::policy::ClosePolicy::Disabled
-                }
-                TabKey::Layout(sub) => {
-                    let mut items = Vec::new();
-                    tree.collect_node_items(sub, &mut items);
-                    !items.is_empty()
-                        && items.iter().all(|i| {
-                            policy.effective_close(*i) != crate::policy::ClosePolicy::Disabled
-                        })
-                }
-            });
+            let can_close_active = active_key
+                .is_some_and(|key| tree.preflight_close(policy, key.close_scope()).is_ok());
             let can_zoom = policy.can_zoom_node(tree, node_id);
             out.tabs.push(SolvedTabs {
                 node: node_id,

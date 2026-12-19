@@ -2,10 +2,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use crate::error::DockError;
-use crate::ids::{CloseRequestId, CloseToken, ItemId, NodeId, RootId, SurfaceId, TabKey};
+use crate::ids::{
+    CloseRequestId, CloseToken, ItemId, NodeId, RootId, SurfaceId, TabKey, WorkspaceInstanceId,
+};
 use crate::policy::{ClosePolicy, DockPolicy};
 use crate::tree::WorkspaceTree;
 
@@ -182,32 +186,35 @@ impl PendingPlan {
 /// Internal manager for pending close approval plans.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CloseManager {
-    next_seq: u64,
+    // Transaction stages share allocators, but each stage has its own validation stamps.
+    seq_alloc: Arc<AtomicU64>,
+    state_alloc: Arc<AtomicU64>,
+    batch_alloc: Arc<AtomicU64>,
     /// Bumped whenever workspace topology, visibility, item generations, or policy may change.
-    state_epoch: u64,
+    state_epoch: Option<u64>,
     /// Bumped on every `state_epoch` change or any pending close plan mutation.
-    batch_epoch: u64,
+    batch_epoch: Option<u64>,
     plans: BTreeMap<CloseRequestId, PendingPlan>,
     token_to_plan: HashMap<CloseToken, CloseRequestId>,
 }
 
-impl CloseManager {
-    fn alloc_seq(&mut self) -> NonZeroU64 {
-        let id = NonZeroU64::MIN.saturating_add(self.next_seq);
-        self.next_seq = id.get();
-        id
-    }
+fn allocate(counter: &AtomicU64) -> Result<NonZeroU64, DockError> {
+    crate::ids::next_identifier(counter)
+        .ok_or(DockError::InvalidLayout("close identifier space exhausted"))
+}
 
+impl CloseManager {
     fn bump_state_epoch(&mut self) {
-        self.state_epoch = self.state_epoch.wrapping_add(1);
+        // Infallible edits (including policy_mut) disable caching on exhaustion.
+        self.state_epoch = allocate(&self.state_alloc).ok().map(NonZeroU64::get);
         self.bump_batch_epoch();
     }
 
     fn bump_batch_epoch(&mut self) {
-        self.batch_epoch = self.batch_epoch.wrapping_add(1);
+        self.batch_epoch = allocate(&self.batch_alloc).ok().map(NonZeroU64::get);
     }
 
-    pub(crate) const fn batch_epoch(&self) -> u64 {
+    pub(crate) const fn batch_epoch(&self) -> Option<u64> {
         self.batch_epoch
     }
 
@@ -235,7 +242,7 @@ impl CloseManager {
             if let Some(live) = plan.live_items(tree, policy) {
                 // Surviving members keep their approvals; a returning member must be rechecked.
                 plan.approved_items.retain(|item| live.contains(item));
-                plan.validated_epoch = Some(epoch);
+                plan.validated_epoch = epoch;
                 return true;
             }
             for token in plan.pending_tokens.keys() {
@@ -248,6 +255,7 @@ impl CloseManager {
     /// Evaluates policy and reuses a live plan with the same scope when one exists.
     pub(crate) fn evaluate(
         &mut self,
+        workspace: WorkspaceInstanceId,
         tree: &WorkspaceTree,
         policy: &DockPolicy,
         scope: CloseScope,
@@ -263,7 +271,7 @@ impl CloseManager {
                 && let Some(live) = existing.validated_items(tree, policy, &items)
             {
                 existing.approved_items.retain(|item| live.contains(item));
-                existing.validated_epoch = Some(self.state_epoch);
+                existing.validated_epoch = self.state_epoch;
                 return Ok(EvaluatedClose::Existing(existing.snapshot()));
             }
             self.remove_plan(existing_id);
@@ -280,7 +288,10 @@ impl CloseManager {
             return Ok(EvaluatedClose::Immediate { items });
         }
 
-        let request_id = CloseRequestId::new(self.alloc_seq());
+        if self.state_epoch.is_none() {
+            self.state_epoch = Some(allocate(&self.state_alloc)?.get());
+        }
+        let request_id = CloseRequestId::new(workspace, allocate(&self.seq_alloc)?);
         let mut pending_tokens = BTreeMap::new();
         let item_generations = items
             .iter()
@@ -290,10 +301,12 @@ impl CloseManager {
             })
             .collect();
         for item in confirm_items {
-            let token = CloseToken::new(self.alloc_seq());
+            let token = CloseToken::new(workspace, allocate(&self.seq_alloc)?);
             pending_tokens.insert(token, item);
-            self.token_to_plan.insert(token, request_id);
         }
+        let epoch = allocate(&self.batch_alloc)?;
+        self.token_to_plan
+            .extend(pending_tokens.keys().map(|&token| (token, request_id)));
         let plan = PendingPlan {
             instance: Arc::new(()),
             id: request_id,
@@ -302,11 +315,11 @@ impl CloseManager {
             item_generations,
             pending_tokens,
             approved_items: HashSet::new(),
-            validated_epoch: Some(self.state_epoch),
+            validated_epoch: self.state_epoch,
         };
         let snapshot = plan.snapshot();
         self.plans.insert(request_id, plan);
-        self.bump_batch_epoch();
+        self.batch_epoch = Some(epoch.get());
         Ok(EvaluatedClose::Pending(snapshot))
     }
 
@@ -412,11 +425,9 @@ impl CloseManager {
         policy: &DockPolicy,
         request_id: CloseRequestId,
     ) -> bool {
-        if self
-            .plans
-            .get(&request_id)
-            .is_some_and(|plan| plan.validated_epoch == Some(self.state_epoch))
-        {
+        if self.plans.get(&request_id).is_some_and(|plan| {
+            self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
+        }) {
             return true;
         }
         self.validate_plan(tree, policy, request_id).is_some()
@@ -432,7 +443,7 @@ impl CloseManager {
         if let Some(live) = live_items {
             if let Some(plan) = self.plans.get_mut(&request_id) {
                 plan.approved_items.retain(|item| live.contains(item));
-                plan.validated_epoch = Some(self.state_epoch);
+                plan.validated_epoch = self.state_epoch;
             }
             Some(live)
         } else {
@@ -482,7 +493,7 @@ impl CloseManager {
             .get(&token)
             .and_then(|id| self.plans.get(id))
             .is_some_and(|plan| {
-                plan.validated_epoch == Some(self.state_epoch)
+                self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
                     || plan.live_items(tree, policy).is_some()
             })
     }
@@ -498,7 +509,7 @@ impl CloseManager {
                 && plan
                     .approval_items()
                     .eq(snapshot.pending_items.iter().copied())
-                && (plan.validated_epoch == Some(self.state_epoch)
+                && (self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
                     || plan.live_items(tree, policy).is_some())
         })
     }
@@ -512,7 +523,8 @@ impl CloseManager {
         self.plans
             .values()
             .filter(move |plan| {
-                plan.validated_epoch == Some(epoch) || plan.live_items(tree, policy).is_some()
+                epoch.is_some() && plan.validated_epoch == epoch
+                    || plan.live_items(tree, policy).is_some()
             })
             .map(PendingPlan::snapshot)
     }
@@ -553,37 +565,103 @@ pub(crate) fn collect_scope_items(
     scope: CloseScope,
 ) -> Result<Vec<ItemId>, DockError> {
     let mut items = Vec::new();
-    match scope {
-        CloseScope::Item(item) => {
-            if tree.item_location(item).is_none() {
-                return Err(DockError::UnknownItem(item));
+    let _ = tree.visit_scope_items(scope, &mut |item| {
+        items.push(item);
+        ControlFlow::<()>::Continue(())
+    })?;
+    Ok(items)
+}
+
+impl WorkspaceTree {
+    pub(crate) fn visit_scope_items<B>(
+        &self,
+        scope: CloseScope,
+        f: &mut impl FnMut(ItemId) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, DockError> {
+        Ok(match scope {
+            CloseScope::Item(item) => {
+                self.item_generation(item)
+                    .ok_or(DockError::UnknownItem(item))?;
+                f(item)
             }
-            items.push(item);
-        }
-        CloseScope::Node(node) => {
-            if !tree.nodes.contains_key(&node) {
-                return Err(DockError::UnknownNode(node));
-            }
-            tree.collect_node_items(node, &mut items);
-        }
-        CloseScope::Root(root_id) => {
-            let root = tree
-                .roots
-                .get(&root_id)
-                .ok_or(DockError::UnknownRoot(root_id))?;
-            tree.collect_node_items(root.node, &mut items);
-        }
-        CloseScope::Surface(surface_id) => {
-            let surface = tree
-                .surfaces
-                .get(&surface_id)
-                .ok_or(DockError::UnknownSurface(surface_id))?;
-            for rid in WorkspaceTree::surface_roots(surface) {
-                if let Some(root) = tree.roots.get(&rid) {
-                    tree.collect_node_items(root.node, &mut items);
+            CloseScope::Node(node) => {
+                if !self.nodes.contains_key(&node) {
+                    return Err(DockError::UnknownNode(node));
                 }
+                self.visit_node_items(node, f)
             }
+            CloseScope::Root(id) => {
+                let root = self.roots.get(&id).ok_or(DockError::UnknownRoot(id))?;
+                self.visit_node_items(root.node, f)
+            }
+            CloseScope::Surface(id) => {
+                let surface = self
+                    .surfaces
+                    .get(&id)
+                    .ok_or(DockError::UnknownSurface(id))?;
+                Self::surface_roots(surface)
+                    .filter_map(|id| self.roots.get(&id))
+                    .try_for_each(|root| self.visit_node_items(root.node, f))
+            }
+        })
+    }
+
+    pub(crate) fn preflight_close(
+        &self,
+        policy: &DockPolicy,
+        scope: CloseScope,
+    ) -> Result<(), DockError> {
+        let mut populated = false;
+        let result = self.visit_scope_items(scope, &mut |item| {
+            populated = true;
+            if policy.locked || policy.effective_close(item) == ClosePolicy::Disabled {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        if !populated && matches!(scope, CloseScope::Node(_)) {
+            return Err(DockError::PolicyRejected("node has no items to close"));
+        }
+        if policy.locked {
+            return Err(DockError::PolicyRejected("workspace is locked"));
+        }
+        if result.is_break() {
+            return Err(DockError::PolicyRejected("close is disabled"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhaustion_during_token_allocation_publishes_no_partial_plan() {
+        let mut manager = CloseManager::default();
+        manager
+            .seq_alloc
+            .store(u64::MAX - 2, std::sync::atomic::Ordering::Relaxed);
+        let policy = DockPolicy::new().with_close(ClosePolicy::Confirm);
+        let tree = WorkspaceTree::from_layout(crate::DockLayout::single(crate::DockNode::tabs([
+            ItemId::const_new::<1>(),
+            ItemId::const_new::<2>(),
+        ])))
+        .unwrap();
+        let workspace = WorkspaceInstanceId::allocate();
+        for _ in 0..2 {
+            assert!(matches!(
+                manager.evaluate(
+                    workspace,
+                    &tree,
+                    &policy,
+                    CloseScope::Surface(crate::MAIN_SURFACE)
+                ),
+                Err(DockError::InvalidLayout("close identifier space exhausted"))
+            ));
+            assert!(manager.token_to_plan.is_empty());
+            assert!(manager.plans.is_empty());
         }
     }
-    Ok(items)
 }

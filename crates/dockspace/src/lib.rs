@@ -93,7 +93,7 @@ pub use geometry::{
 };
 pub use ids::{
     CloseRequestId, CloseToken, FloatingId, ItemId, JunctionId, MAIN_ROOT, MAIN_SURFACE, NodeId,
-    RootId, SplitterId, SurfaceId, TabKey, ZeroIdError,
+    RootId, SplitterId, SurfaceId, TabKey, WorkspaceInstanceId, ZeroIdError,
 };
 pub use interaction::{
     DragCommitOutcome, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,

@@ -11,11 +11,11 @@ use crate::geometry::{DropZone, LayoutDirection, LogicalPoint, LogicalRect};
 use crate::ids::{ItemId, NodeId, RootId, SurfaceId};
 use crate::interaction::{
     ActiveDrag, DragCommitOutcome, DragHoverState, DragModifiers, DragSource, DragStatus,
-    DragTarget, DragUpdate, DragViewport, DwellTimer, ExternalDragPreview, ExternalDragState,
-    ExternalDropTarget, TabDropSlot, can_dock_source_onto_node, can_dock_source_onto_root,
-    can_drag_source, can_drop_into_tab_gap, can_split_root, collect_source_items,
-    drag_local_sample, resolve_surface_drop, step_active_drag, to_external_target,
-    update_dwell_timer,
+    DragTarget, DragUpdate, DragViewport, DropSample, DwellTimer, ExternalDragPreview,
+    ExternalDragState, ExternalDropTarget, TabDropSlot, can_dock_source_onto_node,
+    can_dock_source_onto_root, can_drag_source, can_drop_into_tab_gap, can_split_root,
+    collect_source_items, drag_local_sample, resolve_surface_drop, step_active_drag,
+    to_external_target, update_dwell_timer,
 };
 use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
 #[cfg(feature = "multiview")]
@@ -86,6 +86,7 @@ impl Dockspace {
             viewport: None,
             modifiers: DragModifiers::default(),
             target: None,
+            sample: None,
             overlay: SolvedOverlay::rejected(),
             dwell: None,
             #[cfg(feature = "multiview")]
@@ -241,11 +242,23 @@ impl Dockspace {
                 .contains(&timer.tabs_node)
     }
 
+    fn dwell_matches_frame(
+        layout: &SurfaceLayout,
+        timer: DwellTimer,
+        source: Option<DragSource>,
+    ) -> bool {
+        layout.tab_header_visible(timer.tabs_node, source)
+            && layout
+                .tabs(timer.tabs_node)
+                .and_then(|tabs| tabs.header_bounds)
+                == Some(timer.header_bounds)
+    }
+
     pub(super) fn prune_dwell_timers(&mut self, layout: Option<&SurfaceLayout>) {
         let visible_in_frame = |source| {
             move |&(surface, timer): &(SurfaceId, DwellTimer)| {
                 layout.is_none_or(|layout| {
-                    layout.surface != surface || layout.tab_header_visible(timer.tabs_node, source)
+                    layout.surface != surface || Self::dwell_matches_frame(layout, timer, source)
                 })
             }
         };
@@ -456,36 +469,78 @@ impl Dockspace {
         update: &DragUpdate,
         metrics: &dyn LayoutMetrics,
     ) -> Result<ExternalDragPreview, DockError> {
-        let previous = self.external_drag.take();
-        let Ok((surface, local_pos, surface_bounds)) = drag_local_sample(update) else {
-            return Ok(ExternalDragPreview {
+        let resolved = self.external_drop_state(update, metrics).inspect_err(|_| {
+            self.external_drag = None;
+        })?;
+        #[cfg(feature = "motion")]
+        if let Some(next) = &resolved
+            && self.external_drag.as_ref().is_none_or(|old| {
+                old.viewport.surface != next.viewport.surface
+                    || old.viewport.version != next.viewport.version
+            })
+        {
+            self.settle_surface_motion(next.viewport.surface);
+        }
+        self.external_drag = resolved;
+        Ok(Self::external_preview(self.external_drag.as_ref()))
+    }
+
+    /// Resolves a host sample against current static measurements without changing
+    /// the active drag, dwell deadlines, motion or recorded frames.
+    pub fn resolve_external_drop(
+        &self,
+        update: &DragUpdate,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<ExternalDragPreview, DockError> {
+        Ok(Self::external_preview(
+            self.external_drop_state(update, metrics)?.as_ref(),
+        ))
+    }
+
+    fn external_preview(drag: Option<&ExternalDragState>) -> ExternalDragPreview {
+        let Some(drag) = drag else {
+            return ExternalDragPreview {
                 target: None,
                 next_timer: None,
                 overlay: SolvedOverlay::external_rejected(),
-            });
+            };
         };
-        let (direction, tab_slot, now) = (update.direction, update.tab_slot, update.now);
-        self.tree.persistent_surface(surface)?;
-        #[cfg(feature = "motion")]
-        if previous.as_ref().is_none_or(|drag| {
-            drag.viewport.surface != surface || drag.viewport.version != self.revision.version
-        }) {
-            self.settle_surface_motion(surface);
+        let mut overlay = drag.overlay.clone();
+        overlay.hovered_tab_dwell = drag.dwell.map(DwellTimer::indicator);
+        ExternalDragPreview {
+            target: drag.target,
+            overlay,
+            next_timer: drag.dwell.map(DwellTimer::deadline),
         }
+    }
+
+    fn external_drop_state(
+        &self,
+        update: &DragUpdate,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<Option<ExternalDragState>, DockError> {
+        let Ok((surface, local_pos, surface_bounds)) = drag_local_sample(update) else {
+            return Ok(None);
+        };
+        self.tree.persistent_surface(surface)?;
+        let empty = crate::layout::FrozenLayout::default();
         let layout = solve_surface(
             &self.tree,
             &self.policy,
             &self.config,
             surface,
             surface_bounds,
-            direction,
+            update.direction,
             metrics,
-            &crate::layout::FrozenLayout::default(),
+            self.active_frozen_layout(surface).unwrap_or(&empty),
         )?;
         let viewport = DragViewport::new(&layout, &self.config, self.revision.version);
-        let mut dwell = previous
+        let mut dwell = self
+            .external_drag
+            .as_ref()
             .filter(|drag| drag.viewport == viewport)
             .and_then(|drag| drag.dwell);
+        let tab_slot = update.tab_slot;
         let (target, mut overlay) = resolve_surface_drop(
             &self.tree,
             &self.policy,
@@ -498,22 +553,26 @@ impl Dockspace {
             !update.modifiers.suppress_docking,
         )
         .unwrap_or_else(|_| (None, SolvedOverlay::external_rejected()));
-        let next_timer =
-            update_dwell_timer(&self.tree, &self.config, &mut dwell, target, tab_slot, now);
-        let external_target = target.and_then(to_external_target);
+        update_dwell_timer(
+            &self.tree,
+            &self.config,
+            &mut dwell,
+            overlay.tab_gap,
+            tab_slot,
+            update.now,
+        );
         overlay.is_external_drag = true;
-        self.external_drag = Some(ExternalDragState {
+        Ok(Some(ExternalDragState {
             viewport,
-            target: external_target,
-            overlay: overlay.clone(),
-            dwell,
-        });
-        overlay.hovered_tab_dwell = dwell.map(DwellTimer::indicator);
-        Ok(ExternalDragPreview {
-            target: external_target,
+            target: target.and_then(to_external_target),
+            sample: target.map(|target| DropSample {
+                point: local_pos,
+                previous: None,
+                target,
+            }),
             overlay,
-            next_timer,
-        })
+            dwell,
+        }))
     }
 
     fn external_target_is_valid(&self, drag: &ExternalDragState) -> bool {
@@ -562,15 +621,62 @@ impl Dockspace {
             .and_then(|drag| drag.target)
     }
 
+    pub(super) fn target_matches_frame(
+        &self,
+        layout: &SurfaceLayout,
+        viewport: &DragViewport,
+        sample: Option<DropSample>,
+        overlay: &SolvedOverlay,
+        source: Option<DragSource>,
+    ) -> bool {
+        let Some(sample) = sample else { return true };
+        // Float geometry already incorporates the source-specific measured title height.
+        if matches!(sample.target, DragTarget::ContainedFloat { .. }) {
+            return true;
+        }
+        let allowed = source.is_none_or(|source| can_drag_source(&self.tree, &self.policy, source));
+        if let Some(gap) = overlay.tab_gap {
+            // Hosts may supply a container-center point along with a native insertion slot.
+            return allowed
+                && !self.policy.locked
+                && self.policy.allow_docking
+                && layout.hit_owner_at(sample.point, source) == overlay.target_owner
+                && viewport.tab_header_enabled(&self.tree, &self.policy, gap.tabs_node)
+                && layout.tab_header_visible(gap.tabs_node, source)
+                && layout
+                    .tabs(gap.tabs_node)
+                    .and_then(|tabs| tabs.header_bounds)
+                    == Some(gap.header_bounds)
+                && can_drop_into_tab_gap(&self.tree, &self.policy, source, gap.tabs_node);
+        }
+        resolve_surface_drop(
+            &self.tree,
+            &self.policy,
+            &self.config,
+            layout,
+            sample.point,
+            None,
+            sample.previous,
+            source,
+            allowed,
+        )
+        .is_ok_and(|(target, solved)| {
+            target == Some(sample.target)
+                && solved.target_owner == overlay.target_owner
+                && solved.drop_preview == overlay.drop_preview
+        })
+    }
+
     pub(super) fn overlay_for_surface(&self, layout: &SurfaceLayout) -> Option<SolvedOverlay> {
         let viewport = DragViewport::new(layout, &self.config, self.revision.version);
-        let (mut overlay, dwell, source) = if let Some(drag) = &self.active_drag
+        let (mut overlay, dwell, source, sample) = if let Some(drag) = &self.active_drag
             && drag.viewport.as_ref() == Some(&viewport)
         {
             (
                 drag.overlay.clone(),
                 self.live_drag_dwell(),
                 Some(drag.source),
+                drag.sample,
             )
         } else if let Some(ext) = &self.external_drag
             && ext.viewport == viewport
@@ -578,29 +684,23 @@ impl Dockspace {
             if ext.target.is_some() && !self.external_target_is_valid(ext) {
                 return Some(SolvedOverlay::external_rejected());
             }
-            (ext.overlay.clone(), self.live_external_dwell(), None)
+            (
+                ext.overlay.clone(),
+                self.live_external_dwell(),
+                None,
+                ext.sample,
+            )
         } else {
             return None;
         };
-        if let Some(gap) = &mut overlay.tab_gap {
-            if !viewport.tab_header_enabled(&self.tree, &self.policy, gap.tabs_node)
-                || !layout.tab_header_visible(gap.tabs_node, source)
-            {
-                return Some(SolvedOverlay {
-                    is_external_drag: overlay.is_external_drag,
-                    ..SolvedOverlay::rejected()
-                });
-            }
-            if let Some(header) = layout
-                .all_tabs()
-                .find(|tabs| tabs.node == gap.tabs_node)
-                .and_then(|tabs| tabs.header_bounds)
-            {
-                gap.header_bounds = header;
-            }
+        if !self.target_matches_frame(layout, &viewport, sample, &overlay, source) {
+            return Some(SolvedOverlay {
+                is_external_drag: overlay.is_external_drag,
+                ..SolvedOverlay::rejected()
+            });
         }
         overlay.hovered_tab_dwell = dwell
-            .filter(|(_, timer)| layout.tab_header_visible(timer.tabs_node, source))
+            .filter(|(_, timer)| Self::dwell_matches_frame(layout, *timer, source))
             .map(|(_, timer)| timer.indicator());
         Some(overlay)
     }

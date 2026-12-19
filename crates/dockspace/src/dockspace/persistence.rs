@@ -40,6 +40,10 @@ impl Dockspace {
             self.tree.next_id(),
             self.tree.next_item_gen(),
         )?;
+        self.reset_generation = self
+            .reset_generation
+            .checked_add(1)
+            .ok_or(DockError::InvalidLayout("reset generation exhausted"))?;
         // Gesture cancellation exclusively closes any active provisional ghost surface once.
         self.cancel_all_gestures();
         self.last_surface_bounds.clear();
