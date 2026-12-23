@@ -36,9 +36,9 @@ cargo run -p egui_dockspace --example eframe_workbench
 Want **live OS drag tear-off** in `eframe 0.38` too? Apply the optional ~85-line [`patches/eframe-0.38-viewport-handles.patch`](../patches/eframe-0.38-viewport-handles.patch) into a local directory without touching the workspace `Cargo.lock` (see [`integration/eframe-multiview-demo/README.md`](../integration/eframe-multiview-demo/README.md)):
 
 ```sh
-python3 scripts/apply_eframe_patch.py --output /tmp/patched-eframe-0.38 --force
+python3 scripts/apply_eframe_patch.py --force
 cargo run --manifest-path integration/eframe-multiview-demo/Cargo.toml \
-  --config 'patch.crates-io.eframe.path="/tmp/patched-eframe-0.38"'
+  --config 'patch.crates-io.eframe.path="integration/eframe-multiview-demo/.patched-eframe"'
 ```
 
 ## 4. Terminal `ratatui` Workbench (`dockspace` + `dockspace_chrome` + `dockspace_host`)

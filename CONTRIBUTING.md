@@ -1,6 +1,6 @@
 # Contributing
 
-Use Rust `1.88+` for core/chrome/host/os crates (`1.95+` when building `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`, Edition 2024) with `rustfmt` and `clippy`, Python `3.9+` for repository scripts, and [cargo-nextest](https://nexte.st/) for tests. Start with [docs/EXAMPLES.md](docs/EXAMPLES.md) to run the official `gpui_dockspace`, `gpui_kit_dockspace`, `egui_dockspace`, or `ratatui` workbenches, and see [docs/HOST_INTEGRATION_GUIDE.md](docs/HOST_INTEGRATION_GUIDE.md) when integrating a new UI toolkit.
+Use Rust `1.88+` for core/chrome/host/os crates (`1.95+` when building `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`, Edition 2024) with `rustfmt` and `clippy`, Python `3.11+` for repository scripts (`3.9+` for `check_core_dependencies.py`), and [cargo-nextest](https://nexte.st/) for tests. Start with [docs/EXAMPLES.md](docs/EXAMPLES.md) to run the official `gpui_dockspace`, `gpui_kit_dockspace`, `egui_dockspace`, or `ratatui` workbenches, and see [docs/HOST_INTEGRATION_GUIDE.md](docs/HOST_INTEGRATION_GUIDE.md) when integrating a new UI toolkit.
 
 ## Repository layout
 
