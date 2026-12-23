@@ -7,17 +7,17 @@ Toolkit-independent coordination for hosts that drive a `dockspace::Dockspace` (
 dockspace_host = { version = "0.11", features = ["chrome"] }
 ```
 
-The default build depends only on `dockspace` with its default features disabled. Enable `chrome` to dispatch input over `dockspace_chrome` geometry. Enable `serde` to serialize input preferences and pop-out close behavior. This also forwards serialization to chrome when present.
+The default build depends only on `dockspace` with its default features disabled. Enable `chrome` to dispatch input over `dockspace_chrome` geometry and project `a11y::A11yTree`. Enable `multiview` for pure-math cross-monitor placement projection (`placement`). Enable `serde` to serialize input preferences and pop-out close behavior. This also forwards serialization to chrome when present.
 
 ## Modules
 
 - `session`: `SessionState`, `HostSession`, `SurfaceInstance`, `SessionStamp`, `CoreBinding`, `ReconcilePlan`, `DeliveredWindow`, and atomic `SessionState::run_workspace_transition`.
 - `close`: `CloseCoordinator`, `PopOutCloseBehavior`, `CloseConflictPolicy`, `ExplicitMainRootClosePolicy`, `PrimaryCommand`, `CloseContext`, `route_or_veto`, and `resolve_batch`.
 - `drop_guard`: measurement-based `PendingDropGuard`, `DropFrame`, and `DragOrigin`.
-- `actions` & `focus`: `DockAction`, `TabCloseCandidates`, `FocusNavigator`, `FocusCommand`, and `FocusIntent`.
-- `press` & `chrome_input` (`feature = "chrome"`): `PressTracker`, `PressPolicy`, `ChromeInputStateMachine`, `ChromeEvent`, and `ChromeIntent`.
+- `actions`, `menus`, & `focus`: `DockAction` (including `PinTab`/`UnpinTab`), `TabCloseCandidates`, declarative `build_menu` / `MenuHostPolicy` / `MenuSection` / `pop_out_leaves_open_item`, and `FocusNavigator` (including RTL tablist arrows/Home/End and `F6` region cycling).
+- `press`, `chrome_input`, & `a11y` (`feature = "chrome"`): `PressTracker`, `PressPolicy`, `ChromeInputStateMachine`, `ChromeEvent`, `ChromeIntent`, and zero-allocation `A11yTree`.
 - `gesture` & `drag`: `GestureCoordinator`, `GesturePhase`, `DragPillDescriptor`, `resolve_drag_pill`, and `resolve_external_tab_slot`.
-- `timing` & `windows`: `FrameDemand`, `FrameTimer`, `HoverRevealTimer`, `PlacementSync`, `PreviewMount`, `prune_node_map`, and `prune_surface_map`.
+- `timing`, `placement` (`feature = "multiview"`), & `windows`: `FrameDemand`, `FrameTimer`, `HoverRevealTimer`, cross-monitor placement projection (`observe_native_placement`, `plan_native_placement_apply`, `match_display`, `project_placement_to_displays`, `resolve_native_placement`, `project_logical_pop_out`, `ZoomedScale`), `PlacementSync`, `ProvisionalCoordinator`, `PreviewMount`, `prune_node_map`, and `prune_surface_map`.
 
 ## Scheduling a wakeup
 

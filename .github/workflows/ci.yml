@@ -74,6 +74,7 @@ jobs:
           cargo check -p dockspace_host --no-default-features --locked
           cargo check -p dockspace_host --no-default-features --features chrome --locked
           cargo check -p dockspace_host --no-default-features --features serde --locked
+          cargo check -p dockspace_host --no-default-features --features multiview --locked
           cargo check -p dockspace_host --all-features --locked
       - name: Clippy core crates
         run: >-

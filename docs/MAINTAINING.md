@@ -50,6 +50,7 @@ cargo check -p dockspace --no-default-features --features multiview
 cargo check -p dockspace_host --no-default-features
 cargo check -p dockspace_host --no-default-features --features chrome
 cargo check -p dockspace_host --no-default-features --features serde
+cargo check -p dockspace_host --no-default-features --features multiview
 cargo check -p dockspace_host --all-features
 cargo clippy -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features --all-targets -- -D warnings
 cargo clippy -p egui_dockspace --no-default-features -- -D warnings
