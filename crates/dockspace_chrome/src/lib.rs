@@ -1,10 +1,8 @@
 //! Pure-math horizontal tab strip, overflow controls, and tab-list popup solver.
 //!
-//! UI frameworks that already ship rich native tab bars and popup menus (such as `gpui-kit`)
-//! should NOT depend on this crate — they render tabs natively inside [`dockspace::SolvedTabs::header_bounds`].
-//! Hosts without native tab strip widgets (such as `egui_dockspace`, `ratatui`, or custom WGPU
-//! immediate-mode UIs) opt into `dockspace_chrome` for deterministic tab scrolling, clipping,
-//! close-button hit-testing, LTR/RTL mirroring, overflow popups, and drop-slot resolution.
+//! Measure custom tabs once with [`MeasuredTabStrip`] or supply native widget bounds
+//! to [`NativeTabStrip`]. Both support clipped hit testing and full member gap indices.
+//! [`ChromeSurfaceState`] arbitrates presented geometry without handling input events.
 //!
 //! # Quickstart
 //!
@@ -52,8 +50,15 @@ use dockspace::{
 
 mod config;
 mod header;
+mod native;
+mod navigation;
+mod scroll;
+pub use native::{NativeRevealIntent, NativeTabSlot, NativeTabStrip, NativeTabStripInput};
+pub use navigation::PopupNavigation;
+pub use scroll::{AutoScrollConfig, AutoScrollStep};
 mod popup;
 mod slots;
+mod surface;
 pub use config::{TabStripConfig, TabStripConfigPatch};
 pub use header::{
     EdgeStripHit, HeaderActionId, HeaderActionSlot, SolvedEdgeStrip, SolvedHeader,
@@ -68,10 +73,13 @@ pub use popup::{
 pub use slots::{
     ContentSlotSpec, SolvedContentSlots, SolvedSlot, reveal_scroll_offset, solve_content_slots,
 };
+pub use surface::{
+    ChromeSurfaceState, OverflowPopup, SurfaceHit, SurfaceHitKind, SurfaceHitOptions,
+};
 
 const fn nonnegative_finite(value: f64) -> f64 {
-    if value.is_finite() {
-        value.max(0.0)
+    if value.is_finite() && value > 0.0 {
+        value
     } else {
         0.0
     }
@@ -100,6 +108,15 @@ pub struct TabMeasurement {
 }
 
 impl TabMeasurement {
+    /// Replaces invalid dimensions with zero and enforces size minima.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.label_width = nonnegative_finite(self.label_width);
+        self.leading_extent = nonnegative_finite(self.leading_extent);
+        self.status_extent = nonnegative_finite(self.status_extent);
+        self
+    }
+
     /// Measures a label with no additional chrome.
     #[must_use]
     pub const fn new(label_width: f64) -> Self {
@@ -331,6 +348,7 @@ pub struct SolvedTabStrip {
     pub direction: LayoutDirection,
     tab_spans: Vec<TabSpan>,
     member_count: usize,
+    drop_target: Option<(SurfaceId, NodeId)>,
 }
 
 /// Inputs for a single horizontal strip layout pass.
@@ -395,62 +413,180 @@ impl<'a> TabStripRequest<'a> {
         self
     }
 
+    /// Measures each visible member once and retains intrinsic dimensions for later projections.
+    #[must_use]
+    pub fn measure(
+        self,
+        measure: impl FnMut(&TabMemberInfo) -> TabMeasurement,
+    ) -> MeasuredTabStrip {
+        MeasuredTabStrip::from_measurements(self.members, measure)
+            .with_config(self.config)
+            .with_actions(self.leading_actions, self.trailing_actions)
+    }
+
     /// Measures each visible member once, including those scrolled out of view.
     #[must_use]
-    pub fn solve(
-        self,
+    pub fn solve(self, measure: impl FnMut(&TabMemberInfo) -> TabMeasurement) -> SolvedTabStrip {
+        self.measure(measure)
+            .reproject(self.header_bounds, self.scroll_offset, self.direction)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MeasuredTab {
+    ordinal: usize,
+    key: TabKey,
+    selected: bool,
+    input: TabMeasurement,
+}
+
+/// Intrinsic measurements and member identities independent of the current viewport.
+/// Measure again when members, selection, labels or host metrics change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasuredTabStrip {
+    members: Vec<MeasuredTab>,
+    member_count: usize,
+    config: TabStripConfig,
+    actions: header::ActionBudget,
+}
+
+#[derive(Default)]
+struct ProjectionBuffers {
+    actions: header::Actions,
+    tabs: Vec<SolvedTabItem>,
+    hidden_tabs: Vec<TabKey>,
+    spans: Vec<TabSpan>,
+}
+
+impl MeasuredTabStrip {
+    /// Captures each visible member once, retaining original ordinals and the full member count.
+    #[must_use]
+    pub fn from_measurements(
+        members: &[TabMemberInfo],
         mut measure: impl FnMut(&TabMemberInfo) -> TabMeasurement,
+    ) -> Self {
+        Self {
+            members: members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.visible)
+                .map(|(ordinal, m)| MeasuredTab {
+                    ordinal,
+                    key: m.key,
+                    selected: m.selected,
+                    input: measure(m).normalized(),
+                })
+                .collect(),
+            member_count: members.len(),
+            config: TabStripConfig::default(),
+            actions: header::ActionBudget::default(),
+        }
+    }
+
+    /// Changes the spacing and sizing policy without remeasuring labels.
+    #[must_use]
+    pub fn with_config(mut self, config: TabStripConfig) -> Self {
+        self.config = config.normalized();
+        self
+    }
+
+    /// Replaces the action budget without remeasuring labels.
+    #[must_use]
+    pub fn with_actions(
+        mut self,
+        leading: &[HeaderActionSlot],
+        trailing: &[HeaderActionSlot],
+    ) -> Self {
+        self.actions = header::ActionBudget::new(leading, trailing);
+        self
+    }
+
+    /// Projects into a new header at a logical scroll offset.
+    #[must_use]
+    pub fn reproject(
+        &self,
+        header: LogicalRect,
+        offset: f64,
+        direction: LayoutDirection,
     ) -> SolvedTabStrip {
-        let Self {
-            header_bounds,
-            members,
-            direction,
-            scroll_offset,
-            config,
-            leading_actions,
-            trailing_actions,
-        } = self;
-        let config = config.normalized();
+        self.project(header, offset, direction, ProjectionBuffers::default())
+    }
+
+    /// Reuses every output vector and preserves the output's bound drop target.
+    pub fn reproject_into(
+        &self,
+        header: LogicalRect,
+        offset: f64,
+        direction: LayoutDirection,
+        out: &mut SolvedTabStrip,
+    ) {
+        use std::mem::take;
+        let buffers = ProjectionBuffers {
+            actions: header::Actions {
+                leading: take(&mut out.leading_actions),
+                trailing: take(&mut out.trailing_actions),
+                hidden: take(&mut out.hidden_actions),
+            },
+            tabs: take(&mut out.tabs),
+            hidden_tabs: take(&mut out.hidden_tabs),
+            spans: take(&mut out.tab_spans),
+        };
+        let target = out.drop_target;
+        *out = self.project(header, offset, direction, buffers);
+        out.drop_target = target;
+    }
+
+    fn project(
+        &self,
+        header_bounds: LogicalRect,
+        scroll_offset: f64,
+        direction: LayoutDirection,
+        buffers: ProjectionBuffers,
+    ) -> SolvedTabStrip {
+        let ProjectionBuffers {
+            mut actions,
+            mut tabs,
+            mut hidden_tabs,
+            spans: mut tab_spans,
+        } = buffers;
+        let config = self.config;
         let min_width = config.min_tab_width;
         let spacing = config.spacing;
         let horizontal_padding = config.tab_horizontal_padding;
         let close_inset = effective_close_inset(horizontal_padding);
         let pad = (horizontal_padding * 0.5).max(2.0);
         let spaced = |width: f64, gap: f64| if width > 0.0 { width + gap } else { 0.0 };
-        let visible_members = members.iter().enumerate().filter(|(_, m)| m.visible);
         let mut next_start = 0.0;
-        let mut tab_spans: Vec<TabSpan> = visible_members
-            .clone()
-            .map(|(ordinal, m)| {
-                let input = measure(m);
-                let leading = nonnegative_finite(input.leading_extent);
-                let status = nonnegative_finite(input.status_extent);
-                let trailing =
-                    if input.closable || input.reserve_trailing_slot || config.reserve_close_slot {
-                        config.close_button_extent
-                    } else {
-                        0.0
-                    };
-                let width = (nonnegative_finite(input.label_width)
-                    + horizontal_padding
-                    + spaced(leading, config.leading_slot_spacing)
-                    + spaced(status, config.status_slot_spacing)
-                    + trailing)
-                    .clamp(min_width, config.max_tab_width);
-                let span = TabSpan {
-                    key: m.key,
-                    ordinal,
-                    start: next_start,
-                    width,
-                    leading,
-                    status,
-                    trailing,
-                    closable: input.closable,
+        tab_spans.clear();
+        tab_spans.extend(self.members.iter().map(|m| {
+            let input = m.input;
+            let leading = input.leading_extent;
+            let status = input.status_extent;
+            let trailing =
+                if input.closable || input.reserve_trailing_slot || config.reserve_close_slot {
+                    config.close_button_extent
+                } else {
+                    0.0
                 };
-                next_start = (next_start + width + spacing).min(f64::MAX);
-                span
-            })
-            .collect();
+            let width = (input.label_width
+                + horizontal_padding
+                + spaced(leading, config.leading_slot_spacing)
+                + spaced(status, config.status_slot_spacing)
+                + trailing)
+                .clamp(min_width, config.max_tab_width);
+            let span = TabSpan {
+                key: m.key,
+                ordinal: m.ordinal,
+                start: next_start,
+                width,
+                leading,
+                status,
+                trailing,
+                closable: input.closable,
+            };
+            next_start = (next_start + width + spacing).min(f64::MAX);
+            span
+        }));
 
         let mut content_width = tab_spans
             .last()
@@ -459,11 +595,11 @@ impl<'a> TabStripRequest<'a> {
         let min_tab_slice = min_width.clamp(16.0, 32.0);
         let menu_reserve = if tab_spans.len() > 1 { btn_w } else { 0.0 };
         let mut band = HeaderBand::new(header_bounds, direction);
-        let (leading_actions, trailing_actions, hidden_actions) = band.place_actions(
-            leading_actions,
-            trailing_actions,
+        self.actions.place(
+            &mut band,
             config.action_spacing,
             content_width.min(min_tab_slice + menu_reserve),
+            &mut actions,
         );
         let middle_width = band.width();
         if let [only] = tab_spans.as_mut_slice() {
@@ -489,16 +625,10 @@ impl<'a> TabStripRequest<'a> {
         let viewport_w = viewport.width();
 
         let max_scroll_offset = (content_width - viewport_w).max(0.0);
-        let scroll_offset = if scroll_offset.is_finite() {
-            scroll_offset.clamp(0.0, max_scroll_offset)
-        } else {
-            0.0
-        };
-
-        let mut tabs = Vec::with_capacity(tab_spans.len());
-        let mut hidden_tabs = Vec::new();
-
-        for ((_, member), span) in visible_members.zip(&tab_spans) {
+        let scroll_offset = nonnegative_finite(scroll_offset).min(max_scroll_offset);
+        tabs.clear();
+        hidden_tabs.clear();
+        for (member, span) in self.members.iter().zip(&tab_spans) {
             let w = span.width;
             let cursor = span.start - scroll_offset;
             let x = match direction {
@@ -547,9 +677,9 @@ impl<'a> TabStripRequest<'a> {
 
         SolvedTabStrip {
             header_bounds,
-            leading_actions,
-            trailing_actions,
-            hidden_actions,
+            leading_actions: actions.leading,
+            trailing_actions: actions.trailing,
+            hidden_actions: actions.hidden,
             viewport,
             scroll_offset,
             max_scroll_offset,
@@ -564,7 +694,8 @@ impl<'a> TabStripRequest<'a> {
             trailing_space,
             direction,
             tab_spans,
-            member_count: members.len(),
+            member_count: self.member_count,
+            drop_target: None,
         }
     }
 }
@@ -710,23 +841,10 @@ impl SolvedTabStrip {
         let Some(viewport) = self.viewport.intersect(clip) else {
             return 0.0;
         };
-        let zone = nonnegative_finite(edge_extent).min(viewport.width() * 0.25);
-        if zone <= 0.0 || self.max_scroll_offset <= 0.0 || !viewport.contains(point) {
+        if self.max_scroll_offset <= 0.0 {
             return 0.0;
         }
-        let left = point.x() - viewport.x();
-        let right = viewport.max().x() - point.x();
-        let factor = if left < zone {
-            left / zone - 1.0
-        } else if right < zone {
-            1.0 - right / zone
-        } else {
-            0.0
-        };
-        match self.direction {
-            LayoutDirection::Ltr => factor,
-            LayoutDirection::Rtl => -factor,
-        }
+        scroll::edge_factor(viewport, point, self.direction, edge_extent)
     }
 
     /// Viewport-clamped position in full member order. Indices beyond the end gap return None.
@@ -767,6 +885,28 @@ impl SolvedTabStrip {
             .map(|r| r.clamp_to(v))
     }
 
+    /// Binds the model identity needed by [`Self::drop_hit_at_clipped`].
+    #[must_use]
+    pub fn with_drop_target(mut self, surface: SurfaceId, tabs: NodeId) -> Self {
+        self.drop_target = Some((surface, tabs));
+        self
+    }
+
+    /// Returns a model slot only for a gap on a bound strip. Use [`Self::classify_drop_clipped`]
+    /// for unbound geometry or to distinguish blocked chrome from an outside point.
+    #[must_use]
+    pub fn drop_hit_at_clipped(
+        &self,
+        point: LogicalPoint,
+        clip: LogicalRect,
+    ) -> Option<TabDropSlot> {
+        let (surface, tabs) = self.drop_target?;
+        match self.drop_slot_at_clipped(surface, tabs, point, clip) {
+            TabDropHit::Gap(slot) => Some(slot),
+            TabDropHit::Outside | TabDropHit::Blocked => None,
+        }
+    }
+
     /// Resolves a drop slot, omitting the selected tab from dwell activation.
     #[must_use]
     pub fn drop_slot_at(
@@ -775,7 +915,19 @@ impl SolvedTabStrip {
         tabs: NodeId,
         point: LogicalPoint,
     ) -> TabDropHit {
-        match self.drop_hit_at(point) {
+        self.drop_slot_at_clipped(surface, tabs, point, self.header_bounds)
+    }
+
+    /// Resolves a clipped drop with an explicit target and separate blocked/outside results.
+    #[must_use]
+    pub fn drop_slot_at_clipped(
+        &self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        point: LogicalPoint,
+        clip: LogicalRect,
+    ) -> TabDropHit {
+        match self.classify_drop_clipped(point, clip) {
             TabStripDropHit::Outside => TabDropHit::Outside,
             TabStripDropHit::Blocked => TabDropHit::Blocked,
             TabStripDropHit::Gap { index, hovered } => TabDropHit::Gap(TabDropSlot {
@@ -795,7 +947,13 @@ impl SolvedTabStrip {
     /// Hit-tests `point` against header actions, tabs, close buttons, controls, and empty space.
     #[must_use]
     pub fn hit_test(&self, point: LogicalPoint) -> Option<TabStripHit> {
-        if !self.header_bounds.contains(point) {
+        self.hit_test_clipped(point, self.header_bounds)
+    }
+
+    /// Clips the entire header and requires the original close center to remain visible.
+    #[must_use]
+    pub fn hit_test_clipped(&self, point: LogicalPoint, clip: LogicalRect) -> Option<TabStripHit> {
+        if !clip.contains(point) || !self.header_bounds.contains(point) {
             return None;
         }
         if let Some(action) = self
@@ -816,7 +974,9 @@ impl SolvedTabStrip {
             return Some(TabStripHit::OverflowMenu);
         }
         for tab in &self.tabs {
-            if tab.close_bounds().is_some_and(|r| r.contains(point)) {
+            if tab.close_slot().is_some_and(|slot| {
+                clip.contains(slot.center()) && slot.hit_bounds().is_some_and(|r| r.contains(point))
+            }) {
                 return Some(TabStripHit::TabClose(tab.key));
             }
             if tab.visible_bounds.contains(point) {
@@ -830,7 +990,13 @@ impl SolvedTabStrip {
     /// Use [`Self::drop_index_at`] when only the projected gap index is needed.
     #[must_use]
     pub fn drop_hit_at(&self, point: LogicalPoint) -> TabStripDropHit {
-        if !self.header_bounds.contains(point) {
+        self.classify_drop_clipped(point, self.header_bounds)
+    }
+
+    /// Applies the host clip to the header before excluding action and overflow bands.
+    #[must_use]
+    pub fn classify_drop_clipped(&self, point: LogicalPoint, clip: LogicalRect) -> TabStripDropHit {
+        if !clip.contains(point) || !self.header_bounds.contains(point) {
             return TabStripDropHit::Outside;
         }
         if !self.viewport.contains(point) {

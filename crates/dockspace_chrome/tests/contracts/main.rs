@@ -6,7 +6,9 @@ use dockspace::{
 use dockspace_chrome::*;
 
 mod popup;
+mod projection;
 mod strip;
+mod surface;
 
 fn members(count: u64) -> Vec<TabMemberInfo> {
     (1..=count)

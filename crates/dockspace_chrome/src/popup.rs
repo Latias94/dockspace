@@ -40,6 +40,18 @@ pub struct PopupPlacementRequest {
 }
 
 impl PopupPlacementRequest {
+    /// Replaces invalid dimensions with zero and enforces size minima.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.min_row_height = nonnegative_finite(self.min_row_height).max(1.0);
+        self.content_height = nonnegative_finite(self.content_height);
+        self.width = nonnegative_finite(self.width);
+        self.max_height = nonnegative_finite(self.max_height).max(self.min_row_height);
+        self.padding = nonnegative_finite(self.padding);
+        self.anchor_gap = nonnegative_finite(self.anchor_gap);
+        self
+    }
+
     /// Starts an LTR placement with the default tab-list width, padding and height limit.
     #[must_use]
     pub fn new(anchor: LogicalRect, popup_plane: LogicalRect, content_height: f64) -> Self {
@@ -77,21 +89,18 @@ pub fn solve_popup_placement(request: PopupPlacementRequest) -> SolvedPopupPlace
     let PopupPlacementRequest {
         anchor,
         popup_plane,
-        content_height,
+        content_height: content_h,
         width,
         max_height,
-        padding,
-        min_row_height,
+        padding: pad,
+        min_row_height: row_h,
         anchor_gap,
         direction,
         horizontal_align,
-    } = request;
-    let row_h = nonnegative_finite(min_row_height).max(1.0);
-    let pad = nonnegative_finite(padding);
-    let content_h = nonnegative_finite(content_height);
-    let popup_w = nonnegative_finite(width).min(popup_plane.width());
+    } = request.normalized();
+    let popup_w = width.min(popup_plane.width());
     let desired_h = (content_h + pad * 2.0)
-        .min(nonnegative_finite(max_height).max(row_h))
+        .min(max_height)
         .min(popup_plane.height());
 
     let preferred_x = match (direction, horizontal_align) {
@@ -110,7 +119,7 @@ pub fn solve_popup_placement(request: PopupPlacementRequest) -> SolvedPopupPlace
     // Preserve the requested gap when either side fits. Otherwise spend only
     // surplus space on the gap before resorting to scrolling or anchor overlap.
     let spare = (bottom - below_y).max(above_y - top) - desired_h;
-    let gap = nonnegative_finite(anchor_gap).min(spare.max(0.0));
+    let gap = anchor_gap.min(spare.max(0.0));
     let below_y = (below_y + gap).min(bottom);
     let above_y = (above_y - gap).max(top);
     let space_below = bottom - below_y;
@@ -182,6 +191,21 @@ pub struct PopupMenuConfig {
 }
 
 impl PopupMenuConfig {
+    /// Replaces invalid dimensions with zero and enforces size minima.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.row_height = nonnegative_finite(self.row_height).max(Self::MIN_ROW_HEIGHT);
+        self.width = nonnegative_finite(self.width);
+        self.max_height = nonnegative_finite(self.max_height).max(self.row_height);
+        self.padding = nonnegative_finite(self.padding);
+        self.anchor_gap = nonnegative_finite(self.anchor_gap);
+        self.row_horizontal_padding = nonnegative_finite(self.row_horizontal_padding);
+        self.leading_slot_spacing = nonnegative_finite(self.leading_slot_spacing);
+        self.status_slot_spacing = nonnegative_finite(self.status_slot_spacing);
+        self.trailing_inset = nonnegative_finite(self.trailing_inset);
+        self
+    }
+
     /// Minimum tab-list row height used by both the request and legacy solvers.
     pub const MIN_ROW_HEIGHT: f64 = 12.0;
 }
@@ -214,6 +238,17 @@ pub struct PopupRowMeasurement {
     pub trailing_extent: f64,
     /// Enables close hit-testing in the trailing slot.
     pub closable: bool,
+}
+
+impl PopupRowMeasurement {
+    /// Replaces invalid dimensions with zero and enforces size minima.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.leading_extent = nonnegative_finite(self.leading_extent);
+        self.status_extent = nonnegative_finite(self.status_extent);
+        self.trailing_extent = nonnegative_finite(self.trailing_extent);
+        self
+    }
 }
 
 /// Inputs for placing and measuring a tab-list popup.
@@ -278,10 +313,10 @@ impl<'a> PopupMenuRequest<'a> {
         self,
         mut measure: impl FnMut(&TabMemberInfo) -> PopupRowMeasurement,
     ) -> SolvedPopupMenu {
-        let config = self.config;
+        let config = self.config.normalized();
         let visible = self.members.iter().enumerate().filter(|(_, m)| m.visible);
         let count = visible.clone().count();
-        let row_height = nonnegative_finite(config.row_height).max(PopupMenuConfig::MIN_ROW_HEIGHT);
+        let row_height = config.row_height;
         let SolvedPopupPlacement {
             bounds,
             viewport,
@@ -304,7 +339,7 @@ impl<'a> PopupMenuRequest<'a> {
             let y = viewport.y() + row_index as f64 * row_height - scroll_offset;
             let bounds =
                 LogicalRect::new(viewport.x(), y, viewport.width(), row_height).unwrap_or(viewport);
-            let input = measure(member);
+            let input = measure(member).normalized();
             let pad = config.row_horizontal_padding;
             let spec = ContentSlotSpec::default()
                 .with_padding(pad, pad)

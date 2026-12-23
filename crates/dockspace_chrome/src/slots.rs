@@ -85,6 +85,20 @@ pub struct ContentSlotSpec {
 }
 
 impl ContentSlotSpec {
+    /// Replaces invalid dimensions with zero and enforces size minima.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.leading_padding = nonnegative_finite(self.leading_padding);
+        self.trailing_padding = nonnegative_finite(self.trailing_padding);
+        self.leading_extent = nonnegative_finite(self.leading_extent);
+        self.leading_spacing = nonnegative_finite(self.leading_spacing);
+        self.status_extent = nonnegative_finite(self.status_extent);
+        self.status_spacing = nonnegative_finite(self.status_spacing);
+        self.trailing_extent = nonnegative_finite(self.trailing_extent);
+        self.trailing_inset = nonnegative_finite(self.trailing_inset);
+        self
+    }
+
     /// Sets the two logical edge paddings.
     #[must_use]
     pub const fn with_padding(mut self, leading_padding: f64, trailing_padding: f64) -> Self {
@@ -127,14 +141,15 @@ pub fn solve_content_slots(
     direction: LayoutDirection,
     spec: ContentSlotSpec,
 ) -> SolvedContentSlots {
+    let spec = spec.normalized();
     let slot = |layout_bounds: LogicalRect| SolvedSlot {
         layout_bounds,
         visible_bounds: layout_bounds.intersect(clip_bounds),
     };
     let left = full_bounds.x();
     let right = full_bounds.max().x();
-    let extent = nonnegative_finite(spec.trailing_extent);
-    let inset = nonnegative_finite(spec.trailing_inset);
+    let extent = spec.trailing_extent;
+    let inset = spec.trailing_inset;
     let trailing = if extent > 0.0 {
         let x = match direction {
             LayoutDirection::Ltr => right - extent - inset,
@@ -150,8 +165,8 @@ pub fn solve_content_slots(
 
     // Keep the original tab arithmetic, including the collapse point at the leading pad.
     // A custom inset can exceed the padding, so also respect the actual button edge.
-    let before = nonnegative_finite(spec.leading_padding);
-    let after = nonnegative_finite(spec.trailing_padding);
+    let before = spec.leading_padding;
+    let after = spec.trailing_padding;
     let ltr = direction == LayoutDirection::Ltr;
     let (mut lo, mut hi) = if ltr {
         let start = (left + before).min(right);
@@ -164,11 +179,9 @@ pub fn solve_content_slots(
         (limit.min(start), start)
     };
     let mut take = |from_left: bool, width: f64, gap: f64| {
-        let width = nonnegative_finite(width);
         if width == 0.0 || lo >= hi {
             return None;
         }
-        let gap = nonnegative_finite(gap);
         let bounds = if from_left {
             let end = (lo + width).min(hi);
             let bounds = horizontal_slice(full_bounds, lo, end);
