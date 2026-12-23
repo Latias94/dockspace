@@ -12,7 +12,7 @@ impl DockWorkspace {
     #[cfg(any(feature = "test-support", feature = "native-multiview"))]
     pub(in crate::workspace) fn ghost_window_state(&self) -> Option<(AnyWindowHandle, bool, bool)> {
         self.surface_windows.values().find_map(|state| {
-            let config = state.ghost.as_ref()?.applied?;
+            let config = state.ghost.as_ref()?.coordinator.applied()?;
             let record = self.window_record(state.instance.surface())?;
             Some((record.handle, config.visible, config.passthrough))
         })
@@ -25,8 +25,7 @@ impl DockWorkspace {
     ) -> Option<ViewportPlacement> {
         self.surface_windows
             .get(&self.current_surface_instance(surface)?.surface())?
-            .placement
-            .last_write
+            .last_applied_placement
     }
 
     pub(crate) fn ghost_is_visible(&self, instance: SurfaceInstance, window: &Window) -> bool {
@@ -34,8 +33,7 @@ impl DockWorkspace {
             && self.surface_windows[&instance.surface()]
                 .ghost
                 .as_ref()
-                .and_then(|ghost| ghost.applied)
-                .is_some_and(|config| config.visible && config.passthrough)
+                .is_some_and(GhostWindow::is_visible_with_passthrough)
     }
 
     pub(crate) fn live_preview_ready(&self, ghost: SurfaceInstance, panel: EntityId) -> bool {
@@ -162,9 +160,7 @@ impl DockWorkspace {
             || self.dockspace.active_drag_source() != ghost.source
             || self.dockspace.item_location(item)?.surface != origin.surface()
             || self.panels.get(&item)?.view().entity_id() != panel
-            || !ghost
-                .applied
-                .is_some_and(|config| config.visible && config.passthrough)
+            || !ghost.is_visible_with_passthrough()
         {
             return None;
         }

@@ -21,12 +21,14 @@ use crate::panel::DockPanelHandle;
 use crate::workspace::TabPressPart;
 
 use super::{
-    DOCK_BACK_SVG, MeasuredTabSlot, ResolvedMetrics, TabBarRenderContext, TabBarTrailingSlot,
-    TabIndicatorPlacement, TabIndicatorScope, TabSlotRecorder, ghost_button_variant,
+    DOCK_BACK_SVG, MeasuredTabSlot, PIN_SVG, ResolvedMetrics, TabBarRenderContext,
+    TabBarTrailingSlot, TabIndicatorPlacement, TabIndicatorScope, TabSlotRecorder,
+    ghost_button_variant,
 };
 
 mod menu;
 use menu::TabActions;
+pub(super) use menu::WorkspaceMenuPolicy;
 
 const CHEVRONS_UP_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 6 3-3 3 3"/><path d="m5 10 3 3 3-3"/></svg>"#;
 
@@ -108,8 +110,6 @@ pub(super) fn render(
     let actions = TabActions {
         workspace: ctx.workspace.clone(),
         binding,
-        dock_back: ctx.can_dock_surface_back,
-        edge_mode: ctx.edge_mode,
         labels: skin.labels.clone(),
         button_variant: suffix_button_variant,
     };
@@ -120,7 +120,7 @@ pub(super) fn render(
         let keys: Vec<_> = tab_metas.iter().map(|meta| meta.0).collect();
         bar = bar.context_menu(move |tab_idx, menu, window, cx| {
             if let Some(&key) = keys.get(tab_idx) {
-                actions.menu(key, menu, window, cx)
+                actions.context_menu(key, menu, window, cx)
             } else {
                 menu
             }
@@ -131,6 +131,8 @@ pub(super) fn render(
         visible_members.iter().zip(&tab_metas)
     {
         let key = member.key;
+        let is_pinned = member.pinned;
+        let can_close = *can_close && !is_pinned;
         let is_selected = Some(key) == ctx.tabs.selected;
         let is_hovered = ctx.hovered_tab == Some(key);
         let is_being_dragged = matches!(
@@ -157,8 +159,15 @@ pub(super) fn render(
         let ws_hover = ctx.workspace.clone();
         let item_uid = (node_id.get() << 16) ^ (*model_ordinal as u64);
         let is_dirty = ctx.workspace.read(cx).tab_is_dirty(key, cx);
-        let show_dirty_dot = is_dirty && (!is_hovered || !*can_close);
-        let show_close_button = *can_close && !show_dirty_dot && (is_selected || is_hovered);
+        let show_dirty_dot = is_dirty && (!is_hovered || !can_close);
+        let show_close_button = can_close && !show_dirty_dot && (is_selected || is_hovered);
+        let tab_ink = if !is_selected {
+            colors.inactive_ink
+        } else if focused {
+            colors.active_ink
+        } else {
+            colors.unfocused_active_ink
+        };
         let dwell = ctx
             .hovered_tab_dwell
             .filter(|dwell| dwell.tab == key && !is_selected);
@@ -196,17 +205,23 @@ pub(super) fn render(
                     .id(("dockspace-tab-drag", item_uid))
                     .min_w_0()
                     .truncate()
-                    .text_color(if !is_selected {
-                        colors.inactive_ink
-                    } else if focused {
-                        colors.active_ink
-                    } else {
-                        colors.unfocused_active_ink
-                    })
+                    .text_color(tab_ink)
                     .test_support()
                     .child(title_el),
             )
-            .when(*can_close || is_dirty, |this| {
+            .when(is_pinned, |this| {
+                this.child(
+                    div()
+                        .id(("dockspace-tab-pinned", item_uid))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .test_support()
+                        .child(Icon::default().data(PIN_SVG).xsmall().text_color(tab_ink)),
+                )
+            })
+            .when(can_close || is_dirty, |this| {
                 let slot = div()
                     .w(px(18.0))
                     .h(px(18.0))
@@ -226,15 +241,8 @@ pub(super) fn render(
                     })
                     .when(show_close_button, |slot| {
                         let ws_press = ws_close.clone();
-                        let tab_fg = if !is_selected {
-                            colors.inactive_ink
-                        } else if focused {
-                            colors.active_ink
-                        } else {
-                            colors.unfocused_active_ink
-                        };
                         let close_variant =
-                            ghost_button_variant(tab_fg, tab_fg, tab_fg.opacity(0.16), cx);
+                            ghost_button_variant(tab_ink, tab_ink, tab_ink.opacity(0.16), cx);
                         slot.child(
                             Button::new(("dockspace-tab-close", item_uid))
                                 .custom(close_variant)
@@ -327,7 +335,7 @@ pub(super) fn render(
                     );
                 });
             })
-            .when(*can_close, |tab| {
+            .when(can_close, |tab| {
                 tab.on_mouse_down(MouseButton::Middle, move |event, window, cx| {
                     cx.stop_propagation();
                     ws_middle.update(cx, |ws, cx| {

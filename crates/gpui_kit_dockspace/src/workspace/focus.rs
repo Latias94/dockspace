@@ -124,6 +124,222 @@ impl DockWorkspace {
         .resolve(Some(node), command)
     }
 
+    fn resolve_navigation_intent(
+        &self,
+        surface: SurfaceId,
+        command: FocusCommand,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusIntent> {
+        FocusNavigator {
+            core: &self.dockspace,
+            layout: self.last_layout(surface)?,
+        }
+        .resolve(self.focused_node(surface, window, cx), command)
+    }
+
+    fn region_focus_handle(
+        &self,
+        surface: SurfaceId,
+        node: NodeId,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let layout = self.last_layout(surface)?;
+        let active_item = layout
+            .all_panes()
+            .find(|pane| pane.node == node || pane.tabs_node == Some(node))
+            .map(|pane| pane.item)
+            .or_else(|| self.dockspace.selected_tab(node).and_then(TabKey::item));
+        if let Some(item) = active_item {
+            if let Some(handle) = self
+                .panels
+                .get(&item)
+                .and_then(|panel| panel.focus_handle(cx))
+                .filter(|handle| handle.is_rendered(window))
+            {
+                return Some(handle);
+            }
+            if let Some(handle) = self
+                .focused_nodes
+                .get(&surface)
+                .and_then(|focus| focus.handles.get(&FocusOwner::Pane(item)))
+                .filter(|handle| handle.is_rendered(window))
+            {
+                return Some(handle.clone());
+            }
+        }
+        self.focused_nodes
+            .get(&surface)
+            .and_then(|focus| focus.handles.get(&FocusOwner::TabBar(node)))
+            .filter(|handle| handle.is_rendered(window))
+            .cloned()
+    }
+
+    fn apply_region_focus(
+        &mut self,
+        surface: SurfaceId,
+        command: FocusCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_bound_core(cx);
+        let Some(FocusIntent::FocusRegion {
+            node,
+            raise_floating,
+            ..
+        }) = self.resolve_navigation_intent(surface, command, window, cx)
+        else {
+            return false;
+        };
+        if let Some(floating) = raise_floating {
+            let _ = self.dockspace.bring_floating_to_front(surface, floating);
+        }
+        self.focused_nodes.entry(surface).or_default().node = Some(node);
+        let focus_target = self.region_focus_handle(surface, node, window, cx);
+        if !window.has_active_prompt() {
+            if let Some(target) = focus_target {
+                window.focus(&target, cx);
+            } else if let Some(scope) = self
+                .window_record(surface)
+                .and_then(|record| record.focus_scope.clone())
+                .filter(|scope| scope.is_rendered(window))
+            {
+                window.focus(&scope, cx);
+            } else if window.focused(cx).is_some_and(|focused| {
+                self.focused_nodes.get(&surface).is_some_and(|focus| {
+                    focus
+                        .handles
+                        .values()
+                        .any(|handle| handle.contains(&focused, window))
+                })
+            }) {
+                window.blur(cx);
+            }
+        }
+        self.sync_and_notify(cx);
+        true
+    }
+
+    fn apply_tab_focus_command(
+        &mut self,
+        surface: SurfaceId,
+        command: FocusCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_bound_core(cx);
+        let focused = self.focused_node(surface, window, cx);
+        let Some(last) = self.last_layout(surface) else {
+            return false;
+        };
+        let target_node = FocusNavigator {
+            core: &self.dockspace,
+            layout: last,
+        }
+        .target(focused);
+        let mut synced_layout;
+        let layout = if let Some(node) = target_node
+            && let Some(tabs) = last.tabs(node)
+            && let Some(live_selected) = self.dockspace.selected_tab(node)
+            && tabs.selected != Some(live_selected)
+        {
+            synced_layout = last.clone();
+            sync_layout_selected_tab(&mut synced_layout, node, live_selected);
+            &synced_layout
+        } else {
+            last
+        };
+        let Some(FocusIntent::Action(DockAction::SelectTab(node, key))) = FocusNavigator {
+            core: &self.dockspace,
+            layout,
+        }
+        .resolve(focused, command) else {
+            return false;
+        };
+        self.select_tab(node, key, window, cx).unwrap_or(false)
+    }
+
+    /// Cycles keyboard focus forward to the next top-level region on `surface` (`F6`).
+    pub fn focus_next_region(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_region_focus(surface, FocusCommand::FocusNextRegion, window, cx)
+    }
+
+    /// Cycles keyboard focus backward to the previous top-level region on `surface` (`Shift+F6`).
+    pub fn focus_prev_region(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_region_focus(surface, FocusCommand::FocusPrevRegion, window, cx)
+    }
+
+    /// Selects the visible tab physically to the left in the focused tab group on `surface`,
+    /// respecting [`dockspace::LayoutDirection::Rtl`].
+    pub fn focus_tab_left(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_tab_focus_command(surface, FocusCommand::FocusTabLeft, window, cx)
+    }
+
+    /// Selects the visible tab physically to the right in the focused tab group on `surface`,
+    /// respecting [`dockspace::LayoutDirection::Rtl`].
+    pub fn focus_tab_right(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_tab_focus_command(surface, FocusCommand::FocusTabRight, window, cx)
+    }
+
+    /// Selects the first visible tab in logical order in the focused tab group on `surface`.
+    pub fn focus_first_tab(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_tab_focus_command(surface, FocusCommand::FocusFirstTab, window, cx)
+    }
+
+    /// Selects the last visible tab in logical order in the focused tab group on `surface`.
+    pub fn focus_last_tab(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_tab_focus_command(surface, FocusCommand::FocusLastTab, window, cx)
+    }
+
+    /// Projects the most recently presented layout of `surface` into `out`, reusing its arena
+    /// capacity for zero-allocation steady-state updates.
+    ///
+    /// Returns `true` when `surface` has a current presented layout, or clears `out` and
+    /// returns `false` otherwise.
+    pub fn a11y_tree_into(
+        &self,
+        surface: SurfaceId,
+        out: &mut dockspace_chrome::a11y::A11yTree,
+    ) -> bool {
+        let Some(layout) = self.last_layout(surface) else {
+            out.clear();
+            return false;
+        };
+        out.project_into(&self.dockspace, layout, None);
+        true
+    }
+
     pub(crate) fn focus_pane(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
         let focus = self.focused_nodes.entry(surface).or_default();
         if focus.node == Some(node) {
@@ -241,6 +457,29 @@ impl DockWorkspace {
 
 pub(super) fn has_focus_area(rect: LogicalRect) -> bool {
     rect.width() > 0.5 && rect.height() > 0.5
+}
+
+fn sync_tree_selected_tab(tree: &mut dockspace::SolvedTree, node: NodeId, selected: TabKey) {
+    if let Some(tabs) = tree.tabs.iter_mut().find(|tabs| tabs.node == node) {
+        tabs.selected = Some(selected);
+        for member in &mut tabs.members {
+            member.selected = member.key == selected;
+        }
+    }
+}
+
+fn sync_layout_selected_tab(layout: &mut SurfaceLayout, node: NodeId, selected: TabKey) {
+    if let Some(main) = &mut layout.main {
+        sync_tree_selected_tab(main, node, selected);
+    }
+    for dock in &mut layout.edge_docks {
+        if let Some(tree) = &mut dock.tree {
+            sync_tree_selected_tab(tree, node, selected);
+        }
+    }
+    for frame in &mut layout.contained {
+        sync_tree_selected_tab(&mut frame.tree, node, selected);
+    }
 }
 
 fn focus_node_is_visible(layout: &SurfaceLayout, node: NodeId) -> bool {

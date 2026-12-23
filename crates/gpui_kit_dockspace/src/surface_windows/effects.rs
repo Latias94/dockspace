@@ -40,7 +40,7 @@ impl DockWorkspace {
                         .get_mut(&surface)
                         .expect("prepared window");
                     if let Some(placement) = placement {
-                        state.placement.request(placement, false);
+                        state.request_placement(placement, false);
                     }
                     state.title_changed |= state.title != title;
                     state.title = title;
@@ -68,13 +68,10 @@ impl DockWorkspace {
                         .get_mut(&surface)
                         .expect("prepared window");
                     state.title = title.or_else(|| Some(self.active_drag_title.to_string()));
+                    let mut coordinator = ProvisionalCoordinator::new(surface, bounds);
+                    coordinator.set_native_managed(true);
                     state.ghost = Some(GhostWindow {
-                        desired: GhostPlacement {
-                            bounds,
-                            visible: true,
-                            passthrough: false,
-                        },
-                        applied: None,
+                        coordinator,
                         #[cfg(feature = "native-multiview")]
                         native: dockspace_os::ProvisionalWindowState::default(),
                         source,
@@ -88,11 +85,9 @@ impl DockWorkspace {
                         continue;
                     };
                     if let Some(ghost) = &mut state.ghost {
-                        ghost.desired.bounds = bounds;
+                        let _ = ghost.coordinator.apply_effect(&effect);
                     } else {
-                        state
-                            .placement
-                            .request(desktop_viewport_placement(bounds), false);
+                        state.request_placement(desktop_viewport_placement(bounds), false);
                     }
                     state.instance
                 }
@@ -100,7 +95,7 @@ impl DockWorkspace {
                     let Some(state) = self.effect_state(surface) else {
                         continue;
                     };
-                    state.placement.request(placement, false);
+                    state.request_placement(placement, false);
                     state.instance
                 }
                 DockEffect::UpdateSurfaceTitle { surface, title } => {
@@ -111,24 +106,13 @@ impl DockWorkspace {
                     state.title_changed = true;
                     state.instance
                 }
-                DockEffect::SetSurfaceVisible { surface, visible } => {
+                DockEffect::SetSurfaceVisible { surface, .. }
+                | DockEffect::SetSurfacePassthrough { surface, .. } => {
                     let Some(state) = self.effect_state(surface) else {
                         continue;
                     };
                     if let Some(ghost) = &mut state.ghost {
-                        ghost.desired.visible = visible;
-                    }
-                    state.instance
-                }
-                DockEffect::SetSurfacePassthrough {
-                    surface,
-                    passthrough,
-                } => {
-                    let Some(state) = self.effect_state(surface) else {
-                        continue;
-                    };
-                    if let Some(ghost) = &mut state.ghost {
-                        ghost.desired.passthrough = passthrough;
+                        let _ = ghost.coordinator.apply_effect(&effect);
                     }
                     state.instance
                 }

@@ -32,11 +32,13 @@ impl DockspaceElement {
             let ctrl = modifiers.control && !modifiers.platform;
             let platform_close =
                 cfg!(target_os = "macos") && modifiers.platform && !modifiers.control && key == "w";
+            let region_shortcut =
+                key == "f6" && !modifiers.control && !modifiers.platform && !modifiers.alt;
+            let tab_shortcut =
+                (ctrl || platform_close) && !modifiers.alt && matches!(key, "tab" | "w");
             if phase != DispatchPhase::Bubble
-                || !(ctrl || platform_close)
-                || modifiers.alt
+                || !(region_shortcut || tab_shortcut)
                 || modifiers.function
-                || !matches!(key, "tab" | "w")
                 || ws_key.read(cx).has_active_gesture()
                 || window.has_active_prompt()
                 || window.context_stack().iter().any(|ctx| {
@@ -48,6 +50,13 @@ impl DockspaceElement {
                 return;
             }
             let handled = ws_key.update(cx, |ws, cx| match key {
+                "f6" => {
+                    if modifiers.shift {
+                        ws.focus_prev_region(surface, window, cx)
+                    } else {
+                        ws.focus_next_region(surface, window, cx)
+                    }
+                }
                 "tab" => {
                     ws.cycle_focused_tab(surface, if modifiers.shift { -1 } else { 1 }, window, cx)
                 }
