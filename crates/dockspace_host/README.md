@@ -1,5 +1,9 @@
 # `dockspace_host`
 
+[![Crates.io](https://img.shields.io/crates/v/dockspace_host.svg)](https://crates.io/crates/dockspace_host)
+[![docs.rs](https://docs.rs/dockspace_host/badge.svg)](https://docs.rs/dockspace_host)
+[![License](https://img.shields.io/crates/l/dockspace_host.svg)](#license)
+
 Toolkit-independent coordination for hosts that drive a `dockspace::Dockspace` (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024). The adapter owns windows, rendering, keyboard routing, panel permissions and scheduling. The controller owns the layout and close approvals.
 
 ```toml
@@ -54,3 +58,7 @@ assert!(host.is_current(&core) && wake.due(stamp, demand, Duration::from_millis(
 4. Use `PendingDropGuard` at release and verify against fresh destination measurements. Keep native slots invalid until remeasured after scrolling. A cross-viewport adapter must wait for destination modal arbitration before committing. Cancel a rejected release only if its drag is still current.
 5. Snapshot `TabCloseCandidates` before sequential requests. Deliver new close plans once, recheck permissions before each decision, and capture real child and provisional handles before the controller can commit. On `CancelAndWake`, cancel the platform close and schedule a wakeup. A deferred `Resume` requests primary close again after the callback returns.
 6. Keep one `PlacementSync` per window. Acknowledge successful writes and retry failures. For a live `PreviewMount`, omit the source and confirm its unmount before mounting the preview. Release the lease after the preview unmounts.
+
+## License
+
+Dual-licensed under MIT or Apache-2.0.

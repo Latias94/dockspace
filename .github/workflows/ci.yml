@@ -92,7 +92,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --no-deps --locked
-          cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host --all-features --locked
+          cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --locked
 
   gpui-adapter:
     name: gpui_dockspace (${{ matrix.os }})
@@ -129,6 +129,8 @@ jobs:
         run: cargo doc -p gpui_dockspace --features motion,serde,native-multiview --no-deps --locked
       - name: Clippy standalone gpui-demo workbench
         run: cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Run standalone gpui-demo tests
+        run: cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml --locked
 
   gpui-kit-adapter:
     name: gpui_kit_dockspace (${{ matrix.backend }}, ${{ matrix.os }})

@@ -1,6 +1,6 @@
 # Theming & Chrome Customization
 
-Dockspace `0.7` provides a layered, lossless, adapter-native theming and customization model across all three official desktop adapters (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`) while keeping `dockspace` core and `dockspace_chrome` completely free of UI colors and renderer types.
+Dockspace `0.11` provides a layered, lossless, adapter-native theming and customization model across all three official desktop adapters (`gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace`) while keeping `dockspace` core completely free of UI colors and renderer types (and providing optional renderer-agnostic color/seed helpers in `dockspace_chrome::{color, theme}` with zero GUI dependencies).
 
 ## Architecture Overview
 
@@ -158,7 +158,7 @@ Before layout solving, each adapter normalizes metrics into `ResolvedMetrics`:
 
 If you are building a custom adapter directly on `dockspace` + `dockspace_chrome` (for example a WGPU, Vello, or custom GPUI host):
 
-1. Keep `dockspace` and `dockspace_chrome` color-free; define your own thin `Palette -> Semantic Tokens -> Metrics/Labels -> Sparse Patch` layer in your adapter crate.
+1. Keep `dockspace` core color-free; reuse `dockspace_chrome::{color, theme}` (`Srgba8`, WCAG ink helpers, `TabIndicatorPlacement`/`TabIndicatorScope`/`TabShape`, numeric sanitizers, and `PaletteSeeds` -> `SemanticThemeTokens`) or define your own thin `Palette -> Semantic Tokens -> Metrics/Labels -> Sparse Patch` layer in your adapter crate.
 2. Separate `tabs.active_ink`, `tabs.unfocused_active_ink`, and `tabs.inactive_ink`, and separate `splitters.idle` from `tabs.bar_bg` and `surfaces.border` so inactive tabs and split dividers remain legible at low contrast.
 3. Gate focus accents (`active_indicator`, `focused_border`, `focus_ring`) on **both** logical container focus and OS window activation so multi-window setups never highlight two windows at once.
 4. Clip bare-pane backgrounds and focus borders to `pane.clip_bounds ∩ parent_clip` while placing them at `pane.layout_bounds` so `PaneOverflowPolicy::Clip` never paints decoration over adjacent containers.

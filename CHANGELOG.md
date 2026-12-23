@@ -1,6 +1,6 @@
 # Changelog
 
-This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.3.x` releases).
+This changelog covers the Dockspace workspace crates (`dockspace`, `dockspace_chrome`, `dockspace_host`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`, plus historical `0.1.x`–`0.3.x` releases).
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). During `0.x`, breaking changes may occur on minor versions.
 
@@ -41,7 +41,7 @@ Major lockstep **Host Coordination (`dockspace_host`), Zero-Allocation Solving, 
   - `press`, `chrome_input`, `a11y` (`feature = "chrome"`): `PressTracker`, `PressPolicy`, `SlopMetric`, `ChromeInputStateMachine`, `ChromeEvent`, `ChromeIntent<'a>` (with 128-round 0-allocation verification), and re-exported `dockspace_chrome::a11y`.
   - `gesture`, `drag`, `timing`, `placement` (`feature = "multiview"`), `windows`: `GestureCoordinator`, `GesturePhase`, `DragPillDescriptor` / `resolve_drag_pill` / `resolve_external_tab_slot`, `FrameDemand` / `FrameTimer` / `HoverRevealTimer` (`DEFAULT_HOVER_REVEAL_DELAY`), pure-math cross-monitor placement projection (`observe_native_placement`, `plan_native_placement_apply`, `match_display`, `project_placement_to_displays`, `resolve_native_placement`, `project_logical_pop_out`, `ZoomedScale`), enhanced `PlacementSync` (`seed_applied`, `request_minimized`, `bounds_changed_since_applied`, `clear_for_unplaced_surface`), `ProvisionalCoordinator`, `PreviewMount`, and `prune_node_map` / `prune_surface_map`.
 - **OS multiview hardening (`dockspace_os`)**:
-  - Added lock-free `MonitorCache` (250ms TTL, monotonic refresh sequences, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity vs geometry probing), ordered retryable `apply_provisional_delta` (passthrough & placement before first show), and X11 mutex poison recovery with monotonic `x11_connection_generation()` invalidation.
+  - Added TTL `MonitorCache` (250ms TTL, probes OS APIs outside the mutex, monotonic refresh sequences, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity vs geometry probing), ordered retryable `apply_provisional_delta` (passthrough & placement before first show), and X11 mutex poison recovery with monotonic `x11_connection_generation()` invalidation.
 - **Dependency upgrades**:
   - Upgraded `gpui_kit_dockspace` to `gpui-kit 1.1.0` (`gpui-base 1.1`, `gpui-component 1.1`, `gpui-kit-assets 1.1`, and `gpui-fast 0.1.24`), `thiserror` to `2.0.23`, and refreshed lockfiles to the latest MSRV-compatible transitive crates across all workspaces.
 - **Host Integration Guide & ADR-0011**:

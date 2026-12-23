@@ -41,7 +41,7 @@ By `v0.10.0`, `dockspace` and `dockspace_chrome` handled layout math and individ
 
 4. **Harden OS multiview probing and provisional lifecycle (`dockspace_os`).**
    - Recover poisoned X11 mutexes with monotonic `x11_connection_generation()` tracking and `InputShapes` invalidation.
-   - Add lock-free `MonitorCache` (250ms TTL, monotonic refresh sequence, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity and geometry probing and normalizing surface-local coordinates once), and ordered retryable `apply_provisional_delta` (applying passthrough and placement before first show).
+   - Add a TTL `MonitorCache` (250ms TTL, probing OS APIs outside the mutex, monotonic refresh sequence, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity and geometry probing and normalizing surface-local coordinates once), and ordered retryable `apply_provisional_delta` (applying passthrough and placement before first show).
 
 5. **Migrate all four adapters and decompose oversized modules.**
    - Migrate `gpui_dockspace`, `gpui_kit_dockspace` (both `gpui-pre` and `gpui-fast`), `egui_dockspace`, and `ratatui-demo` onto `dockspace_host` and the new `dockspace`/`dockspace_chrome`/`dockspace_os` primitives, eliminating duplicated state machines, `policy_mut()` workarounds, and every `>= 1,500` prod-LOC file across the repository (`element.rs`, `multiview_bridge.rs`, `workspace/gesture.rs`).

@@ -2,7 +2,7 @@
 
 `dockspace` core (`crates/dockspace`), `dockspace_chrome` (`crates/dockspace_chrome`), and `dockspace_host` (`crates/dockspace_host`) are 100% platform-independent (`#![forbid(unsafe_code)]`, zero GUI or OS dependencies) and build across Windows, macOS, Linux, and `wasm32-unknown-unknown`.
 
-For desktop multi-window live tear-off, `dockspace_os` (`crates/dockspace_os`) isolates minimal OS calls behind lifetime-bound `raw_window_handle::WindowHandle<'_>` APIs, along with lock-free `MonitorCache`, `DesktopSampler`, ordered retryable `apply_provisional_delta`, and X11 poison recovery with monotonic `x11_connection_generation()` tracking.
+For desktop multi-window live tear-off, `dockspace_os` (`crates/dockspace_os`) isolates minimal OS calls behind lifetime-bound `raw_window_handle::WindowHandle<'_>` APIs, along with a TTL `MonitorCache` (probing OS APIs outside the mutex), `DesktopSampler`, ordered retryable `apply_provisional_delta`, and X11 poison recovery with monotonic `x11_connection_generation()` tracking.
 
 ## OS capability matrix (`dockspace_os`)
 
@@ -10,7 +10,7 @@ For desktop multi-window live tear-off, `dockspace_os` (`crates/dockspace_os`) i
 | --- | --- | --- | --- | --- |
 | `desktop_cursor` | Yes (`GetCursorPos`) | Yes (`NSEvent::mouseLocation`) | Yes (`query_pointer`) | Fallback (`false`) |
 | `window_move` | Yes (`SetWindowPos`) | Yes (`NSWindow::setFrame_display` / `setFrameOrigin`) | Yes (`configure_window` + `.check()`) | Fallback (`false`) |
-| `passthrough` | Yes (`WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE`) | Yes (`setIgnoresMouseEvents`) | Yes (`XShape` >= 1.1 `SK::INPUT` probed live) | Fallback (`false`) |
+| `passthrough` | Yes (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE`) | Yes (`setIgnoresMouseEvents`) | Yes (`XShape` >= 1.1 `SK::INPUT` probed live) | Fallback (`false`) |
 | `z_order_hit_test` | Yes (`EnumWindows` + `DWMWA_CLOAKED` + `GetWindowRgn`/`PtInRegion`) | Yes (`windowNumberAtPoint:belowWindowWithWindowNumber:`) | Yes (`query_tree` + full `_NET_CLIENT_LIST_STACKING` frame resolution) | Fallback (`false`) |
 | `monitor_work_areas` | Yes (`EnumDisplayMonitors` + `GetDpiForMonitor`) | Yes (`NSScreen::screens`) | Yes (`RandR` outputs clipped by `_NET_WORKAREA`) | Fallback (`false`) |
 | `desktop_coordinates_are_logical` | `false` (physical pixels) | `true` (`AppKit` global top-left logical points) | `false` (physical pixels) | `false` |
@@ -21,7 +21,7 @@ When `dockspace_os::capabilities().supports_live_tear_off()` returns `false` (in
 
 - Full local docking (5-way local & 4-way outer `DropGuides`, splits, grids, junctions, nested layout tabs, collapsible edge docks, zoom).
 - Full contained floating windows (move, 8-way resize, Z-order, `Alt`-drag to redock).
-- Full programmatic OS Pop-Out and Dock-Back windows (`pop_out_tab`, `pop_out_floating`, `dock_surface_back`).
+- Full programmatic OS Pop-Out and Dock-Back windows (`pop_out` / `dock_surface_back_to_primary` in `gpui_dockspace`; `pop_out_tab` / `pop_out_floating` / `dock_surface_back` in `gpui_kit_dockspace`).
 
 Only live cross-desktop OS tear-off ghosting degrades cleanly to contained floating.
 

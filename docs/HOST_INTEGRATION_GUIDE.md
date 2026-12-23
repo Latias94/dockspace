@@ -73,12 +73,12 @@ struct SurfaceRuntime {
    ```rust,ignore
    // Static solve (or animated solve when feature = "motion" is enabled):
    // `solve_frame_*_into` borrows the solved `&SurfaceLayout` directly from `SolveBuffers`
-   // (use `solve_into(..., &mut layout)` when you own a separate `SurfaceLayout` buffer).
+   // (use `solve_into(..., &mut rt.solve_buffers)` when you only hold `&Dockspace`).
    #[cfg(feature = "motion")]
    let layout = {
        let motion = dockspace::MotionFrame {
            now,
-           settings: None,
+           settings: dockspace::MotionSettings::default(),
            preference: motion_preference, // MotionPreference::{Full, Reduced, Unknown}
        };
        core.solve_frame_animated_into(
@@ -127,7 +127,7 @@ struct SurfaceRuntime {
          demand = demand.merge(FrameDemand::scroll(now, step));
      }
      ```
-   - Notice that `demand.animate` and `demand.next_deadline` are independent: **dwell timers and auto-scroll wakes MUST still run even when motion is disabled or `os_reduce_motion == true`**.
+   - Notice that `demand.animate` and `demand.next_deadline` are independent: **dwell timers and auto-scroll wakes MUST still run even when motion is disabled or `MotionPreference::Reduced` is active**.
    - Guard scheduled timer callbacks with `FrameTimer::due(current_stamp, current_demand, now)` so replaced windows or cancelled deadlines silently drop.
 
 ---
@@ -180,7 +180,7 @@ Share tactile polish, theming, and accessibility math instead of re-deriving it 
 
 ### 4.4 Declarative Menus, Tab Pinning, Keyboard Navigation & Undo/Redo
 
-- **Declarative menu blueprints (`dockspace_host::menus`)**: implement `MenuHostPolicy` for panel permissions (`closable`, `floatable`, `zoomable`, `pop_out_leaves_open_item`) and call `build_menu(&core, layout, target, options, &policy)` to obtain ordered, non-empty `Vec<MenuSection>` (`Layout`, `Window`, `PanelCustom(item)` extension slot, `Close`, `TabList`). Handles `DisabledPolicy::{ShowDisabled, OmitDisabled}`, `DrawerMenuStyle::{ModeFirst, CollapseAndModeAfterZoom}`, `floating_includes_zoom`, RTL `SplitRight`/`CloseTabsToRight`, and `PinTab`/`UnpinTab` while keeping `CloseAllTabs` final for wrap-up keyboard navigation.
+- **Declarative menu blueprints (`dockspace_host::menus`)**: implement `MenuHostPolicy` for panel permissions (`can_close_scope`, `can_zoom`, `can_float`, `can_pop_out`, `can_dock_floating_back`, `can_dock_pop_out_back`, `has_panel_custom_actions`, using the standalone `pop_out_leaves_open_item` helper for pop-out safety) and call `build_menu(&core, layout, target, options, &policy)` to obtain ordered, non-empty `Vec<MenuSection>` (`Layout`, `Window`, `PanelCustom(item)` extension slot, `Close`, `TabList`). Handles `DisabledPolicy::{ShowDisabled, OmitDisabled}`, `DrawerMenuStyle::{ModeFirst, CollapseAndModeAfterZoom}`, `floating_includes_zoom`, RTL `SplitRight`/`CloseTabsToRight`, and `PinTab`/`UnpinTab` while keeping `CloseAllTabs` final for wrap-up keyboard navigation.
 - **First-class Tab Pinning (`dockspace`)**: `Dockspace::{pin_tab, unpin_tab, set_tab_pinned, is_tab_pinned, pinned_tab_count, can_pin_tab, can_unpin_tab}` maintains a contiguous leading pinned prefix (`children[..pinned_count]`, Schema v4 backward-compatible `pinned_count` emitting 0 extra bytes when unpinned). Pinned tabs reject interactive close (`can_close_tab`, `Ctrl+W`, middle-click, `TabCloseCandidates` batch closes) while still closing cleanly on app shutdown (`can_close_for_shutdown`) and `remove_item`, clamp drag gaps to pinned/unpinned zones, suppress dead close slots in `dockspace_chrome`, and invalidate `TabGapIdentity` on in-place pin changes.
 - **Keyboard tablist & region navigation (`dockspace_host::focus`)**: `FocusNavigator::resolve` supports RTL-aware `FocusTabLeft`/`FocusTabRight`/`FocusFirstTab`/`FocusLastTab` plus `F6`/`Shift+F6` landmark region cycling (`FocusNextRegion`/`FocusPrevRegion` over `Dockspace::focusable_regions_into`, skipping auto-collapsed and fully occluded layers and flagging `raise_floating` on background floats).
 - **Optional transactional Layout Undo/Redo (`dockspace::LayoutHistory`)**: bounded `VecDeque<DockLayout>` snapshot stack keyed by `(instance_id, durable_version)` with `PartialEq` deduplication. `apply_undo(&mut core)` / `apply_redo(&mut core)` integrate directly inside `SessionState::run_workspace_transition`, updating cursor and version stamp only after `reset_layout` succeeds so failed transitions leave history intact and post-edit `record(&core)` never wipes the redo stack.
@@ -194,7 +194,7 @@ Share tactile polish, theming, and accessibility math instead of re-deriving it 
 A `Dockspace` controller can be replaced, reset, or reloaded while async close dialogs, context menus, or OS window opens are in flight.
 
 1. Check `session.is_current(&core)` at every host entry point (`O(1)` comparison of `(instance_id(), reset_generation())`).
-2. For `load_document`, `reset_layout`, or any atomic workspace transition, wrap the mutation in `SessionState::run_workspace_transition(&mut core, &mut close, &slots, delivered_pop_outs, |core| { ... })`:
+2. For `load_document`, `reset_layout`, or any atomic workspace transition, wrap the mutation in `session.run_workspace_transition(&mut core, &mut close, &slots, delivered_pop_outs, |core| { ... })`:
    - Stages the mutation inside `Dockspace::try_transaction_with_error` — on error, core state, pending close approvals, and `HostSession` are completely untouched.
    - On success, cancels outgoing primary close batches and active gestures, advances `HostSession`, and returns a `ReconcilePlan` (`retire`, `rebind`, `open`).
 3. Apply `ReconcilePlan` strictly in order:
@@ -246,8 +246,8 @@ Configure one `CloseCoordinator::new(PopOutCloseBehavior, CloseConflictPolicy, E
 ### 6.1 Placement Projection, Sync & Provisional Coordination (`dockspace_host::{placement, windows}`)
 
 Enable `dockspace_host`'s optional `multiview` feature (zero extra crate deps, `wasm32`-clean) to reuse pure-math cross-monitor placement and provisional ghost orchestration:
-- **Native snapshot & apply planning**: `observe_native_placement(snapshot, backing_scale)` normalizes `scale_factor` (`<= 0.0` or non-finite -> `1.0`, else `.max(0.25)`), preserves normal bounds across `Maximized`/`Minimized`, and maps `Logical`/`Physical`; `plan_native_placement_apply(...)` plans the exact `Normal -> move_window -> Maximized/Minimized` sequence.
-- **Monitor & toolkit display projection**: `MonitorWorkArea::select_for_rect` (half-open seam ownership + primary tie-break), `match_display` (ID + scaled L1 match), `project_placement_to_displays` (empty-monitor fallback + macOS screen-local origin subtraction), `resolve_native_placement`, `project_logical_pop_out`, and `ZoomedScale` (zoom-independent desktop unit scaling for zoomable UIs like `egui`).
+- **Native snapshot & apply planning**: `observe_native_placement(snapshot, backing_scale)` normalizes `scale_factor` (`<= 0.0` or non-finite -> `1.0`, else `.max(0.25)`), preserves normal bounds across `Maximized`/`Minimized`, and maps `Logical`/`Physical`; `plan_native_placement_apply(...)` plans the exact `Normal -> move_window -> Maximized` sequence (minimized state is never persisted).
+- **Monitor & toolkit display projection**: `MonitorWorkArea::select_for_rect` (half-open seam ownership + primary tie-break), `match_display` (scaled logical bounds L1 match with unscaled-origin fallback and primary/work-area tie-breaks), `project_placement_to_displays` (empty-monitor fallback + macOS screen-local origin subtraction), `resolve_native_placement`, `project_logical_pop_out`, and `ZoomedScale` (zoom-independent desktop unit scaling for zoomable UIs like `egui`).
 - **Placement sync (`PlacementSync`)**: keep one `PlacementSync` per persistent window; supports `request`, `request_minimized` (presentation-only), `seed_applied`, `bounds_changed_since_applied`, `clear_for_unplaced_surface(suppressed_baseline)`, `pending`, `acknowledge`, and `observe` (suppresses observations while a write is pending, never persists iconic coordinates, and preserves normal bounds when `Maximized`).
 - **Provisional ghost coordination (`ProvisionalCoordinator`)**: tracks desired vs applied `(bounds, visible, passthrough)` from `DockEffect::{MoveSurface, SetSurfaceVisible, SetSurfacePassthrough}`, enforces passthrough-gated visibility when configured, tracks `native_managed` geometry ownership, and returns `ProvisionalTransition::{Steady, Retry, FailClosed, ReleasePreviewIfHidden}` for clean teardown with `PreviewMount`.
 
@@ -283,7 +283,7 @@ Every production adapter should prove these 14 invariants with real toolkit even
 9. **Atomic close & recovery**: primary shutdown honors `PopOutCloseBehavior`, cancels/retries cleanly on veto or pending confirmation, redirects dialogs after dock-back, and recovers panels back to the primary surface on OS window creation failure or unexpected forced window destruction (unless `ShutdownMode::Accepted`).
 10. **Placement safety**: off-screen saved `ViewportPlacement`s clamp into active monitor work areas, minimized windows never persist iconic coordinates, and `Maximized` windows retain their last normal bounds.
 11. **Exclusive preview integrity**: a live panel entity is never mounted in both its source pane and a provisional ghost window simultaneously.
-12. **Motion & dwell independence**: `os_reduce_motion` disables animations everywhere via `effective_motion_enabled`, yet hover-tab dwell timers, auto-scroll wakes, and `HoverRevealTimer` continue operating deterministically; animations settle in bounded frames (zero infinite repaint loops).
+12. **Motion & dwell independence**: `MotionPreference::Reduced` disables animations everywhere via `effective_motion_enabled`, yet hover-tab dwell timers, auto-scroll wakes, and `HoverRevealTimer` continue operating deterministically; animations settle in bounded frames (zero infinite repaint loops).
 13. **RTL & fractional-DPI fidelity**: `LayoutDirection::Rtl` mirrors tab strips, edge strips, popups, headers, and floating/provisional previews; hit targets and radii remain finite, non-overlapping, and legible at 125%/150%/200% DPI and narrow widths.
 14. **Zero-allocation hot path**: warmed frame solves, active drag/resize updates, animated frames, close preflight (`can_close_item` / `can_close_scope` / `can_close_tab`), and `ChromeInputStateMachine` dispatch allocate zero heap bytes.
 

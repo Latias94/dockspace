@@ -16,7 +16,7 @@ dockspace_os = "0.11"
 ## Safety & Design
 
 - **Sound lifetime boundary**: all window queries and mutations take a borrowed `WindowHandle<'_>` obtained on demand from a live `HasWindowHandle` owner rather than cached raw pointers; `AppKit` entry points verify `MainThreadMarker`.
-- **Hardened multiview helpers**: lock-free `MonitorCache` (250ms TTL, never caches empty off-thread AppKit samples), `DesktopSampler` (separating identity and geometry probing), ordered retryable `apply_provisional_delta` (passthrough and placement before first show), and X11 mutex poison recovery with monotonic `x11_connection_generation()` invalidation.
+- **Hardened multiview helpers**: TTL `MonitorCache` (250ms TTL, probes OS outside the mutex, never caches empty off-thread AppKit samples), `DesktopSampler` (separating identity and geometry probing), ordered retryable `apply_provisional_delta` (passthrough and placement before first show), and X11 mutex poison recovery with monotonic `x11_connection_generation()` invalidation.
 - **Isolated FFI leaf**: keeps `dockspace`, `dockspace_chrome`, `dockspace_host`, `gpui_dockspace`, `gpui_kit_dockspace`, and `egui_dockspace` 100% `#![forbid(unsafe_code)]` while justifying every `unsafe` block internally with `// SAFETY:` comments.
 
 ## Supported Platforms

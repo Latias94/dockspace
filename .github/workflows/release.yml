@@ -141,6 +141,9 @@ jobs:
       - name: Obtain a short-lived registry token
         id: auth
         uses: rust-lang/crates-io-auth-action@v1.0.6
+      # Note: OIDC Trusted Publishing requires every crate listed below to already exist on
+      # crates.io with a matching Trusted Publishing rule (bootstrap newly added crates like
+      # `dockspace_host` first before dispatching with `publish: true`; see docs/MAINTAINING.md).
       - name: Publish the six root workspace crates in dependency order
         run: >-
           cargo publish --locked
