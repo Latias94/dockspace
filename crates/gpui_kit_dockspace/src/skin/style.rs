@@ -877,6 +877,14 @@ impl ResolvedMetrics {
             style,
         }
     }
+    pub(super) fn floating_radius(&self, bounds: dockspace::LogicalRect) -> Pixels {
+        Self::radius_for(
+            self.metrics.floating_radius,
+            px(bounds.width() as f32),
+            px(bounds.height() as f32),
+        )
+    }
+
     pub(crate) fn radius_for(radius: Option<f32>, width: Pixels, height: Pixels) -> Pixels {
         px(radius.unwrap_or_default()).min(width.min(height).max(px(0.0)) * 0.5)
     }

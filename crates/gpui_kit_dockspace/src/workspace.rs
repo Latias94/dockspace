@@ -730,8 +730,10 @@ impl DockWorkspace {
     fn begin_host_session(&mut self, cx: &mut Context<Self>) {
         self.primary = self.dockspace.primary_surface();
         self.host_session.advance();
-        self.bound_core = CoreBinding::capture(&self.dockspace);
+        // Settle requests owned by a returning controller before rebinding its windows.
+        self.close.cancel_detached_for(&mut self.dockspace);
         self.cancel_primary_close();
+        self.bound_core = CoreBinding::capture(&self.dockspace);
         self.reset_interaction_state();
         self.sync_gesture_capture(cx);
         self.rebind_surface_windows(cx);

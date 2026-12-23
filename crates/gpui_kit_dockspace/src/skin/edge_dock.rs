@@ -72,8 +72,7 @@ pub(super) fn mode_pill(
         .unwrap_or(dock.mode);
     let ink = skin.theme.drawers.strip_ink;
     let variant = ghost_button_variant(ink, ink, ink.opacity(0.12), cx);
-    div()
-        .size_full()
+    mode_pill_frame(dock.open, skin.shadows)
         .occlude()
         .flex()
         .items_center()
@@ -82,7 +81,6 @@ pub(super) fn mode_pill(
         .bg(skin.theme.drawers.mode_pill_bg)
         .border_1()
         .border_color(skin.theme.drawers.mode_pill_border)
-        .when(skin.shadows, Styled::shadow_sm)
         .child(mode_button(
             &skin.labels,
             workspace,
@@ -93,6 +91,22 @@ pub(super) fn mode_pill(
         ))
         .into_any_element()
 }
+
+fn mode_pill_frame(open: bool, shadows: bool) -> gpui::Div {
+    // Only open drawers inset the switch far enough to paint outside its bounds.
+    div().size_full().when(open && shadows, Styled::shadow_sm)
+}
+
+static TABULAR_FIGURES: std::sync::LazyLock<gpui::FontFeatures> = std::sync::LazyLock::new(|| {
+    #[cfg(feature = "gpui-pre")]
+    {
+        gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+    }
+    #[cfg(feature = "gpui-fast")]
+    {
+        gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])
+    }
+});
 
 pub(super) fn render_strip(
     skin: &ResolvedMetrics,
@@ -219,6 +233,8 @@ pub(super) fn render_strip(
                     rail.child(
                         div()
                             .id(("dockspace-edge-strip-badge", side as u64))
+                            .flex_shrink_0()
+                            .font_features(TABULAR_FIGURES.clone())
                             .min_w(px(16.0))
                             .h(px(17.0))
                             .flex()
@@ -462,4 +478,40 @@ pub(super) fn render_missing_panel(skin: &ResolvedMetrics, item: ItemId) -> AnyE
             item.get()
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::Styled as _;
+
+    #[test]
+    fn only_inset_mode_pills_cast_a_shadow() {
+        assert!(
+            super::mode_pill_frame(false, true)
+                .style()
+                .box_shadow
+                .is_none()
+        );
+        assert!(
+            super::mode_pill_frame(true, false)
+                .style()
+                .box_shadow
+                .is_none()
+        );
+        assert!(
+            super::mode_pill_frame(true, true)
+                .style()
+                .box_shadow
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rail_counts_enable_tabular_figures() {
+        let features = super::TABULAR_FIGURES.tag_value_list();
+        assert_eq!(features.len(), 1);
+        let tag: &str = features[0].0.as_ref();
+        assert_eq!(tag, "tnum");
+        assert_eq!(features[0].1, 1);
+    }
 }

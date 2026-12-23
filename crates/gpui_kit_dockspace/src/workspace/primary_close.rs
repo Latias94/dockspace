@@ -31,7 +31,9 @@ impl DockWorkspace {
         if self.register_from_window(instance, window).is_none() {
             return false;
         }
-        if self.cancel_stale_primary_close() {
+        let allowed = self.primary_allowed(cx);
+        if self.close.prune(&mut self.dockspace, allowed) {
+            self.primary_close = None;
             self.sync_and_notify(cx);
         }
         if self.primary_close.is_some() {
@@ -52,7 +54,6 @@ impl DockWorkspace {
             return false;
         }
 
-        let allowed = self.primary_allowed(cx);
         let context = CloseContext::<()> {
             allowed,
             children: Vec::new(),
@@ -170,7 +171,9 @@ impl DockWorkspace {
                 return;
             }
             match decision {
-                Some(CloseDecision::Approve) => approved.push(approval.token),
+                Some(CloseDecision::Approve) => {
+                    approved.push((approval.token, CloseDecision::Approve));
+                }
                 Some(CloseDecision::Veto) => {
                     workspace.update(cx, |ws, cx| {
                         ws.resolve_close(approval.token, CloseDecision::Veto, cx);
@@ -210,14 +213,19 @@ impl DockWorkspace {
     fn resolve_close_approvals(
         &mut self,
         scope: CloseScope,
-        tokens: Vec<CloseToken>,
+        mut approvals: Vec<(CloseToken, CloseDecision)>,
         cx: &mut Context<Self>,
     ) {
         let allowed = self.approval_allowed(scope, cx);
-        for token in tokens {
-            if self.is_close_token_pending(token) {
-                self.resolve_checked(token, CloseDecision::Approve, allowed, cx);
+        if self.primary_close.is_some() {
+            for (token, decision) in approvals {
+                self.resolve_checked(token, decision, allowed, cx);
             }
+        } else {
+            // Earlier hooks can resolve tokens reentrantly before this plan is delivered.
+            approvals.retain(|&(token, _)| self.is_close_token_pending(token));
+            self.close
+                .resolve_batch(&mut self.dockspace, &approvals, allowed);
         }
         self.sync_and_notify(cx);
     }

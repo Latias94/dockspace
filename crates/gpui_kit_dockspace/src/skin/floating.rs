@@ -30,12 +30,7 @@ pub(super) fn render_frame(
     content: AnyElement,
 ) -> AnyElement {
     let theme = skin.theme.floating;
-    let bounds = ctx.floating.outer_bounds;
-    let radius = ResolvedMetrics::radius_for(
-        skin.metrics.floating_radius,
-        px(bounds.width() as f32),
-        px(bounds.height() as f32),
-    );
+    let radius = skin.floating_radius(ctx.floating.outer_bounds);
     div()
         .size_full()
         .relative()
@@ -212,6 +207,9 @@ pub(super) fn render_title_bar(
     }
     h_flex()
         .id(("dockspace-float-title", fl_id.get()))
+        .rounded_t(
+            (skin.floating_radius(ctx.floating.outer_bounds) - ctx.border_width).max(px(0.0)),
+        )
         .size_full()
         .when(rtl, Styled::flex_row_reverse)
         .items_center()
