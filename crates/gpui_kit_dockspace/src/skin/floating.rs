@@ -3,6 +3,7 @@
 use dockspace::{
     FloatingId, FloatingTitleTarget, LayoutDirection, RootId, SurfaceId, TabKey, ZoomTarget,
 };
+use dockspace_chrome::concentric_inner_radius;
 use gpui::{
     AnyElement, App, CursorStyle, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
@@ -207,9 +208,11 @@ pub(super) fn render_title_bar(
     }
     h_flex()
         .id(("dockspace-float-title", fl_id.get()))
-        .rounded_t(
-            (skin.floating_radius(ctx.floating.outer_bounds) - ctx.border_width).max(px(0.0)),
-        )
+        .rounded_t(px(concentric_inner_radius(
+            f64::from(skin.floating_radius(ctx.floating.outer_bounds)),
+            f64::from(ctx.border_width),
+            ctx.floating.outer_bounds,
+        ) as f32))
         .size_full()
         .when(rtl, Styled::flex_row_reverse)
         .items_center()

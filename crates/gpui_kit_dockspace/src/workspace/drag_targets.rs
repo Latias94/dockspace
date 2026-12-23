@@ -5,10 +5,12 @@ use std::time::Duration;
 use dockspace::{
     DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragUpdate,
     ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope, LogicalPoint,
-    SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
+    SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey, TitleSource,
 };
 use dockspace_host::{
+    drag::{DragPillDescriptor, resolve_drag_pill, resolve_external_tab_slot},
     drop_guard::{DropFrame, PendingDropGuard},
+    gesture::GesturePhase,
     timing::FrameDemand,
 };
 use gpui::{App, Bounds, Context, Modifiers, Pixels, Point, SharedString, Window, point, px};
@@ -37,6 +39,10 @@ impl DockWorkspace {
         let instance = self
             .current_surface_instance(surface)
             .ok_or(DockError::UnknownSurface(surface))?;
+        if self.gestures.phase(&self.dockspace) != GesturePhase::ExternalDrag {
+            self.clear_gesture_state();
+            self.gestures.begin_external_drag(&mut self.dockspace);
+        }
         let pointer = ExternalDragPointer {
             instance,
             position: window_pos,
@@ -147,6 +153,7 @@ impl DockWorkspace {
             Some((pointer, handle, sample, preview))
         });
         let target = self.dockspace.clear_external_drag();
+        self.gestures.end_external_drag(&mut self.dockspace);
         self.sync_and_notify(cx);
         if !commit {
             return target;
@@ -218,6 +225,80 @@ impl DockWorkspace {
         ))
     }
 
+    // A custom header may supply a more accurate gap than the estimated caret.
+    // Never override measured slots, occluding controls, or a pending resample.
+    fn external_tab_slot_at(
+        &self,
+        pointer: ExternalDragPointer,
+        local: LogicalPoint,
+    ) -> TabSlotHit {
+        let surface = pointer.instance.surface();
+        let hit = self.tab_slot_at(surface, local, None);
+        if matches!(hit, TabSlotHit::NeedsResample) {
+            return TabSlotHit::NeedsResample;
+        }
+        let header_hit_blocked = matches!(hit, TabSlotHit::Blocked);
+        let (measured, estimated) = match hit {
+            TabSlotHit::Gap(gap) => {
+                let is_estimated = self
+                    .measured_tab_bar(surface, gap.tabs_node)
+                    .is_some_and(super::MeasuredTabBar::is_estimated);
+                if is_estimated {
+                    (None, Some(gap))
+                } else {
+                    (Some(gap), None)
+                }
+            }
+            TabSlotHit::Outside | TabSlotHit::Blocked | TabSlotHit::NeedsResample => (None, None),
+        };
+        let validated_host = pointer.tab_slot.filter(|slot| {
+            slot.surface == surface
+                && match (estimated, self.measured_tab_bar(surface, slot.tabs_node)) {
+                    (Some(gap), Some(_)) => gap.tabs_node == slot.tabs_node,
+                    (None, None) => true,
+                    _ => false,
+                }
+                && self.last_layout(surface).is_some_and(|layout| {
+                    layout.tabs(slot.tabs_node).is_some_and(|tabs| {
+                        slot.index <= tabs.members.len()
+                            && layout
+                                .owner_for_root(tabs.root)
+                                .is_some_and(|owner| layout.topmost_hit_owner(local) == Some(owner))
+                            && layout
+                                .visible_header_bounds(tabs.node)
+                                .is_some_and(|header| header.contains(local))
+                    })
+                })
+        });
+        let fallback = validated_host.or(estimated);
+        match resolve_external_tab_slot(measured, fallback, header_hit_blocked) {
+            Some(slot) => TabSlotHit::Gap(slot),
+            None if header_hit_blocked => TabSlotHit::Blocked,
+            None => TabSlotHit::Outside,
+        }
+    }
+
+    pub(crate) fn active_drag_pill(&self) -> Option<DragPillDescriptor<'_>> {
+        let source = self.dockspace.active_drag_source()?;
+        let mut status = self.active_drag_status.clone()?;
+        if let Some(live_hover) = self.dockspace.active_drag_hover_state()
+            && live_hover != status.hover_state
+        {
+            status.hover_state = live_hover;
+            if live_hover != DragHoverState::Target {
+                status.target = None;
+            }
+        }
+        Some(resolve_drag_pill(
+            &self.dockspace,
+            &status,
+            source,
+            self.active_drag_modifiers,
+            self.docking_with_shift,
+            self.supports_live_tear_off(),
+        ))
+    }
+
     pub(crate) fn overlay_context<'a>(
         &self,
         surface: SurfaceId,
@@ -249,19 +330,30 @@ impl DockWorkspace {
             .and_then(|(target, point)| (target == surface).then_some(point));
         let source = self.dockspace.active_drag_source();
         let title = if self.active_drag_title.is_empty() {
-            match source {
-                Some(DragSource::Tab {
-                    key: TabKey::Item(item_id),
-                    ..
-                }) => self
-                    .panels
-                    .get(&item_id)
-                    .map_or_else(SharedString::default, |p| {
-                        self.detached_panel_title(item_id)
-                            .unwrap_or_else(|| p.title_text(cx))
-                    }),
-                Some(DragSource::Floating(fl_id)) => self.title_for_floating(fl_id, cx),
+            let pill_title = self
+                .active_drag_pill()
+                .and_then(|pill| pill.title)
+                .or_else(|| source.and_then(|source| self.dockspace.drag_title_source(source)));
+            let resolved = match pill_title {
+                Some(TitleSource::Explicit(text)) if !text.is_empty() => {
+                    SharedString::from(text.to_owned())
+                }
+                Some(TitleSource::Item(item_id)) => {
+                    self.panels
+                        .get(&item_id)
+                        .map_or_else(SharedString::default, |p| {
+                            self.detached_panel_title(item_id)
+                                .unwrap_or_else(|| p.title_text(cx))
+                        })
+                }
                 _ => SharedString::default(),
+            };
+            if resolved.is_empty()
+                && let Some(DragSource::Floating(fl_id)) = source
+            {
+                self.title_for_floating(fl_id, cx)
+            } else {
+                resolved
             }
         } else {
             self.active_drag_title.clone()
@@ -343,6 +435,7 @@ impl DockWorkspace {
             detached: self.live_preview_mount.as_ref(),
         };
         let result = self.dockspace.update_drag(&update, &metrics);
+        self.active_drag_status = result.as_ref().ok().cloned();
         // This verdict belongs to the frame under the pointer. Once the scroll
         // handle moves, the strip blocks subsequent hits until native prepaint.
         self.scroll_demand = FrameDemand::default();
@@ -465,7 +558,7 @@ impl DockWorkspace {
         if self.hover_timer.as_ref().map(|(deadline, _)| *deadline) == deadline {
             return;
         }
-        let session = self.host_session;
+        let session = self.current_session();
         self.hover_timer = deadline.map(|deadline| {
             let timer = cx
                 .background_executor()
@@ -473,7 +566,7 @@ impl DockWorkspace {
             let task = cx.spawn(async move |ws, cx| {
                 timer.await;
                 let _ = ws.update(cx, |ws, cx| {
-                    if ws.host_session != session || !ws.core_is_current() {
+                    if ws.current_session() != session || !ws.core_is_current() {
                         return;
                     }
                     ws.hover_timer = None;

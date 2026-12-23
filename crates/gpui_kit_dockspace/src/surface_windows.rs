@@ -29,8 +29,8 @@ use crate::panel::DockPanelHandle;
 use crate::view::{DockSurfaceView, ProvisionalDragView};
 
 use dockspace_host::session::{
-    ExistingWindowSlot, ReconcilePlan, RetireReason, SessionStamp, ShutdownMode,
-    SurfaceInstance as HostInstance, WindowSlotState, retain_focus_effects,
+    ExistingWindowSlot, ReconcilePlan, SessionStamp, ShutdownMode, SurfaceInstance as HostInstance,
+    WindowSlotState, retain_focus_effects,
 };
 use dockspace_host::windows::{CustomPreviewPolicy, PlacementSync, PlacementWrite, PreviewMount};
 
@@ -283,7 +283,7 @@ impl DockWorkspace {
         let instance = SurfaceInstance {
             stamp: SessionStamp {
                 instance: HostInstance(surface, self.next_surface_instance),
-                session: self.host_session,
+                session: self.current_session(),
             },
         };
         self.next_surface_instance += 1;
@@ -320,7 +320,7 @@ impl DockWorkspace {
     }
 
     fn session_matches(&self, instance: SurfaceInstance) -> bool {
-        instance.stamp.session == self.host_session && self.core_is_current()
+        instance.stamp.session == self.current_session() && self.core_is_current()
     }
 
     // Only the mounted view can adopt a new binding, and only for its own physical window.
@@ -331,36 +331,33 @@ impl DockWorkspace {
             .find(|instance| instance.stamp.instance.1 == previous.stamp.instance.1)
     }
 
-    pub(super) fn rebind_surface_windows(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn existing_window_slots(&self) -> Vec<ExistingWindowSlot<Option<AnyWindowHandle>>> {
+        self.surface_windows
+            .values()
+            .map(|state| ExistingWindowSlot {
+                instance: state.instance.stamp.instance,
+                kind: state.kind,
+                state: if state.closing {
+                    WindowSlotState::Closing
+                } else if state.pending.is_some() || state.record.is_none() {
+                    WindowSlotState::Opening
+                } else {
+                    WindowSlotState::Ready
+                },
+                handle: state.record.as_ref().map(|r| r.handle),
+            })
+            .collect()
+    }
+
+    pub(super) fn apply_reconcile_plan(
+        &mut self,
+        plan: ReconcilePlan<Option<AnyWindowHandle>>,
+        cx: &mut Context<Self>,
+    ) {
         // Rebuild from the final durable snapshot. Queued effects can describe a ghost or
         // an intermediate layout whose IDs have already been recycled.
         let mut requests = self.dockspace.drain_effects();
         retain_focus_effects(&self.dockspace, &mut requests);
-        let mut plan = ReconcilePlan::diff(
-            &self.dockspace,
-            self.surface_windows
-                .values()
-                .map(|state| ExistingWindowSlot {
-                    instance: state.instance.stamp.instance,
-                    kind: state.kind,
-                    state: if state.closing {
-                        WindowSlotState::Closing
-                    } else if state.pending.is_some() || state.record.is_none() {
-                        WindowSlotState::Opening
-                    } else {
-                        WindowSlotState::Ready
-                    },
-                    handle: state.record.as_ref().map(|r| r.handle),
-                }),
-        );
-        if self.close.retiring_children() {
-            plan.retire.extend(
-                plan.rebind
-                    .drain(..)
-                    .map(|slot| (slot, RetireReason::Shutdown)),
-            );
-            plan.open.clear();
-        }
         for (slot, _) in plan.retire {
             if let Some(state) = self.surface_windows.remove(&slot.instance.0)
                 && let Some(handle) = slot.handle
@@ -369,6 +366,7 @@ impl DockWorkspace {
             }
         }
         // Only the host main window and ready pop-outs survived the diff.
+        let session = self.current_session();
         for (surface, mut state) in std::mem::take(&mut self.surface_windows) {
             let surface = if state.kind == SurfaceKind::Main {
                 self.dockspace.primary_surface()
@@ -376,7 +374,7 @@ impl DockWorkspace {
                 surface
             };
             state.instance.stamp.instance.0 = surface;
-            state.instance.stamp.session = self.host_session;
+            state.instance.stamp.session = session;
             state.activate = false;
             state.focus_item = None;
             if state.kind == SurfaceKind::PopOut {
@@ -654,12 +652,8 @@ impl DockWorkspace {
         self.surface_geometries.remove(&surface);
         self.measured_tab_bars.remove(&surface);
         self.focused_nodes.remove(&surface);
-        if self
-            .resize_hover
-            .as_ref()
-            .is_some_and(|hover| hover.instance == instance)
-        {
-            self.resize_hover = None;
+        if self.resize_hover.hovered_instance() == Some(instance) {
+            self.resize_hover.reset();
         }
     }
 

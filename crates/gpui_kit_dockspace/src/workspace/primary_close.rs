@@ -91,7 +91,7 @@ impl DockWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let session = self.host_session;
+        let session = self.current_session();
         let origin = self.instance_for_window(window.window_handle().window_id());
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
@@ -99,7 +99,7 @@ impl DockWorkspace {
                 return;
             };
             let ws = workspace.read(cx);
-            if ws.host_session != session || !ws.core_is_current() {
+            if ws.current_session() != session || !ws.core_is_current() {
                 return;
             }
             let Some(first) = plan
@@ -162,7 +162,7 @@ impl DockWorkspace {
             if !workspace.read(cx).matches_window(instance, window) {
                 workspace.update(cx, |ws, cx| {
                     if ws.core_is_current()
-                        && ws.host_session == instance.stamp.session
+                        && ws.current_session() == instance.stamp.session
                         && ws.is_close_token_pending(approval.token)
                     {
                         ws.resolve_close(approval.token, CloseDecision::Veto, cx);

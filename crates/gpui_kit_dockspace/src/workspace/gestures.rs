@@ -7,21 +7,18 @@ use dockspace::{
     DragSource, FloatingId, JunctionId, LogicalPoint, NodeId, ResizeEdge, SplitterAdjustment,
     SplitterId, SurfaceId, TabKey,
 };
+use dockspace_host::gesture::GesturePhase;
 use gpui::{Context, CursorStyle, Modifiers, Pixels, Point, SharedString, Window};
 
 use crate::multiview_bridge::{invalidate_monitor_cache, point_to_logical};
 
-use super::{DockWorkspace, ResizeHover, SurfaceInstance, WorkspaceMetrics};
-
-const RESIZE_HOVER_DELAY: Duration = Duration::from_millis(130);
+use super::{DockWorkspace, SurfaceInstance, WorkspaceMetrics};
 
 impl DockWorkspace {
-    /// Returns whether any docking drag, resize, or armed tab/pane gesture is currently active.
+    /// Returns whether any docking drag, resize, external drag, or armed tab/pane gesture is currently active.
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
-        self.presses.captured().is_some()
-            || self.dockspace.is_dragging()
-            || self.dockspace.is_resizing()
+        self.presses.captured().is_some() || self.gestures.has_active_gesture(&self.dockspace)
     }
 
     /// Arms a tab drag gesture from `start_pos`; once the pointer moves past the drag threshold,
@@ -111,6 +108,8 @@ impl DockWorkspace {
                 self.dockspace
                     .begin_drag(DragSource::Floating(floating), grab_offset, Some(size))
             {
+                self.external_drag_pointer = None;
+                self.active_drag_status = None;
                 self.active_gesture_surface = self.current_surface_instance(source_surface);
                 self.active_floating_move = None;
                 self.active_resize_cursor = None;
@@ -120,6 +119,8 @@ impl DockWorkspace {
             .begin_floating_move(surface, floating, local)
             .is_ok()
         {
+            self.external_drag_pointer = None;
+            self.active_drag_status = None;
             self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = Some((surface, floating));
             self.active_resize_cursor = Some(CursorStyle::ClosedHand);
@@ -157,6 +158,8 @@ impl DockWorkspace {
             .begin_splitter_resize(surface, splitter, local, bounds, self.direction, &metrics)
             .is_ok()
         {
+            self.external_drag_pointer = None;
+            self.active_drag_status = None;
             self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = axis.map(|a| match a {
@@ -219,6 +222,8 @@ impl DockWorkspace {
             .begin_junction_resize(surface, junction, local, bounds, self.direction, &metrics)
             .is_ok()
         {
+            self.external_drag_pointer = None;
+            self.active_drag_status = None;
             self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = Some(CursorStyle::Crosshair);
@@ -247,6 +252,8 @@ impl DockWorkspace {
             .begin_edge_dock_resize(surface, side, local, bounds, self.direction, &metrics)
             .is_ok()
         {
+            self.external_drag_pointer = None;
+            self.active_drag_status = None;
             self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = Some(match side.physical(self.direction) {
@@ -273,6 +280,8 @@ impl DockWorkspace {
             .begin_floating_resize(surface, floating, edge, local)
             .is_ok()
         {
+            self.external_drag_pointer = None;
+            self.active_drag_status = None;
             self.active_gesture_surface = self.current_surface_instance(surface);
             self.active_floating_move = None;
             self.active_resize_cursor = Some(match edge {
@@ -298,11 +307,12 @@ impl DockWorkspace {
     }
 
     pub(super) fn cancel_gestures(&mut self) -> bool {
-        let cancelled = self.has_active_gesture() || self.external_drag_pointer.is_some();
-        self.dockspace.cancel_all_gestures();
+        let had_press = self.presses.captured().is_some();
+        let had_external_pointer = self.external_drag_pointer.take().is_some();
+        let cancelled =
+            self.gestures.cancel_all(&mut self.dockspace) || had_press || had_external_pointer;
         self.presses.cancel();
         self.clear_gesture_state();
-        self.external_drag_pointer = None;
         cancelled
     }
 
@@ -319,13 +329,14 @@ impl DockWorkspace {
         self.drag_pointer = None;
         self.last_pointer_state = None;
         self.active_drag_modifiers = DragModifiers::default();
+        self.active_drag_status = None;
         self.active_drag_title = SharedString::default();
     }
 
     pub(super) fn reset_interaction_state(&mut self) {
         self.cancel_gestures();
         self.hovered_tab = None;
-        self.resize_hover = None;
+        self.resize_hover.reset();
         self.hover_timer = None;
         self.external_drop_allowed = false;
         self.tab_context_menu = None;
@@ -481,16 +492,22 @@ impl DockWorkspace {
     }
 
     pub(crate) fn resize_hover(&self, instance: SurfaceInstance) -> Option<&ActiveResizeTarget> {
-        let hover = self.resize_hover.as_ref()?;
-        (hover.instance == instance && hover.timer.is_none()).then_some(&hover.target)
+        self.resize_hover
+            .timer
+            .revealed()
+            .filter(|(owner, _)| *owner == instance)
+            .map(|(_, target)| target)
     }
 
     pub(crate) fn resize_hover_target(
         &self,
         instance: SurfaceInstance,
     ) -> Option<&ActiveResizeTarget> {
-        let hover = self.resize_hover.as_ref()?;
-        (hover.instance == instance).then_some(&hover.target)
+        self.resize_hover
+            .hovered
+            .as_ref()
+            .filter(|(owner, _)| *owner == instance)
+            .map(|(_, target)| target)
     }
 
     fn update_resize_hover(
@@ -499,61 +516,84 @@ impl DockWorkspace {
         target: Option<ActiveResizeTarget>,
         cx: &mut Context<Self>,
     ) {
+        let next = target.map(|target| (instance, target));
+        let now = self.now(cx);
+        let update = self.resize_hover.timer.update(next.clone(), now);
+        self.resize_hover.hovered = next;
+        if update.changed {
+            cx.notify();
+        }
         if self
             .resize_hover
+            .wake
             .as_ref()
-            .map(|hover| (hover.instance, &hover.target))
-            == target.as_ref().map(|target| (instance, target))
+            .map(|(deadline, _)| *deadline)
+            != update.next_deadline
         {
-            return;
-        }
-        let was_revealed = self
-            .resize_hover
-            .as_ref()
-            .is_some_and(|hover| hover.timer.is_none());
-        self.resize_hover = target.map(|target| {
-            let expected = target.clone();
-            let timer = cx.background_executor().timer(RESIZE_HOVER_DELAY);
-            let task = cx.spawn(async move |ws, cx| {
-                timer.await;
-                let _ = ws.update(cx, |ws, cx| {
-                    if ws.live_surface_instance(instance)
-                        && let Some(hover) = &mut ws.resize_hover
-                        && hover.instance == instance
-                        && hover.target == expected
-                    {
-                        hover.timer = None;
-                        cx.notify();
-                    }
-                });
-            });
-            ResizeHover {
-                instance,
-                target,
-                timer: Some(task),
+            if let Some(deadline) = update.next_deadline {
+                self.schedule_resize_hover_wake(deadline, now, cx);
+            } else {
+                self.resize_hover.wake = None;
             }
-        });
-        if was_revealed {
-            cx.notify();
         }
     }
 
+    fn schedule_resize_hover_wake(
+        &mut self,
+        deadline: Duration,
+        now: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let timer = cx.background_executor().timer(deadline.saturating_sub(now));
+        let task = cx.spawn(async move |ws, cx| {
+            timer.await;
+            let _ = ws.update(cx, |ws, cx| {
+                if ws.resize_hover.wake.as_ref().map(|(due, _)| *due) != Some(deadline) {
+                    return;
+                }
+                ws.resize_hover.wake = None;
+                let now = ws.now(cx);
+                let Some(current) = ws.resize_hover.hovered.clone() else {
+                    return;
+                };
+                if !ws.live_surface_instance(current.0) {
+                    let was_revealed = ws.resize_hover.timer.revealed().is_some();
+                    ws.resize_hover.reset();
+                    if was_revealed {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let update = ws.resize_hover.timer.update(Some(current), now);
+                if update.changed {
+                    cx.notify();
+                }
+                if let Some(next_deadline) = update.next_deadline {
+                    ws.schedule_resize_hover_wake(next_deadline, now, cx);
+                }
+            });
+        });
+        self.resize_hover.wake = Some((deadline, task));
+    }
+
     pub(crate) fn clear_resize_hover(&mut self, instance: SurfaceInstance, cx: &mut Context<Self>) {
-        if self
-            .resize_hover
-            .as_ref()
-            .is_some_and(|hover| hover.instance == instance)
-        {
+        if self.resize_hover.hovered_instance() == Some(instance) {
             self.update_resize_hover(instance, None, cx);
         }
     }
 
     pub(crate) fn is_resizing(&self) -> bool {
-        self.dockspace.is_resizing()
+        matches!(
+            self.gestures.phase(&self.dockspace),
+            GesturePhase::Resize(_)
+        )
     }
 
     pub(crate) fn is_dragging(&self) -> bool {
-        self.dockspace.is_dragging()
+        matches!(
+            self.gestures.phase(&self.dockspace),
+            GesturePhase::InternalDrag(_)
+        )
     }
 
     pub(crate) fn handle_window_deactivated(

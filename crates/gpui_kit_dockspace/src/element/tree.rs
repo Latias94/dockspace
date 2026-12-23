@@ -353,7 +353,7 @@ pub(super) fn build_tree_layers(
                 .child(
                     div()
                         .size_full()
-                        .rounded((corners - width).max(px(0.0)))
+                        .rounded(ResolvedMetrics::concentric_radius(corners, width, rect))
                         .border(width)
                         .border_color(surfaces.focus_ring),
                 );
