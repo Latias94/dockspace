@@ -1501,6 +1501,11 @@ fn pinned_tabs_stay_leading_survive_interactive_close_and_render_in_strip_and_ov
     use dockspace_ratatui_demo::PIN_GLYPH;
     use ratatui::buffer::CellWidth;
 
+    assert_eq!(PIN_GLYPH, "*");
+    assert!(
+        PIN_GLYPH.is_ascii(),
+        "pin glyph must be ASCII (unambiguous cell width across Western and CJK terminals)"
+    );
     assert_eq!(
         PIN_GLYPH.cell_width(),
         1,
@@ -1608,4 +1613,102 @@ fn pinned_tabs_stay_leading_survive_interactive_close_and_render_in_strip_and_ov
     // `p` is ignored while popup is open.
     overflow_app.handle_event(key(KeyCode::Char('p'))).unwrap();
     assert!(overflow_app.dockspace().is_tab_pinned(node, ids[0].into()));
+}
+
+#[test]
+fn pin_shortcut_ignores_collapsed_or_occluded_drawer_tabs() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
+    let mut app = RatatuiDockApp::demo().expect("demo");
+    let editor = ItemId::const_new::<1>();
+    let logs = ItemId::const_new::<5>();
+    let left_node = app.dockspace().item_location(editor).unwrap().node;
+    let logs_node = app.dockspace().item_location(logs).unwrap().node;
+
+    // 1. Open bottom drawer, focus `Logs`, then collapse drawer and re-render before pressing `p`.
+    render(&mut terminal, &mut app);
+    app.handle_event(key(KeyCode::Char('b'))).unwrap();
+    assert!(
+        app.dockspace()
+            .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom)
+    );
+    render(&mut terminal, &mut app);
+    let logs_pt = tab_point(&app, logs);
+    click(&mut app, logs_pt);
+    render(&mut terminal, &mut app);
+
+    app.handle_event(key(KeyCode::Char('b'))).unwrap();
+    assert!(
+        !app.dockspace()
+            .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom)
+    );
+    render(&mut terminal, &mut app);
+
+    app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(
+        !app.dockspace().is_tab_pinned(logs_node, logs.into()),
+        "hidden Logs tab in collapsed drawer must NOT be pinned"
+    );
+    assert!(
+        app.dockspace().is_tab_pinned(left_node, editor.into()),
+        "visible main tab should be pinned after collapsed drawer focus is cleared"
+    );
+
+    // 2. Fresh app: open bottom drawer, focus `Logs`, collapse drawer, and press `p` BEFORE render.
+    let mut app2 = RatatuiDockApp::demo().expect("demo");
+    let logs_node2 = app2.dockspace().item_location(logs).unwrap().node;
+    let left_node2 = app2.dockspace().item_location(editor).unwrap().node;
+    render(&mut terminal, &mut app2);
+    app2.handle_event(key(KeyCode::Char('b'))).unwrap();
+    render(&mut terminal, &mut app2);
+    let logs_pt2 = tab_point(&app2, logs);
+    click(&mut app2, logs_pt2);
+    assert_eq!(app2.dockspace().zoomed(MAIN_SURFACE), None);
+    app2.handle_event(key(KeyCode::Char('b'))).unwrap();
+    assert!(
+        !app2
+            .dockspace()
+            .is_edge_dock_open(MAIN_SURFACE, DockSide::Bottom)
+    );
+    app2.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(
+        !app2.dockspace().is_tab_pinned(logs_node2, logs.into()),
+        "hidden Logs tab must NOT be pinned even before the next solve/render"
+    );
+    assert!(
+        app2.dockspace().is_tab_pinned(left_node2, editor.into()),
+        "visible main tab should be pinned when collapsed drawer focus is skipped before render"
+    );
+
+    // 3. Occluded focused tab container fails closed rather than pinning hidden/occluded tabs.
+    let bg = ItemId::const_new::<1>();
+    let fg = ItemId::const_new::<2>();
+    let main_root = DockRoot::new(MAIN_ROOT, DockNode::central_tabs([bg, fg]));
+    let mut occluded_app = RatatuiDockApp::from_layout(
+        DockLayout::new([DockSurface::new(MAIN_SURFACE, main_root)]).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let bg_node = occluded_app.dockspace().item_location(bg).unwrap().node;
+    render(&mut terminal, &mut occluded_app);
+    let bg_pt = tab_point(&occluded_app, bg);
+    click(&mut occluded_app, bg_pt);
+    // Float `fg` across the entire surface so `bg_node` remains explicitly focused yet occluded.
+    occluded_app
+        .dockspace_mut()
+        .float_source(
+            dockspace::DragSource::Tab {
+                tabs: bg_node,
+                key: fg.into(),
+            },
+            MAIN_SURFACE,
+            LogicalRect::new(0.0, 0.0, CELL_WIDTH * 100.0, CELL_HEIGHT * 29.0).unwrap(),
+            Some("Cover".into()),
+        )
+        .unwrap();
+    render(&mut terminal, &mut occluded_app);
+    occluded_app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(
+        !occluded_app.dockspace().is_tab_pinned(bg_node, bg.into()),
+        "fully occluded background tab must NOT be pinned"
+    );
 }

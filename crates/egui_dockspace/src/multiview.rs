@@ -174,6 +174,13 @@ pub trait NativeViewportHandles {
 
     /// Updates a realized tear-off preview. On its first successful update the backend configures
     /// the preview as non-activating and click-through. Returning `false` retries configuration.
+    ///
+    /// When [`Self::with_window_handle`] returns `Some` for the provisional viewport,
+    /// [`crate::EguiDockWorkspace`] applies stateful `dockspace_os` deltas directly using the
+    /// borrowed handle (preserving geometry, visibility, passthrough, and X11 connection
+    /// generation across frames). Custom backends that manage preview windows without exposing a
+    /// raw [`WindowHandle`] for the provisional viewport can return `None` from
+    /// [`Self::with_window_handle`] and override this method instead.
     fn update_provisional_window(
         &self,
         viewport: ViewportId,
@@ -599,6 +606,44 @@ pub(crate) fn apply_native_viewport_placement(
     }
 }
 
+/// Returns whether a configured provisional window must reapply native passthrough/bounds
+/// because the X11 display connection generation changed while the preview remained steady.
+#[cfg(feature = "native-multiview")]
+pub(crate) fn provisional_needs_x11_reapply(
+    state: &ProvisionalWindowState,
+    current_generation: u64,
+) -> bool {
+    state.native_configured && state.connection_generation != current_generation
+}
+
+#[cfg(feature = "native-multiview")]
+fn finish_provisional_delta(
+    target: ProvisionalTarget,
+    report: dockspace_os::ProvisionalApplyReport,
+    state: &mut ProvisionalWindowState,
+) -> bool {
+    let ok = report.all_ok() && (!target.passthrough || state.native_configured);
+    if !ok {
+        *state = ProvisionalWindowState::default();
+    }
+    ok
+}
+
+#[cfg(all(test, feature = "native-multiview"))]
+fn apply_provisional_with_backend(
+    backend: &mut dyn dockspace_os::ProvisionalBackend,
+    target: ProvisionalTarget,
+    state: &mut ProvisionalWindowState,
+) -> bool {
+    let desired = ProvisionalWindowDesired {
+        placement: Some(target.bounds),
+        visible: Some(target.visible),
+        passthrough: Some(target.passthrough),
+    };
+    let report = dockspace_os::apply_provisional_delta_with(backend, state, desired);
+    finish_provisional_delta(target, report, state)
+}
+
 /// Applies provisional preview geometry, visibility, and passthrough while retaining
 /// [`ProvisionalWindowState`] across frames when a live native [`WindowHandle`] is available,
 /// falling back to [`NativeViewportHandles::update_provisional_window`] for custom backends.
@@ -616,21 +661,23 @@ pub(crate) fn apply_provisional_window_update(
             passthrough: Some(target.passthrough),
         };
         let report = apply_provisional_delta(handle, state, desired);
-        report.all_ok() && state.native_configured
+        finish_provisional_delta(target, report, state)
     }) {
         return ok;
     }
+    let generation = dockspace_os::x11_connection_generation();
     let configured = handles.update_provisional_window(
         viewport,
         target.bounds,
         target.visible,
-        state.native_configured,
+        state.native_configured && state.connection_generation == generation,
     );
     if configured {
         state.placement = Some(target.bounds);
         state.visible = Some(target.visible);
         state.passthrough = Some(target.passthrough);
-        state.native_configured = true;
+        state.native_configured = target.passthrough;
+        state.connection_generation = generation;
     } else {
         *state = ProvisionalWindowState::default();
     }
@@ -1084,5 +1131,186 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[cfg(feature = "native-multiview")]
+    struct RecordingProvisionalBackend {
+        generation: u64,
+        fail_next_placement: bool,
+        passthrough_calls: Vec<bool>,
+        placement_calls: Vec<PhysicalRect>,
+        visibility_calls: Vec<bool>,
+    }
+
+    #[cfg(feature = "native-multiview")]
+    impl RecordingProvisionalBackend {
+        fn new(generation: u64) -> Self {
+            Self {
+                generation,
+                fail_next_placement: false,
+                passthrough_calls: Vec::new(),
+                placement_calls: Vec::new(),
+                visibility_calls: Vec::new(),
+            }
+        }
+    }
+
+    #[cfg(feature = "native-multiview")]
+    impl dockspace_os::ProvisionalBackend for RecordingProvisionalBackend {
+        fn connection_generation(&self) -> u64 {
+            self.generation
+        }
+
+        fn set_passthrough(&mut self, enabled: bool) -> dockspace_os::ApplyStatus {
+            self.passthrough_calls.push(enabled);
+            dockspace_os::ApplyStatus::Applied
+        }
+
+        fn set_placement(&mut self, placement: PhysicalRect) -> dockspace_os::ApplyStatus {
+            self.placement_calls.push(placement);
+            if std::mem::take(&mut self.fail_next_placement) {
+                dockspace_os::ApplyStatus::Failed
+            } else {
+                dockspace_os::ApplyStatus::Applied
+            }
+        }
+
+        fn set_visible(&mut self, visible: bool) -> dockspace_os::ApplyStatus {
+            self.visibility_calls.push(visible);
+            dockspace_os::ApplyStatus::Applied
+        }
+    }
+
+    #[cfg(feature = "native-multiview")]
+    #[test]
+    fn failed_native_move_resets_state_and_reapplies_previous_bounds_on_return() {
+        let b1 = PhysicalRect::new(100.0, 120.0, 400.0, 300.0).unwrap();
+        let b2 = PhysicalRect::new(340.0, 260.0, 400.0, 300.0).unwrap();
+        let mut backend = RecordingProvisionalBackend::new(0);
+        let mut state = ProvisionalWindowState::default();
+
+        let target_b1 = ProvisionalTarget {
+            bounds: b1,
+            visible: true,
+            passthrough: true,
+        };
+        assert!(apply_provisional_with_backend(
+            &mut backend,
+            target_b1,
+            &mut state
+        ));
+        assert!(state.native_configured);
+        assert_eq!(state.placement, Some(b1));
+        assert_eq!(backend.placement_calls, vec![b1]);
+
+        // Simulate a transient native move failure to B2; viewports.rs then falls back to
+        // egui's builder geometry (`native_configured == false`), so native state must reset.
+        backend.fail_next_placement = true;
+        let target_b2 = ProvisionalTarget {
+            bounds: b2,
+            visible: true,
+            passthrough: true,
+        };
+        assert!(!apply_provisional_with_backend(
+            &mut backend,
+            target_b2,
+            &mut state
+        ));
+        assert_eq!(state, ProvisionalWindowState::default());
+
+        // When the cursor later returns to B1, native placement MUST NOT be skipped.
+        assert!(apply_provisional_with_backend(
+            &mut backend,
+            target_b1,
+            &mut state
+        ));
+        assert!(state.native_configured);
+        assert_eq!(state.placement, Some(b1));
+        assert_eq!(backend.placement_calls, vec![b1, b2, b1]);
+        assert_eq!(backend.passthrough_calls, vec![true, true]);
+    }
+
+    #[cfg(feature = "native-multiview")]
+    #[test]
+    fn provisional_passthrough_false_succeeds_without_retry_spin() {
+        use dockspace_host::windows::{ProvisionalCoordinator, ProvisionalTransition};
+
+        let bounds = PhysicalRect::new(80.0, 90.0, 360.0, 240.0).unwrap();
+        let mut backend = RecordingProvisionalBackend::new(0);
+        let mut state = ProvisionalWindowState::default();
+        let mut coordinator = ProvisionalCoordinator::new(SurfaceId::const_new::<2>(), bounds);
+        coordinator.set_native_managed(true);
+
+        let initial = coordinator.pending_target().expect("initial target");
+        assert!(apply_provisional_with_backend(
+            &mut backend,
+            initial,
+            &mut state
+        ));
+        assert_eq!(
+            coordinator.record_apply_result(initial, true, false),
+            ProvisionalTransition::Steady
+        );
+
+        let interactive = ProvisionalTarget {
+            bounds,
+            visible: false,
+            passthrough: false,
+        };
+        let ok = apply_provisional_with_backend(&mut backend, interactive, &mut state);
+        assert!(ok, "valid passthrough: false must report success");
+        assert!(!state.native_configured);
+        assert_eq!(state.passthrough, Some(false));
+        assert_eq!(
+            coordinator.record_apply_result(interactive, ok, false),
+            ProvisionalTransition::Steady
+        );
+    }
+
+    #[cfg(feature = "native-multiview")]
+    #[test]
+    fn x11_reconnect_on_steady_frame_reapplies_passthrough_and_bounds() {
+        use dockspace_host::windows::{ProvisionalCoordinator, ProvisionalTransition};
+
+        let bounds = PhysicalRect::new(200.0, 150.0, 420.0, 280.0).unwrap();
+        let mut backend = RecordingProvisionalBackend::new(1);
+        let mut state = ProvisionalWindowState::default();
+        let mut coordinator = ProvisionalCoordinator::new(SurfaceId::const_new::<2>(), bounds);
+        coordinator.set_native_managed(true);
+
+        let initial = coordinator.pending_target().expect("initial target");
+        assert!(apply_provisional_with_backend(
+            &mut backend,
+            initial,
+            &mut state
+        ));
+        assert_eq!(
+            coordinator.record_apply_result(initial, true, false),
+            ProvisionalTransition::Steady
+        );
+        assert_eq!(coordinator.pending_target(), None);
+        assert!(!provisional_needs_x11_reapply(&state, 1));
+
+        // X11 reconnects while the pointer is stationary (`pending_target()` remains `None`).
+        backend.generation = 2;
+        assert!(provisional_needs_x11_reapply(&state, backend.generation));
+        let target = coordinator
+            .pending_target()
+            .or_else(|| {
+                provisional_needs_x11_reapply(&state, backend.generation)
+                    .then(|| coordinator.desired())
+            })
+            .expect("x11 reconnect must force reapply on steady frame");
+        assert!(apply_provisional_with_backend(
+            &mut backend,
+            target,
+            &mut state
+        ));
+        assert_eq!(state.connection_generation, 2);
+        assert!(state.native_configured);
+        assert!(!provisional_needs_x11_reapply(&state, 2));
+        assert_eq!(backend.passthrough_calls, vec![true, true]);
+        assert_eq!(backend.placement_calls, vec![bounds, bounds]);
+        assert_eq!(backend.visibility_calls, vec![true, true]);
     }
 }

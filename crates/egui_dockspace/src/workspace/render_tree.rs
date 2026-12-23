@@ -15,7 +15,7 @@ use dockspace::{
     Axis, DockSide, FloatingId, NodeId, SolvedEdgeDock, SolvedJunction, SolvedSplitter, SolvedTree,
     SplitterAdjustment, SurfaceId, SurfaceLayout,
 };
-use dockspace_chrome::{HeaderActionId, SolvedEdgeStrip};
+use dockspace_chrome::{HeaderActionId, SolvedEdgeStrip, SolvedHeaderAction};
 use dockspace_host::timing::{DEFAULT_HOVER_REVEAL_DELAY, HoverRevealTimer};
 use egui::{
     Align2, Context, CornerRadius, CursorIcon, FontId, Id, Layout, PointerButton, Rect, Role,
@@ -172,6 +172,21 @@ impl EguiDockWorkspace {
                 &mut *ui
             };
             if let Some(rect) = self.drawer_toggle_rect(surface, dock, avail) {
+                if let Ok(bounds) = dockspace::LogicalRect::from_min_max(
+                    to_local_point(rect.min, avail),
+                    to_local_point(rect.max, avail),
+                ) {
+                    self.chrome_states
+                        .entry(surface)
+                        .or_default()
+                        .register_edge_dock_action(
+                            dock.root,
+                            SolvedHeaderAction {
+                                id: HeaderActionId::Pin,
+                                bounds,
+                            },
+                        );
+                }
                 let is_island = self
                     .dockspace
                     .edge_dock_mode(surface, dock.side)

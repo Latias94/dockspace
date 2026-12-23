@@ -43,8 +43,8 @@ use std::cell::OnceCell;
 pub const CELL_WIDTH: f64 = 20.0;
 /// Logical height allocated per terminal row.
 pub const CELL_HEIGHT: f64 = 20.0;
-/// Single-cell BMP glyph rendered in the leading slot of pinned tabs and overflow rows.
-pub const PIN_GLYPH: &str = "★";
+/// Single-cell ASCII glyph rendered in the leading slot of pinned tabs and overflow rows.
+pub const PIN_GLYPH: &str = "*";
 
 /// Demo pane content descriptors rendered inside docked slots.
 #[derive(Debug, Clone)]
@@ -368,31 +368,51 @@ impl RatatuiDockApp {
         self.drain_sync();
     }
 
-    /// Toggles the pinned state of the active tab in the currently focused tab container
+    /// Toggles the pinned state of the active tab in the currently focused visible tab container
     /// via [`DockAction::PinTab`] / [`DockAction::UnpinTab`].
     ///
     /// Returns `Ok(true)` if the tab's pinned state changed.
     pub fn toggle_pin_active_tab(&mut self) -> Result<bool, DockError> {
         self.sync_session();
-        let node = self
-            .focused_tabs
-            .filter(|&node| self.dockspace.selected_tab(node).is_some())
-            .or_else(|| {
-                self.last_layout.as_ref().and_then(|layout| {
-                    let target = (FocusNavigator {
-                        core: &self.dockspace,
-                        layout,
-                    })
-                    .target(self.focused_tabs)?;
-                    self.dockspace.selected_tab(target).map(|_| target)
+        let surface = self.dockspace.primary_surface();
+        let focusable_in_core = self.dockspace.focusable_tabs_nodes(surface);
+        let node = if let Some(layout) = self.last_layout.as_ref() {
+            let nav = FocusNavigator {
+                core: &self.dockspace,
+                layout,
+            };
+            let resolve_tabs = |focused: Option<NodeId>| {
+                nav.target(focused).filter(|&node| {
+                    layout.tabs(node).is_some()
+                        && layout.is_tabs_focusable(node)
+                        && focusable_in_core.contains(&node)
+                        && self.dockspace.selected_tab(node).is_some()
                 })
-            })
-            .or_else(|| {
-                self.dockspace
-                    .focusable_tabs_nodes(self.dockspace.primary_surface())
-                    .into_iter()
-                    .find(|&node| self.dockspace.selected_tab(node).is_some())
-            });
+            };
+            if let Some(target) = resolve_tabs(self.focused_tabs) {
+                Some(target)
+            } else if self.focused_tabs.is_some_and(|node| {
+                layout.tabs(node).is_some() && focusable_in_core.contains(&node)
+            }) {
+                // Explicit focus exists in the active layout but is occluded (e.g. behind a float
+                // or island drawer): fail closed without redirecting to another tab container.
+                None
+            } else {
+                // Previously focused container was collapsed or removed; resolve the default
+                // visible focusable tab container on the surface.
+                resolve_tabs(None)
+            }
+        } else {
+            self.focused_tabs
+                .filter(|node| {
+                    focusable_in_core.contains(node) && self.dockspace.selected_tab(*node).is_some()
+                })
+                .or_else(|| {
+                    focusable_in_core
+                        .into_iter()
+                        .find(|&node| self.dockspace.selected_tab(node).is_some())
+                })
+        };
         let Some(node) = node else {
             return Ok(false);
         };
@@ -505,6 +525,12 @@ impl RatatuiDockApp {
             } else {
                 self.chrome.close_popup();
             }
+        }
+        if self
+            .focused_tabs
+            .is_some_and(|node| solved.tabs(node).is_none())
+        {
+            self.focused_tabs = None;
         }
         self.last_layout = Some(solved.clone());
         self.redraw_requested = false;

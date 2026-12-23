@@ -2101,6 +2101,8 @@ mod native {
         previews: BTreeMap<ViewportId, Preview>,
         last_hit: NativeWindowHit,
         excluded_preview: Option<ViewportId>,
+        fail_next_update: bool,
+        update_log: Vec<(PhysicalRect, bool)>,
     }
 
     impl Default for State {
@@ -2112,6 +2114,8 @@ mod native {
                 previews: BTreeMap::new(),
                 last_hit: NativeWindowHit::Desktop,
                 excluded_preview: None,
+                fail_next_update: false,
+                update_log: Vec::new(),
             }
         }
     }
@@ -2224,12 +2228,15 @@ mod native {
         ) -> bool {
             let mut host = self.0.borrow_mut();
             assert!(host.windows.contains_key(&viewport));
-            assert_eq!(configured, host.native.previews.contains_key(&viewport));
             assert_eq!(host.builders[&viewport].mouse_passthrough, Some(true));
             assert_eq!(host.builders[&viewport].active, Some(false));
             assert_eq!(host.builders[&viewport].visible, Some(visible));
             assert_eq!(host.builders[&viewport].position.is_none(), configured);
             assert_eq!(host.builders[&viewport].inner_size.is_none(), configured);
+            host.native.update_log.push((bounds, configured));
+            if std::mem::take(&mut host.native.fail_next_update) {
+                return false;
+            }
             let updates = host
                 .native
                 .previews
@@ -2425,6 +2432,54 @@ mod native {
         assert_eq!(h.surface(FAR), first);
         assert_eq!(h.viewer.panes.get(&FAR), Some(&a));
         assert_eq!(h.ws.dockspace().item_location(FAR).unwrap().floating, None);
+        h.assert_oracle();
+    }
+
+    #[test]
+    fn failed_provisional_move_reapplies_native_bounds_when_cursor_returns() {
+        let layout = workspace_layout(DockNode::central_tabs([A, B]), false, Vec::new());
+        let mut h = Harness::new(layout, LayoutDirection::Ltr, false);
+        h.desktop.borrow_mut().native.enabled = true;
+        h.idle();
+        let main = MAIN_SURFACE;
+        let b1_cursor = pos2(-1350.0, 620.0);
+        let b2_cursor = pos2(-1220.0, 680.0);
+
+        h.grab(main, h.item_tab(A));
+        h.move_pointer(main, b1_cursor);
+        let (ghost, first) = preview(&h);
+        assert!(first.visible);
+        let b1_bounds = first.bounds;
+
+        // Fail the next native move to B2 so workspace resets native_state and falls back
+        // to egui builder geometry (`.position.is_some()` / `configured == false`).
+        h.desktop.borrow_mut().native.fail_next_update = true;
+        h.move_pointer(main, b2_cursor);
+        assert!(
+            h.viewer.previews.is_empty(),
+            "failed native update must fail closed and hide live preview until reconfigured"
+        );
+
+        // Returning the cursor to B1 must NOT skip reapplying native bounds B1.
+        h.move_pointer(main, b1_cursor);
+        let (ghost_after, recovered) = preview(&h);
+        assert_eq!(ghost_after, ghost);
+        assert_eq!(recovered.bounds, b1_bounds);
+        assert!(recovered.visible);
+        assert_eq!(h.viewer.previews, [(ghost, Some(A))]);
+        let log = h.desktop.borrow().native.update_log.clone();
+        assert_eq!(
+            log.len(),
+            3,
+            "expected initial B1, failed B2, and reapplied B1"
+        );
+        assert_eq!(log[0], (b1_bounds, false));
+        assert!(log[1].1);
+        assert_ne!(log[1].0, b1_bounds);
+        assert_eq!(log[2], (b1_bounds, false));
+
+        h.key(main, Key::Escape, Modifiers::NONE);
+        h.release(main, b1_cursor);
         h.assert_oracle();
     }
 }

@@ -7514,3 +7514,432 @@ fn a11y_tree_into_projects_surface_pinned_tabs_and_reuses_arena_capacity() {
     assert!(!ws.a11y_tree_into(SurfaceId::const_new::<99>(), &mut tree));
     assert!(tree.is_empty());
 }
+
+#[test]
+fn docking_with_shift_drag_pill_reports_release_shift_to_float_and_hold_shift_to_dock() {
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
+    let split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::tabs([a, b]), DockNode::tabs([c])],
+    )
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(split), DockPolicy::default()).unwrap();
+    ws.set_docking_with_shift(true);
+    let mut viewer = TestViewer::new(&[(a, "Alpha"), (b, "Beta"), (c, "Gamma")]);
+    let mut h = HeadlessHarness::new(960.0, 640.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let left_node = ws.dockspace().item_location(a).unwrap().node;
+    let right_node = ws.dockspace().item_location(c).unwrap().node;
+    let b_pos = tab_body_center(&ws, MAIN_SURFACE, left_node, TabKey::Item(b));
+    let right_center = rect_center(
+        main_tree(&ws)
+            .tabs
+            .iter()
+            .find(|t| t.node == right_node)
+            .unwrap()
+            .content_clip,
+    );
+
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(b_pos),
+            primary_button(b_pos, true, shift),
+        ],
+        shift,
+        0.016,
+    );
+    // Holding Shift in `docking_with_shift` mode targets docking and shows `Release Shift to float`.
+    let docking_frame = h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(right_center)],
+        shift,
+        0.016,
+    );
+    assert!(
+        text_center(&docking_frame, "Beta · Release Shift to float").is_some(),
+        "expected Release Shift to float drag pill when holding Shift in docking_with_shift mode"
+    );
+
+    // Releasing Shift switches back to floating preview and shows `Floating · Hold Shift to dock`.
+    let float_frame = h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(right_center + Vec2::new(6.0, 4.0))],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(
+        text_center(&float_frame, "Beta · Floating · Hold Shift to dock").is_some(),
+        "expected Hold Shift to dock drag pill when Shift is released in docking_with_shift mode"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+}
+
+#[test]
+fn floating_titlebar_menu_exposes_zoom_restore_and_single_tab_pin() {
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+    use egui_dockspace::dockspace_host::a11y::{A11yActionOwner, A11yIdentity, A11yTree};
+    use egui_dockspace::dockspace_host::focus::FocusCommand;
+
+    let main_item = ItemId::const_new::<1>();
+    let single_tab = ItemId::const_new::<2>();
+    let bare_item = ItemId::const_new::<3>();
+    let single_fid = FloatingId::const_new::<1>();
+    let bare_fid = FloatingId::const_new::<2>();
+
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+    )
+    .with_floating(FloatingSpec::new(
+        single_fid,
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([single_tab]))
+            .with_title("Single Float"),
+        LogicalRect::new(40.0, 60.0, 320.0, 240.0).unwrap(),
+    ))
+    .with_floating(FloatingSpec::new(
+        bare_fid,
+        DockRoot::new(RootId::const_new::<3>(), DockNode::pane(bare_item)).with_title("Bare Float"),
+        LogicalRect::new(420.0, 60.0, 320.0, 240.0).unwrap(),
+    ));
+
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    assert!(
+        ws.dockspace().policy().auto_hide_single_floating_tab_bar,
+        "test assumes default auto_hide_single_floating_tab_bar = true"
+    );
+    let mut viewer = TestViewer::new(&[
+        (main_item, "Main"),
+        (single_tab, "SingleTab"),
+        (bare_item, "BarePane"),
+    ]);
+    let mut h = HeadlessHarness::new(900.0, 600.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let single_tabs_node = ws.dockspace().item_location(single_tab).unwrap().node;
+    let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+    assert!(
+        layout
+            .tabs(single_tabs_node)
+            .unwrap()
+            .header_bounds
+            .is_none(),
+        "single-tab float must hide its tab bar by default"
+    );
+
+    let action_center = |ws: &EguiDockWorkspace, fid: FloatingId, action: HeaderActionId| {
+        let mut tree = A11yTree::new();
+        assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+        let idx = tree
+            .find(A11yIdentity::HeaderAction(
+                A11yActionOwner::Floating(fid),
+                action,
+            ))
+            .expect("floating header action in a11y tree");
+        rect_center(tree.get(idx).unwrap().bounds)
+    };
+
+    // 1. Single-tab float `...` menu exposes `Pin Tab` and `Zoom`, and pinning works.
+    let single_menu_btn = action_center(&ws, single_fid, HeaderActionId::PaneMenu);
+    h.click(&mut ws, &mut viewer, single_menu_btn);
+    let menu_frame = h.step_idle(&mut ws, &mut viewer);
+    let pin_pos = text_center(&menu_frame, "Pin Tab").expect("Pin Tab on single-tab float");
+    assert!(
+        text_center(&menu_frame, "Zoom").is_some(),
+        "Zoom must be present on single-tab float menu"
+    );
+    h.click(&mut ws, &mut viewer, pin_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(ws.is_tab_pinned(single_tabs_node, single_tab.into()));
+
+    // 2. Titlebar right-click on pinned single-tab float shows `Unpin Tab` & `Zoom` (and no `Pin Tab`).
+    let single_title_grip = {
+        let fl = ws
+            .last_layout(MAIN_SURFACE)
+            .unwrap()
+            .floating(single_fid)
+            .unwrap();
+        Pos2::new(
+            fl.title_bounds.x() as f32 + 12.0,
+            fl.title_bounds.center().y() as f32,
+        )
+    };
+    h.right_click(&mut ws, &mut viewer, single_title_grip);
+    let pinned_menu = h.step_idle(&mut ws, &mut viewer);
+    let unpin_pos =
+        text_center(&pinned_menu, "Unpin Tab").expect("Unpin Tab on pinned single-tab float");
+    assert!(text_center(&pinned_menu, "Pin Tab").is_none());
+    assert!(text_center(&pinned_menu, "Zoom").is_some());
+    h.click(&mut ws, &mut viewer, unpin_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(!ws.is_tab_pinned(single_tabs_node, single_tab.into()));
+
+    // 3. Clicking `Zoom` on single-tab float zooms it; `Restore` brings it back to floating.
+    let single_menu_btn = action_center(&ws, single_fid, HeaderActionId::PaneMenu);
+    h.click(&mut ws, &mut viewer, single_menu_btn);
+    let menu_frame = h.step_idle(&mut ws, &mut viewer);
+    let zoom_pos = text_center(&menu_frame, "Zoom").expect("Zoom on single-tab float");
+    h.click(&mut ws, &mut viewer, zoom_pos);
+    h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(single_tabs_node))
+    );
+    let zoomed_menu_btn = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, single_tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::PaneMenu)
+            .expect("zoomed container pane menu"),
+    );
+    h.click(&mut ws, &mut viewer, zoomed_menu_btn);
+    let restore_menu = h.step_idle(&mut ws, &mut viewer);
+    let restore_pos = text_center(&restore_menu, "Restore").expect("Restore in zoomed menu");
+    h.click(&mut ws, &mut viewer, restore_pos);
+    h.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.5);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+    assert!(
+        ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .floating(single_fid)
+            .is_some()
+    );
+
+    // 4. Bare-pane float `...` menu exposes `Zoom` (without `Pin Tab`) and zooms/restores cleanly.
+    let bare_menu_btn = action_center(&ws, bare_fid, HeaderActionId::PaneMenu);
+    h.click(&mut ws, &mut viewer, bare_menu_btn);
+    let bare_menu = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&bare_menu, "Pin Tab").is_none(),
+        "bare-pane float must not expose Pin Tab"
+    );
+    let bare_zoom_pos = text_center(&bare_menu, "Zoom").expect("Zoom on bare-pane float");
+    h.click(&mut ws, &mut viewer, bare_zoom_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Item(bare_item))
+    );
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+    assert!(
+        ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .floating(bare_fid)
+            .is_some()
+    );
+}
+
+#[test]
+fn a11y_tree_into_projects_floating_and_edge_dock_header_actions() {
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+    use egui_dockspace::dockspace_host::a11y::{A11yActionOwner, A11yIdentity, A11yRole, A11yTree};
+
+    let main_item = ItemId::const_new::<1>();
+    let drawer_item = ItemId::const_new::<2>();
+    let float_item = ItemId::const_new::<3>();
+    let fid = FloatingId::const_new::<1>();
+
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(drawer_item)),
+            200.0,
+        )
+        .with_open(false)
+        .with_collapsed_strip(28.0),
+    )
+    .with_floating(FloatingSpec::new(
+        fid,
+        DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([float_item]))
+            .with_title("Inspector"),
+        LogicalRect::new(360.0, 90.0, 320.0, 220.0).unwrap(),
+    ));
+
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (main_item, "Main"),
+        (drawer_item, "Drawer"),
+        (float_item, "Inspector"),
+    ]);
+    let mut h = HeadlessHarness::new(900.0, 600.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let mut tree = A11yTree::new();
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+
+    // Floating header actions are projected under the floating titlebar.
+    let title_idx = tree
+        .find(A11yIdentity::FloatingTitleBar(fid))
+        .expect("floating titlebar");
+    for action in [
+        HeaderActionId::DockBack,
+        HeaderActionId::PopOut,
+        HeaderActionId::PaneMenu,
+        HeaderActionId::Close,
+    ] {
+        let idx = tree
+            .find(A11yIdentity::HeaderAction(
+                A11yActionOwner::Floating(fid),
+                action,
+            ))
+            .unwrap_or_else(|| panic!("expected floating header action {action:?}"));
+        let node = tree.get(idx).unwrap();
+        assert_eq!(node.role, A11yRole::Button);
+        assert_eq!(node.parent, Some(title_idx));
+        assert!(node.bounds.width() > 0.0 && node.bounds.height() > 0.0);
+    }
+
+    // Collapsed edge-dock mode-toggle action is projected under the edge dock region.
+    let edge_pin_collapsed = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::EdgeDock(DockSide::Left),
+            HeaderActionId::Pin,
+        ))
+        .expect("collapsed edge dock mode toggle action");
+    assert_eq!(tree.get(edge_pin_collapsed).unwrap().role, A11yRole::Button);
+
+    // Open the bare-pane edge dock: its fallback mode-toggle pill is also projected.
+    ws.dockspace_mut()
+        .set_edge_dock_open(MAIN_SURFACE, DockSide::Left, true)
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    let edge_pin_open = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::EdgeDock(DockSide::Left),
+            HeaderActionId::Pin,
+        ))
+        .expect("open bare-pane edge dock mode toggle action");
+    assert_eq!(tree.get(edge_pin_open).unwrap().role, A11yRole::Button);
+
+    // Docking the float back removes its header actions cleanly on the next projection.
+    ws.dockspace_mut()
+        .dock_floating_back(MAIN_SURFACE, fid, None)
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    assert!(
+        tree.find(A11yIdentity::HeaderAction(
+            A11yActionOwner::Floating(fid),
+            HeaderActionId::PaneMenu,
+        ))
+        .is_none(),
+        "stale floating header actions must be cleared after dock-back"
+    );
+}
+
+#[test]
+fn closing_tab_in_overflow_menu_updates_a11y_tree_in_same_frame() {
+    use egui_dockspace::dockspace_host::a11y::{A11yIdentity, A11yTree};
+
+    let items: Vec<_> = (1..=14).map(|id| ItemId::try_new(id).unwrap()).collect();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs(items.iter().copied())),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let labels: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, format!("Document {i}")))
+        .collect();
+    let refs: Vec<_> = labels.iter().map(|(id, s)| (*id, s.as_str())).collect();
+    let mut viewer = TestViewer::new(&refs);
+    let mut h = HeadlessHarness::new(360.0, 320.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let node = main_tree(&ws).tabs[0].node;
+    let overflow_btn = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, node)
+            .unwrap()
+            .overflow_menu
+            .expect("overflow menu button"),
+    );
+    h.click(&mut ws, &mut viewer, overflow_btn);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let mut tree = A11yTree::new();
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    let victim = items[1];
+    let close_idx = tree
+        .find(A11yIdentity::PopupRowClose(node, victim.into()))
+        .expect("visible overflow row close button");
+    let close_pos = rect_center(tree.get(close_idx).unwrap().bounds);
+
+    // Press and release on the close button without an extra follow-up idle frame.
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(close_pos),
+            primary_button(close_pos, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(close_pos),
+            primary_button(close_pos, false, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+
+    assert!(
+        !ws.dockspace().is_item_open(victim),
+        "victim tab must close on click release"
+    );
+
+    // Same-frame a11y projection MUST immediately reflect the updated layout with zero phantom rows.
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    assert!(
+        tree.find(A11yIdentity::PopupMenu(node)).is_some(),
+        "overflow popup should stay open while remaining tabs still overflow"
+    );
+    assert!(
+        tree.find(A11yIdentity::PopupRow(node, victim.into()))
+            .is_none(),
+        "closed tab must NOT remain as a phantom PopupRow in the same frame"
+    );
+    assert!(
+        tree.find(A11yIdentity::PopupRowClose(node, victim.into()))
+            .is_none(),
+        "closed tab must NOT remain as a phantom PopupRowClose in the same frame"
+    );
+    let survivor_idx = tree
+        .find(A11yIdentity::PopupRow(node, items[2].into()))
+        .expect("remaining tab row must still be projected");
+    assert_eq!(
+        tree.get(survivor_idx).unwrap().position,
+        Some((2, items.len() - 1)),
+        "popup row set size must immediately reflect the closed tab"
+    );
+}

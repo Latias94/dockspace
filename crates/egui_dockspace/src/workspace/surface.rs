@@ -331,6 +331,10 @@ impl EguiDockWorkspace {
         let paint_end =
             || ctx.graphics(|graphics| graphics.get(base).map_or(0, |list| list.next_idx().0));
         let start = paint_end();
+        self.chrome_states
+            .entry(surface)
+            .or_default()
+            .clear_actions();
         self.render_base_chrome(
             &solved,
             avail,
@@ -400,6 +404,7 @@ impl EguiDockWorkspace {
                 return;
             };
             let bars = self.prepare_surface(&current, ui, &style, viewer);
+            self.sync_overflow_popup(surface, avail, &current, ui, viewer);
             // A restore or mode switch can move the same focused header to another
             // layer within this pass. Retire the old paint before drawing its new owner.
             if solved.zoomed != current.zoomed
@@ -432,6 +437,10 @@ impl EguiDockWorkspace {
             if floats_changed {
                 // Keep floating chrome, z-order, and titlebar hit bounds synchronized with pane
                 // bodies when a floating move/resize, unzoom, or menu action mutates `contained`.
+                self.chrome_states
+                    .entry(surface)
+                    .or_default()
+                    .clear_actions();
                 for rank in 0..solved.contained.len() {
                     Self::clear_layer_paint(
                         &ctx,

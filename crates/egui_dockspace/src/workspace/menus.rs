@@ -8,11 +8,11 @@ use crate::pane::PaneViewer;
 use crate::style::EguiDockStyle;
 use dockspace::{
     CloseScope, Dockspace, DragSource, EdgeDockMode, FloatingId, ItemId, LayoutDirection,
-    LogicalRect, NodeId, SurfaceId, SurfaceLayout, TabKey, ZoomTarget,
+    LogicalRect, NodeId, SolvedTabs, SurfaceId, SurfaceLayout, TabKey, ZoomTarget,
 };
 use dockspace_chrome::{
     ContentSlotSpec, OverflowPopup, PopupMenuConfig, PopupMenuHit, PopupMenuRequest,
-    PopupNavigation, PopupRowMeasurement, solve_content_slots,
+    PopupNavigation, PopupRowMeasurement, SolvedPopupMenu, solve_content_slots,
 };
 use dockspace_host::{
     actions::{DockAction, TabCloseCandidates},
@@ -199,6 +199,129 @@ fn menu_item_presentation(
 }
 
 impl EguiDockWorkspace {
+    fn solve_overflow_menu(
+        &self,
+        tabs: &SolvedTabs,
+        anchor: LogicalRect,
+        plane: LogicalRect,
+        scroll_offset: f64,
+        viewer: &impl PaneViewer,
+    ) -> SolvedPopupMenu {
+        PopupMenuRequest::new(anchor, plane, &tabs.members)
+            .direction(self.direction)
+            .scroll_offset(scroll_offset)
+            .config(PopupMenuConfig {
+                row_horizontal_padding: 4.0,
+                trailing_inset: 0.0,
+                ..Default::default()
+            })
+            .solve_with(|m| {
+                // Preserve a readable body before spending space on optional controls.
+                let closable = plane.width() >= 56.0
+                    && !m.pinned
+                    && self.dockspace.can_close_tab(tabs.node, m.key)
+                    && self.can_close_scope(m.key.close_scope(), viewer);
+                let show_pin = m.pinned && plane.width() >= 56.0;
+                PopupRowMeasurement {
+                    leading_extent: if plane.width() >= 72.0 { 18.0 } else { 0.0 },
+                    trailing_extent: if closable || show_pin { 24.0 } else { 0.0 },
+                    closable,
+                    ..Default::default()
+                }
+            })
+    }
+
+    fn sync_chrome_popup(
+        &mut self,
+        surface: SurfaceId,
+        tabs_node: NodeId,
+        nav: &PopupNavigation<TabKey>,
+        menu: SolvedPopupMenu,
+    ) {
+        let chrome = self.chrome_states.entry(surface).or_default();
+        if chrome.popup().is_some_and(|p| p.node == tabs_node) {
+            chrome.update_popup(menu.bounds, menu);
+        } else {
+            chrome.open_popup(OverflowPopup {
+                node: tabs_node,
+                frame: menu.bounds,
+                menu,
+            });
+        }
+        if let Some(chrome_nav) = chrome.navigation_mut() {
+            chrome_nav.highlight(nav.highlighted().copied());
+        }
+    }
+
+    pub(super) fn sync_overflow_popup(
+        &mut self,
+        surface: SurfaceId,
+        avail: Rect,
+        solved: &SurfaceLayout,
+        ui: &Ui,
+        viewer: &impl PaneViewer,
+    ) {
+        let Some(mut state) = self
+            .overflow_menu
+            .clone()
+            .filter(|state| state.surface == surface)
+        else {
+            if let Some(chrome) = self.chrome_states.get_mut(&surface) {
+                chrome.close_popup();
+            }
+            return;
+        };
+        let Some(tabs) = solved.tabs(state.tabs_node) else {
+            self.dismiss_overflow_menu(ui.ctx());
+            return;
+        };
+        let visible = avail.intersect(ui.clip_rect());
+        if !visible.is_positive() {
+            self.dismiss_overflow_menu(ui.ctx());
+            return;
+        }
+        let plane = LogicalRect::from_min_max(
+            to_local_point(visible.min, avail),
+            to_local_point(visible.max, avail),
+        )
+        .expect("visible popup plane");
+        let mut menu =
+            self.solve_overflow_menu(tabs, state.anchor, plane, state.nav.scroll_offset(), viewer);
+        if menu.rows.is_empty() {
+            self.dismiss_overflow_menu(ui.ctx());
+            return;
+        }
+        if state
+            .nav
+            .highlighted()
+            .is_some_and(|key| !menu.rows.iter().any(|row| row.key == *key))
+        {
+            state.nav.highlight(
+                menu.rows
+                    .iter()
+                    .find(|row| row.selected)
+                    .or_else(|| menu.rows.first())
+                    .map(|row| row.key),
+            );
+        }
+        state
+            .nav
+            .scroll_to(menu.scroll_offset, menu.max_scroll_offset);
+        if (state.nav.scroll_offset() - menu.scroll_offset).abs() > 0.01 {
+            menu = self.solve_overflow_menu(
+                tabs,
+                state.anchor,
+                plane,
+                state.nav.scroll_offset(),
+                viewer,
+            );
+        }
+        let bounds = to_egui_rect(menu.bounds, avail);
+        self.sync_chrome_popup(surface, state.tabs_node, &state.nav, menu);
+        self.last_overflow_menu_rect = Some((surface, bounds));
+        self.overflow_menu = Some(state);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_overflow_menu(
         &mut self,
@@ -232,32 +355,9 @@ impl EguiDockWorkspace {
             to_local_point(visible.max, avail),
         )
         .expect("visible popup plane");
-        let solve_menu = |offset| {
-            PopupMenuRequest::new(state.anchor, plane, &tabs.members)
-                .direction(self.direction)
-                .scroll_offset(offset)
-                .config(PopupMenuConfig {
-                    row_horizontal_padding: 4.0,
-                    trailing_inset: 0.0,
-                    ..Default::default()
-                })
-                .solve_with(|m| {
-                    // Preserve a readable body before spending space on optional controls.
-                    let closable = plane.width() >= 56.0
-                        && !m.pinned
-                        && self.dockspace.can_close_tab(tabs.node, m.key)
-                        && self.can_close_scope(m.key.close_scope(), viewer);
-                    let show_pin = m.pinned && plane.width() >= 56.0;
-                    PopupRowMeasurement {
-                        leading_extent: if plane.width() >= 72.0 { 18.0 } else { 0.0 },
-                        trailing_extent: if closable || show_pin { 24.0 } else { 0.0 },
-                        closable,
-                        ..Default::default()
-                    }
-                })
-        };
         let just_opened = state.nav.take_just_opened();
-        let mut menu = solve_menu(state.nav.scroll_offset());
+        let mut menu =
+            self.solve_overflow_menu(tabs, state.anchor, plane, state.nav.scroll_offset(), viewer);
         let bounds = to_egui_rect(menu.bounds, avail);
         if (!just_opened && any_pointer_press(ctx).is_some_and(|pos| !bounds.contains(pos)))
             || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
@@ -318,23 +418,15 @@ impl EguiDockWorkspace {
         }
         state.nav.scroll_to(offset, menu.max_scroll_offset);
         if (state.nav.scroll_offset() - menu.scroll_offset).abs() > 0.01 {
-            menu = solve_menu(state.nav.scroll_offset());
+            menu = self.solve_overflow_menu(
+                tabs,
+                state.anchor,
+                plane,
+                state.nav.scroll_offset(),
+                viewer,
+            );
         }
-        {
-            let chrome = self.chrome_states.entry(surface).or_default();
-            if chrome.popup().is_some_and(|p| p.node == state.tabs_node) {
-                chrome.update_popup(menu.bounds, menu.clone());
-            } else {
-                chrome.open_popup(OverflowPopup {
-                    node: state.tabs_node,
-                    frame: menu.bounds,
-                    menu: menu.clone(),
-                });
-            }
-            if let Some(nav) = chrome.navigation_mut() {
-                nav.highlight(state.nav.highlighted().copied());
-            }
-        }
+        self.sync_chrome_popup(surface, state.tabs_node, &state.nav, menu.clone());
         self.last_overflow_menu_rect = Some((surface, bounds));
         let mut clicked_close = None;
         let layer = self.popup_layer(surface, "overflow");
@@ -554,6 +646,7 @@ impl EguiDockWorkspace {
             disabled_policy: DisabledPolicy::OmitDisabled,
             drawer_style: DrawerMenuStyle::CollapseAndModeAfterZoom,
             include_pin_action: true,
+            floating_includes_zoom: true,
         };
         let sections = build_menu(&self.dockspace, solved, menu.target, options, &policy);
         let items: Vec<MenuItem> = sections
