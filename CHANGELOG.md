@@ -6,6 +6,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+Major lockstep **Host Coordination (`dockspace_host`), Zero-Allocation Solving, Chrome Surface Arbitration & Tactile UI Craft** release across all seven crates (`dockspace`, `dockspace_chrome`, `dockspace_host`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`).
+
+### Breaking Changes & Migration from `0.10.x`
+
+- **New 7th crate `dockspace_host`** (`crates/dockspace_host`, `#![forbid(unsafe_code)]`, `default = []`, optional `chrome` and `serde`, zero GUI/OS/async/clock/`serde_json` dependencies):
+  - Publish and consume lockstep across all 7 crates (`dockspace` -> `dockspace_chrome` + `dockspace_os` -> `dockspace_host` -> `egui_dockspace` + `gpui_dockspace` -> `gpui_kit_dockspace`).
+- **Core layout, motion, and close API refinements (`dockspace`)**:
+  - `Dockspace::solve_frame_animated_into` accepts a `MotionFrame` directly (replacing separate timestamp/preference parameters on buffer-reusing animated solves) and caches `LayoutMetrics::pane_sizing` / `chrome_insets` across the outermost solve frame.
+  - `SolvedPane` (`#[non_exhaustive]`) now retains solved `sizing: PaneSizing` and `overflowed: bool` directly, eliminating `RefCell` metric-eavesdropping wrappers in declarative hosts.
+  - `DesktopDragInput::normalize_surface_local` normalizes surface-local desktop samples cleanly once inside `dockspace_os::DesktopSampler`.
+- **Chrome normalization & surface arbitration (`dockspace_chrome`)**:
+  - `HeaderActionSlot`, `TabStripConfig`, `TabMeasurement`, and `PopupMenuConfig` sanitize non-finite (`NaN` / `inf`) and non-positive extents at solver entry points (plus `HeaderActionSlot::try_new` / `.normalized()`), preventing `NaN` values from poisoning retained `PartialEq` host caches.
+  - `TabMemberInfo` and `Dockspace::can_close_tab` / `TabCapabilities` provide authoritative close eligibility without re-implementing `ClosePolicy` / last-tab rules outside core.
+
+### Added
+
+- **Zero-allocation solving, retained sizing & core queries (`dockspace`)**:
+  - Added `SolveBuffers`, `solve_into`, `solve_frame_into`, `solve_frame_animated_into`, core-minted `StaticDragFrame<'a>` (keeping drag preview and commit floating title heights consistent), `SolvedPane::{sizing, overflowed}`, `PaneSizingQuery`, and `Dockspace::{all_items_iter, surfaces_iter, has_tabs, visit_matching_tabs, visit_drag_source_items, drain_events_into, drain_effects_into, can_close_tab, drag_title_source, try_transaction_with_error, effective_motion_enabled}`.
+  - Added `MotionSettings::{effective_preference, is_motion_enabled}`, `DragTarget::is_native_tear_off`, `PendingOrigin`, `CloseRequestResult`, `Dockspace::{request_interactive_close, request_close_detailed, can_close_for_shutdown, pending_plan_for_scope, scope_for_token}`, `DragRestrictions` / `update_drag_with_restrictions`, `can_dock_floating_back` / `can_dock_floating_back_into`, atomic `equalize_junction`, `DragModifiers::from_keys`, `TabGapIdentity` (tracking neighboring visible keys), `TitleSource`, `SurfaceLayerRef`, `SurfaceResizeHit`, `resize_target_at_excluding`, `visible_header_bounds`, and `DockErrorReason`.
+  - Expanded the isolated CI allocation gate (`crates/dockspace/tests/allocations`) to prove **0 heap allocations / 0 bytes** across warmed `solve_into`, active drag/resize frames, animated reflows, closing-drawer animations, event/effect drains, and close preflight.
+- **Front-to-back chrome arbitration, native tab bridging & visual primitives (`dockspace_chrome`)**:
+  - Added `ChromeSurfaceState` and 6-layer `SurfaceHit` arbitration (modal -> overflow popup -> contained floating frames with `raise_floating` pass-through -> island edge docks -> docked edge docks -> main tree), `MeasuredTabStrip` (`reproject` / `reproject_into`), `NativeTabStrip::from_slots` (with full `member_count` gap handling and `AutoScrollStep::needs_slot_resample`), `PopupNavigation<Key>`, `AutoScrollConfig` / `AutoScrollStep`, and clipped drop queries (`drop_slot_at_clipped`, `drop_hit_at_clipped`, `classify_drop_clipped`).
+  - Added shared visual craft & localization helpers: `expand_hit_bounds_in_band` / `expand_hit_bounds_in_band_into`, `SolvedHeader::action_hit_bounds`, `SolvedTabItem::close_hit_bounds`, `concentric_inner_radius`, `relative_luminance_srgb`, `composite_srgb_over`, `prefer_dark_ink_on_srgb`, and `DockLabels` (optional `serde`).
+- **Toolkit-independent host coordinator crate (`dockspace_host`)**:
+  - `session`: `SessionState`, `HostSession`, `SurfaceInstance`, `SessionStamp`, `CoreBinding`, `ReconcilePlan`, `DeliveredWindow`, `rebuild_effects`, `retain_focus_effects`, and atomic `SessionState::run_workspace_transition`.
+  - `close`: `CloseCoordinator`, `PopOutCloseBehavior`, `CloseConflictPolicy`, `ExplicitMainRootClosePolicy`, `PrimaryCommand`, `CloseContext`, `route_or_veto`, and `resolve_batch`.
+  - `drop_guard`, `actions`, `focus`: `PendingDropGuard`, `DropFrame`, `DragOrigin`, `DockAction`, `TabCloseCandidates`, `FocusNavigator`, `FocusCommand`, and `FocusIntent`.
+  - `press`, `chrome_input` (`feature = "chrome"`): `PressTracker`, `PressPolicy`, `SlopMetric`, `ChromeInputStateMachine`, `ChromeEvent`, and `ChromeIntent<'a>` (with 128-round 0-allocation verification).
+  - `gesture`, `drag`, `timing`, `windows`: `GestureCoordinator`, `GesturePhase`, `DragPillDescriptor` / `resolve_drag_pill` / `resolve_external_tab_slot`, `FrameDemand` / `FrameTimer` / `HoverRevealTimer` (`DEFAULT_HOVER_REVEAL_DELAY`), `PlacementSync`, `PreviewMount`, and `prune_node_map` / `prune_surface_map`.
+- **OS multiview hardening (`dockspace_os`)**:
+  - Added lock-free `MonitorCache` (250ms TTL, monotonic refresh sequences, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity vs geometry probing), ordered retryable `apply_provisional_delta` (passthrough & placement before first show), and X11 mutex poison recovery with monotonic `x11_connection_generation()` invalidation.
+- **Host Integration Guide & ADR-0011**:
+  - Added [`docs/HOST_INTEGRATION_GUIDE.md`](docs/HOST_INTEGRATION_GUIDE.md) (crate tier selection, 4-layer ownership table, zero-alloc frame loop blueprint, custom vs native tab strips, and all 14 mandatory cross-adapter invariants) and [`docs/adr/0011-v011-host-coordination-and-zero-alloc-solving.md`](docs/adr/0011-v011-host-coordination-and-zero-alloc-solving.md).
+
+### Changed & Fixed
+
+- **Core (`dockspace`)**:
+  - Reduced multi-surface occlusion checks from $O(N^3)$ to $O(N^2)$, reused closing-drawer trees without per-frame heap allocations, fixed `DragConfigFingerprint` `NaN` equality, preserved mismatched Auto Grid weights, preserved hover-tab dwell under reduced motion, and modularized `interaction.rs` and `resize.rs`.
+- **All four adapters (`gpui_dockspace`, `gpui_kit_dockspace`, `egui_dockspace`, `ratatui-demo`) & demos**:
+  - Migrated all four adapters onto `dockspace_host`, `ChromeSurfaceState` / `NativeTabStrip`, `SolveBuffers` / `SolvedPane.sizing`, `HoverRevealTimer`, `GestureCoordinator`, `resolve_drag_pill`, `SessionState::run_workspace_transition`, `effective_motion_enabled`, and `concentric_inner_radius` / WCAG ink contrast — reducing `>= 1,500` LOC production files across the repository from 5 down to 0.
+  - Eliminated `gpui_dockspace`'s `policy_mut()` drag workaround and floating bottom 5px clip; fixed `KeepIndependent` dock-back to closed primary, `gpui_kit_dockspace` Dock Back false-positives, single-visible-item ghost parity, and cross-window external drops; eliminated `egui_dockspace` $O(N^2)$ pop-out and `tab_scroll_offsets` leaks, fixed overflow double-click release guard, floating shadow clipping, dynamic `on_accent` contrast, and popup `.fade_in(false)`/`.animated(false)`; fixed `ratatui-demo` stale strip panics; and unified instant dirty-dot -> close hover swap, concentric corner radii, `:active` button feedback, and `reduce_motion` parity across all desktop adapters.
+
 ## [0.10.0] - 2026-12-19
 
 Lockstep **Workspace-Scoped Close Approvals, Adapter Sessions & Drop Revalidation** release across all six crates (`dockspace`, `dockspace_chrome`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`), binding deferred work to the workspace and gesture that created it, eliminating allocations from close preflight, and stabilizing persisted layout weights.

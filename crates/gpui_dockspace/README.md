@@ -13,7 +13,7 @@ Official pure [`gpui 0.3`](https://crates.io/crates/gpui) adapter for [`dockspac
 ```toml
 [dependencies]
 gpui = "0.3"
-gpui_dockspace = { version = "0.10", features = ["motion", "serde", "native-multiview"] }
+gpui_dockspace = { version = "0.11", features = ["motion", "serde", "native-multiview"] }
 ```
 
 Implement `DockPanel` on your GPUI `Render` types, register their entities under the `ItemId`s in your layout, and mount `DockSurfaceView` inside your application window:
@@ -26,7 +26,7 @@ let surface = cx.new(|cx| DockSurfaceView::new(workspace.clone(), cx));
 
 ## Highlights
 
-- **Pure official `gpui 0.3`**: depends directly on crates.io `gpui` + `dockspace` + `dockspace_chrome` (+ optional `dockspace_os`), keeping your dependency graph lean.
+- **Pure official `gpui 0.3`**: depends directly on crates.io `gpui` + `dockspace` + `dockspace_chrome` + `dockspace_host` (+ optional `dockspace_os`), keeping your dependency graph lean.
 - **Layered theming & customization**: ships with 13-color `DockPalette` seeds, 7 semantic token groups (`surfaces`, `tabs`, `splitters`, `drawers`, `floating`, `overlays`, `popups`), `DockChromeMetrics` (tab shapes, `Top`/`Bottom`/`None` indicators, `ActiveTab`/`TabBar` scopes, radii, shadows, focus borders), localizable `DockSkinLabels`, optional `serde` typed sparse patches (`DockStylePatch`), transparent canvas support, RTL (`set_direction`), and a pluggable `DockChromeSkin` trait (`DefaultGpuiDockSkin`). See [`docs/THEMING.md`](../../docs/THEMING.md).
 - **IDE-style chrome with no asset setup**: `DockIcon` uses native GPUI vector paths. Panels can supply a dirty indicator, tooltip, toolbar buttons, and custom entries in the tab context and panel actions menus.
 - **Complete editor docking**: bare panes, tab strips with overflow scrolling & context menus, N-ary splits, shared-track grids with atomic 4-way junctions, collapsible `EdgeDock` drawers, contained floating windows, 5-way drop guides, and temporary container/item zoom.
