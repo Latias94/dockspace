@@ -1,6 +1,6 @@
 use dockspace::{
-    Axis, DockSide, DropGuideButton, GuideClusterScope, ItemId, LayoutDirection, SolvedEdgeDock,
-    SolvedFloating,
+    Axis, DockSide, DropGuideButton, GuideClusterScope, ItemId, LayoutDirection, LogicalRect,
+    SolvedEdgeDock, SolvedFloating,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -571,7 +571,15 @@ pub trait DockChromeSkin: 'static {
     ) -> AnyElement {
         let title_height = style.metrics.floating_title_height;
         let border_width = 1.0;
-        let title_radius = ResolvedMetrics::inner(style.metrics.floating_radius, border_width);
+        let title_radius = LogicalRect::new(
+            0.0,
+            0.0,
+            f64::from(style.metrics.floating_radius).max(f64::from(title_height)) * 2.0,
+            f64::from(title_height),
+        )
+        .map_or(0.0, |bounds| {
+            ResolvedMetrics::inner_radius(style.metrics.floating_radius, border_width, bounds)
+        });
         div()
             .size_full()
             .overflow_hidden()

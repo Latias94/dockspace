@@ -424,9 +424,10 @@ impl Painter<'_> {
             }
             let grip = solved.content_bounds;
             let mut title_style = (*self.style).clone();
-            title_style.metrics.floating_radius = ResolvedMetrics::inner(
+            title_style.metrics.floating_radius = ResolvedMetrics::inner_radius(
                 ResolvedMetrics::radius(self.style.metrics.floating_radius, floating.outer_bounds),
                 f32::from(border_width),
+                header,
             );
             self.draw(
                 self.skin.render_title_bar(

@@ -1,25 +1,28 @@
 use dockspace::{
     Axis, DesktopDragInput, DockError, DockSide, DragHoverState, DragModifiers, DragSource,
-    DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, JunctionId, LogicalPoint,
-    LogicalRect, NodeId, ResizeEdge, SolvedOverlay, SplitterAdjustment, SplitterId, SurfaceId,
-    TabDropSlot, TabKey,
+    DragStatus, DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, JunctionId,
+    LogicalPoint, LogicalRect, NodeId, ResizeEdge, SolvedOverlay, SplitterAdjustment, SplitterId,
+    SurfaceId, TabDropSlot, TabKey,
 };
 use gpui::{
     App, Context, CursorStyle, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Task, Window,
 };
+use std::time::Duration;
 
 use super::{DockWorkspace, Metrics, offset_in};
 use crate::element::{DropHit, FrameGeometry, local_point};
 use crate::multiview_bridge::{Stamp, WindowSession, sample_desktop};
 
 use dockspace_host::{
+    drag::{DragPillDescriptor, resolve_drag_pill},
     drop_guard::{DropFrame, PendingDropGuard},
+    gesture::GesturePhase,
     press::{
         Button, MiddleClickTrigger, PointerSample, PressContext, PressOutcome, PressPolicy,
         PressTracker, SlopMetric,
     },
-    timing::FrameDemand,
+    timing::{DEFAULT_HOVER_REVEAL_DELAY, FrameDemand, HoverRevealTimer},
 };
 
 type Viewport = (gpui::WindowId, gpui::Size<Pixels>);
@@ -91,7 +94,6 @@ impl AcceptedDrop {
     }
 }
 
-const CHROME_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(130);
 #[derive(Clone)]
 pub(crate) enum ResizeControl {
     Splitter(SplitterId, Axis),
@@ -135,11 +137,41 @@ pub(crate) enum ResizeHover {
 }
 
 pub(super) struct ChromeHover {
-    stamp: Stamp,
-    tab: Option<(NodeId, TabKey)>,
-    target: Option<ResizeHover>,
-    revealed: bool,
-    _delay: Option<Task<()>>,
+    tab: Option<(Stamp, NodeId, TabKey)>,
+    resize_target: Option<(Stamp, ResizeHover)>,
+    resize_timer: HoverRevealTimer<(Stamp, ResizeHover)>,
+    resize_deadline: Option<Duration>,
+    resize_task: Option<Task<()>>,
+}
+
+impl Default for ChromeHover {
+    fn default() -> Self {
+        Self {
+            tab: None,
+            resize_target: None,
+            resize_timer: HoverRevealTimer::new(DEFAULT_HOVER_REVEAL_DELAY),
+            resize_deadline: None,
+            resize_task: None,
+        }
+    }
+}
+
+impl ChromeHover {
+    fn reset(&mut self) {
+        self.tab = None;
+        self.resize_target = None;
+        self.resize_timer.reset();
+        self.resize_deadline = None;
+        self.resize_task = None;
+    }
+
+    fn has_stamp(&self, stamp: Stamp) -> bool {
+        self.tab.is_some_and(|(s, _, _)| s == stamp)
+            || self
+                .resize_target
+                .as_ref()
+                .is_some_and(|(s, _)| *s == stamp)
+    }
 }
 
 pub(crate) const fn axis_cursor(axis: Axis) -> CursorStyle {
@@ -239,7 +271,7 @@ pub(super) fn tracker() -> PressTracker<Press> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct DragHover {
     stamp: Stamp,
     at: Point<Pixels>,
@@ -248,6 +280,7 @@ pub(super) struct DragHover {
     external: bool,
     gpui_drag: bool,
     modifiers: Modifiers,
+    status: Option<DragStatus>,
 }
 
 pub(super) struct HoverTimer {
@@ -256,11 +289,11 @@ pub(super) struct HoverTimer {
 }
 
 impl DockWorkspace {
-    /// True when a docking or resize gesture is armed or active.
+    /// True when a docking, resize, or external drag gesture is armed or active.
     pub fn has_active_gesture(&self) -> bool {
         self.gesture.is_some()
             || self.press.captured().is_some_and(|p| p.drag.is_some())
-            || self.core.has_active_gesture()
+            || self.gestures.has_active_gesture(&self.core)
     }
 
     /// Cancels all docking gestures and popups, including a tab press below the drag threshold.
@@ -274,12 +307,12 @@ impl DockWorkspace {
         self.press.cancel();
         self.resample = None;
         self.clear_menu(cx);
-        self.chrome_hover = None;
+        self.chrome_hover.reset();
         self.chrome_pointer = None;
         self.hover = None;
         self.hover_timer = None;
         self.drag_scroll_task = None;
-        self.core.cancel_all_gestures();
+        self.gestures.cancel_all(&mut self.core);
     }
 
     pub(crate) fn lost_capture(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
@@ -290,12 +323,12 @@ impl DockWorkspace {
                 .menu
                 .as_ref()
                 .is_some_and(|menu| menu.session.stamp == stamp)
-            || self.hover.is_some_and(|hover| hover.stamp == stamp)
-            || self.chrome_pointer == Some(stamp)
             || self
-                .chrome_hover
+                .hover
                 .as_ref()
                 .is_some_and(|hover| hover.stamp == stamp)
+            || self.chrome_pointer == Some(stamp)
+            || self.chrome_hover.has_stamp(stamp)
         {
             self.cancel_active_gestures(cx);
         }
@@ -308,80 +341,129 @@ impl DockWorkspace {
         target: Option<ResizeHover>,
         cx: &mut Context<Self>,
     ) {
-        if tab.is_none() && target.is_none() {
-            if self
-                .chrome_hover
-                .as_ref()
-                .is_some_and(|hover| hover.stamp == stamp)
-            {
-                self.chrome_hover = None;
-                cx.notify();
-            }
+        if tab.is_none() && target.is_none() && !self.chrome_hover.has_stamp(stamp) {
             return;
         }
-        if self
-            .chrome_hover
-            .as_ref()
-            .is_some_and(|hover| hover.stamp == stamp && hover.target == target)
+        let next_tab = tab.map(|(node, key)| (stamp, node, key));
+        let tab_changed = self.chrome_hover.tab != next_tab;
+        self.chrome_hover.tab = next_tab;
+
+        let next_target = target.map(|hover| (stamp, hover));
+        self.chrome_hover.resize_target.clone_from(&next_target);
+        let now = self.now(cx);
+        let update = self.chrome_hover.resize_timer.update(next_target, now);
+        self.sync_chrome_hover_timer(stamp, update.next_deadline, now, cx);
+        if tab_changed || update.changed {
+            cx.notify();
+        }
+    }
+
+    fn sync_chrome_hover_timer(
+        &mut self,
+        stamp: Stamp,
+        deadline: Option<Duration>,
+        now: Duration,
+        cx: &Context<Self>,
+    ) {
+        if self.chrome_hover.resize_deadline == deadline
+            && (deadline.is_none() || self.chrome_hover.resize_task.is_some())
         {
-            if let Some(hover) = self.chrome_hover.as_mut()
-                && hover.tab != tab
-            {
-                hover.tab = tab;
-                cx.notify();
-            }
             return;
         }
-        let delay = target.as_ref().map(|_| {
+        self.chrome_hover.resize_deadline = deadline;
+        self.chrome_hover.resize_task = deadline.map(|deadline| {
             let session = self.window_session(stamp);
-            let timer = cx.background_executor().timer(CHROME_HOVER_DELAY);
+            let timer = cx.background_executor().timer(deadline.saturating_sub(now));
             cx.spawn(async move |weak, cx| {
                 timer.await;
                 let _ = weak.update(cx, |ws, cx| {
-                    if session.current(ws)
-                        && let Some(hover) = ws
-                            .chrome_hover
-                            .as_mut()
-                            .filter(|hover| hover.stamp == stamp)
-                    {
-                        hover.revealed = true;
-                        cx.notify();
+                    if session.current(ws) {
+                        ws.poll_chrome_hover(stamp, deadline, cx);
                     }
                 });
             })
         });
-        self.chrome_hover = Some(ChromeHover {
-            stamp,
-            tab,
-            target,
-            revealed: false,
-            _delay: delay,
-        });
-        cx.notify();
+    }
+
+    fn poll_chrome_hover(
+        &mut self,
+        stamp: Stamp,
+        expected_deadline: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome_hover.resize_deadline != Some(expected_deadline) {
+            return;
+        }
+        self.chrome_hover.resize_task = None;
+        self.chrome_hover.resize_deadline = None;
+        let now = self.now(cx);
+        let target = self.chrome_hover.resize_target.clone();
+        let update = self.chrome_hover.resize_timer.update(target, now);
+        self.sync_chrome_hover_timer(stamp, update.next_deadline, now, cx);
+        if update.changed {
+            cx.notify();
+        }
     }
 
     pub(crate) fn hovered_tab(&self, stamp: Stamp) -> Option<(NodeId, TabKey)> {
         self.chrome_hover
-            .as_ref()
-            .filter(|hover| hover.stamp == stamp)?
             .tab
+            .filter(|(hovered_stamp, _, _)| *hovered_stamp == stamp)
+            .map(|(_, node, key)| (node, key))
     }
 
     pub(crate) fn resize_hovered(&self, stamp: Stamp, target: &ResizeHover) -> bool {
-        self.chrome_hover.as_ref().is_some_and(|hover| {
-            hover.stamp == stamp && hover.revealed && hover.target.as_ref() == Some(target)
-        })
+        self.chrome_hover
+            .resize_timer
+            .revealed()
+            .is_some_and(|(hovered_stamp, hovered)| *hovered_stamp == stamp && hovered == target)
     }
 
-    pub(crate) fn drag_pointer(&self, stamp: Stamp) -> Option<(LogicalPoint, Modifiers)> {
+    pub(crate) fn drag_pill(
+        &self,
+        stamp: Stamp,
+        window: &Window,
+    ) -> Option<(LogicalPoint, DragSource, DragPillDescriptor<'_>)> {
+        let hover = self
+            .hover
+            .as_ref()
+            .filter(|hover| !hover.external && hover.stamp == stamp)?;
+        let source = self.core.active_drag_source()?;
+        let status = hover.status.as_ref()?;
+        if matches!(
+            status.hover_state,
+            DragHoverState::OwnChrome
+                | DragHoverState::ForeignWindow
+                | DragHoverState::OutsideWorkspace
+        ) {
+            return None;
+        }
+        let modifiers = DragModifiers::from_keys(
+            hover.modifiers.shift,
+            hover.modifiers.alt,
+            self.docking_with_shift,
+        );
+        let pill = resolve_drag_pill(
+            &self.core,
+            status,
+            source,
+            modifiers,
+            self.docking_with_shift,
+            self.supports_live_tear_off(window),
+        );
+        Some((hover.local, source, pill))
+    }
+
+    pub(crate) fn external_drag_pointer(&self, stamp: Stamp) -> Option<LogicalPoint> {
         self.hover
-            .filter(|hover| hover.stamp == stamp)
-            .map(|hover| (hover.local, hover.modifiers))
+            .as_ref()
+            .filter(|hover| hover.external && hover.stamp == stamp)
+            .map(|hover| hover.local)
     }
 
     pub(crate) fn blocks_canvas_input(&self, stamp: Stamp) -> bool {
         self.gesture.is_some_and(|g| g.stamp() == stamp)
-            || self.hover.is_some_and(|h| h.stamp == stamp)
+            || self.hover.as_ref().is_some_and(|h| h.stamp == stamp)
     }
 
     /// Arms an application-rendered drag handle for a bare pane, tab group, or root.
@@ -706,6 +788,7 @@ impl DockWorkspace {
                 Some(*id)
             }
         };
+        self.gestures.end_external_drag(&mut self.core);
         self.gesture = Some(Gesture::Resize {
             stamp,
             moving,
@@ -716,7 +799,7 @@ impl DockWorkspace {
             },
         });
         self.hover = None;
-        self.chrome_hover = None;
+        self.chrome_hover.reset();
         self.clear_menu(cx);
         self.flush_effects(cx);
         Ok(())
@@ -764,6 +847,7 @@ impl DockWorkspace {
             let _ = self.update_external_drag(stamp.surface, event.position, window, cx);
         } else if self
             .hover
+            .as_ref()
             .is_some_and(|hover| hover.external && hover.stamp == stamp)
         {
             self.clear_external_drag(cx);
@@ -924,6 +1008,7 @@ impl DockWorkspace {
     fn commit_pointer_drop(&mut self, origin: Stamp, cx: &mut Context<Self>) {
         let destination = self
             .hover
+            .as_ref()
             .map(|hover| hover.stamp.surface)
             .filter(|&surface| surface != origin.surface);
         let source = self.core.active_drag_source();
@@ -1002,7 +1087,7 @@ impl DockWorkspace {
                     && self
                         .frame(stamp)
                         .is_some_and(|frame| frame.bounds.contains(&at))));
-        let update = self.drag_update(accepted, desktop, blocked, modifiers, cx);
+        let update = self.drag_update(accepted.as_ref(), desktop, blocked, modifiers, cx);
         let floatable = self
             .core
             .active_drag_source()
@@ -1021,7 +1106,8 @@ impl DockWorkspace {
             },
         );
         self.hover = accepted.and_then(|mut hover| {
-            hover.tab = match status.ok()?.hover_state {
+            let status = status.ok()?;
+            hover.tab = match status.hover_state {
                 DragHoverState::Target => update.tab_slot,
                 DragHoverState::PolicyRejected => None,
                 DragHoverState::OwnChrome
@@ -1029,13 +1115,14 @@ impl DockWorkspace {
                 | DragHoverState::OutsideWorkspace => return None,
             };
             hover.modifiers = modifiers;
+            hover.status = Some(status);
             Some(hover)
         });
     }
 
     fn drag_update(
         &self,
-        hover: Option<DragHover>,
+        hover: Option<&DragHover>,
         desktop: Option<DesktopDragInput>,
         blocked: bool,
         modifiers: Modifiers,
@@ -1098,6 +1185,7 @@ impl DockWorkspace {
             external,
             gpui_drag: external && cx.has_active_drag(),
             modifiers: current.modifiers(),
+            status: None,
         })
     }
 
@@ -1130,12 +1218,17 @@ impl DockWorkspace {
             .last_layout(surface)
             .ok_or(DockError::UnknownSurface(surface))?
             .bounds;
+        if self.gestures.phase(&self.core) != GesturePhase::ExternalDrag {
+            self.gesture = None;
+            self.press.cancel();
+            self.gestures.begin_external_drag(&mut self.core);
+        }
         let metrics = Metrics {
             chrome: &self.style.metrics,
             panels: &self.panels,
             cx,
         };
-        let preview = self.core.update_external_drag(
+        let preview = match self.core.update_external_drag(
             surface,
             hover.local,
             bounds,
@@ -1143,7 +1236,13 @@ impl DockWorkspace {
             hover.tab,
             &metrics,
             self.now(cx),
-        )?;
+        ) {
+            Ok(preview) => preview,
+            Err(err) => {
+                self.gestures.end_external_drag(&mut self.core);
+                return Err(err);
+            }
+        };
         self.hover = Some(hover);
         self.flush_effects(cx);
         Ok(preview)
@@ -1187,16 +1286,17 @@ impl DockWorkspace {
 
     /// Clears the external data drag preview.
     pub fn clear_external_drag(&mut self, cx: &mut Context<Self>) {
-        if self.hover.is_some_and(|hover| hover.external) {
+        if self.hover.as_ref().is_some_and(|hover| hover.external) {
             self.hover = None;
         }
-        self.core.clear_external_drag();
+        self.gestures.end_external_drag(&mut self.core);
         self.flush_effects(cx);
     }
 
     pub(crate) fn clear_external_hover(&mut self, stamp: Stamp, cx: &mut Context<Self>) {
         if self
             .hover
+            .as_ref()
             .is_some_and(|hover| hover.external && hover.stamp == stamp)
         {
             self.clear_external_drag(cx);
@@ -1207,6 +1307,7 @@ impl DockWorkspace {
         if !cx.has_active_drag()
             && self
                 .hover
+                .as_ref()
                 .is_some_and(|hover| hover.gpui_drag && hover.stamp == stamp)
         {
             self.clear_external_drag(cx);
@@ -1216,13 +1317,14 @@ impl DockWorkspace {
     pub(super) fn schedule_timer(&mut self, cx: &Context<Self>) {
         let deadline = self
             .hover
+            .as_ref()
             .and_then(|h| self.last_layout(h.stamp.surface))
             .and_then(|layout| FrameDemand::from_frame(&self.core, layout).next_deadline);
         if self.hover_timer.as_ref().map(|timer| timer.deadline) == deadline {
             return;
         }
         self.hover_timer = deadline.and_then(|deadline| {
-            let session = self.window_session(self.hover?.stamp);
+            let session = self.window_session(self.hover.as_ref()?.stamp);
             let timer = cx
                 .background_executor()
                 .timer(deadline.saturating_sub(self.now(cx)));
@@ -1244,6 +1346,7 @@ impl DockWorkspace {
     pub(super) fn schedule_drag_scroll(&mut self, cx: &Context<Self>) {
         let wake = self
             .hover
+            .as_ref()
             .filter(|h| self.core.is_dragging() && !h.external && self.resample.is_none())
             .and_then(|hover| {
                 let (_, step) = self.frame(hover.stamp)?.drag_scroll(
@@ -1256,7 +1359,7 @@ impl DockWorkspace {
         if wake.is_none() {
             self.drag_scroll_task = None;
         } else if self.drag_scroll_task.is_none()
-            && let Some(hover) = self.hover
+            && let Some(hover) = self.hover.as_ref()
             && let Some(deadline) = wake
         {
             let session = self.window_session(hover.stamp);
@@ -1276,28 +1379,27 @@ impl DockWorkspace {
 
     fn poll_drag_scroll(&mut self, cx: &mut Context<Self>) {
         self.drag_scroll_task = None;
-        let Some(hover) = self
+        let Some((stamp, at, local, node)) = self
             .hover
+            .as_ref()
             .filter(|hover| !hover.external && self.core.is_dragging())
+            .and_then(|hover| Some((hover.stamp, hover.at, hover.local, hover.tab?.tabs_node)))
         else {
             return;
         };
-        let Some(node) = hover.tab.map(|tab| tab.tabs_node) else {
-            return;
-        };
-        let Some(handle) = self.windows.get(hover.stamp).and_then(|slot| slot.handle) else {
+        let Some(handle) = self.windows.get(stamp).and_then(|slot| slot.handle) else {
             return;
         };
         let Ok(Some((delta, limit))) = handle.update(cx, |_, window, _| {
-            let frame = self.mounted_frame(hover.stamp, window)?;
-            let DropHit::Gap(slot) = frame.drop_at(self, hover.at, window) else {
+            let frame = self.mounted_frame(stamp, window)?;
+            let DropHit::Gap(slot) = frame.drop_at(self, at, window) else {
                 return None;
             };
             if slot.tabs_node != node {
                 return None;
             }
             let (strip, step) =
-                frame.drag_scroll(hover.local, node, std::time::Duration::from_millis(16))?;
+                frame.drag_scroll(local, node, std::time::Duration::from_millis(16))?;
             step.needs_slot_resample.then_some((
                 step.next_offset - strip.scroll_offset,
                 strip.max_scroll_offset,
@@ -1306,7 +1408,7 @@ impl DockWorkspace {
             return;
         };
         if self.scroll_tabs(node, delta, limit, cx) {
-            self.resample = Some(hover.stamp);
+            self.resample = Some(stamp);
         }
     }
 
@@ -1319,6 +1421,7 @@ impl DockWorkspace {
     ) {
         let Some(node) = self
             .hover
+            .as_ref()
             .filter(|hover| !hover.external && hover.stamp == stamp && self.core.is_dragging())
             .and_then(|hover| hover.tab.map(|tab| tab.tabs_node))
         else {
@@ -1339,11 +1442,15 @@ impl DockWorkspace {
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |ws, cx| {
                 if session.matches(ws, window)
-                    && let Some(hover) = ws.hover.filter(|hover| {
-                        !hover.external && hover.stamp == stamp && ws.core.is_dragging()
-                    })
+                    && let Some((at, modifiers)) = ws
+                        .hover
+                        .as_ref()
+                        .filter(|hover| {
+                            !hover.external && hover.stamp == stamp && ws.core.is_dragging()
+                        })
+                        .map(|hover| (hover.at, hover.modifiers))
                 {
-                    ws.update_drag(stamp, hover.at, hover.modifiers, window, cx);
+                    ws.update_drag(stamp, at, modifiers, window, cx);
                     ws.flush_effects(cx);
                 }
             });
@@ -1352,7 +1459,7 @@ impl DockWorkspace {
 
     fn poll_hover(&mut self, cx: &mut Context<Self>) {
         self.hover_timer = None;
-        let valid = self.hover.is_some_and(|hover| {
+        let valid = self.hover.as_ref().is_some_and(|hover| {
             let Some(slot) = self.windows.get(hover.stamp) else {
                 return false;
             };
@@ -1370,7 +1477,7 @@ impl DockWorkspace {
             self.core.poll_timers(self.now(cx));
         } else if let Some(hover) = self.hover.take() {
             if hover.external {
-                self.core.clear_external_drag();
+                self.gestures.end_external_drag(&mut self.core);
             } else if self.core.is_dragging() {
                 let update = self.drag_update(None, None, true, hover.modifiers, cx);
                 let metrics = Metrics {
@@ -1385,7 +1492,7 @@ impl DockWorkspace {
     }
 
     pub(crate) fn gesture_cursor(&self, stamp: Stamp) -> Option<CursorStyle> {
-        let hovering = self.hover.filter(|hover| hover.stamp == stamp);
+        let hovering = self.hover.as_ref().filter(|hover| hover.stamp == stamp);
         if hovering.is_some_and(|hover| hover.external)
             && self
                 .last_layout(stamp.surface)

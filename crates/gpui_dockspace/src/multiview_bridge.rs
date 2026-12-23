@@ -96,8 +96,7 @@ impl WindowSession {
     }
 
     fn same_document(self, ws: &DockWorkspace) -> bool {
-        self.host_session == ws.session
-            && (ws.binding == dockspace_host::session::CoreBinding::capture(&ws.core))
+        self.host_session == ws.session.session() && ws.session.is_current(&ws.core)
     }
 
     pub(crate) fn current(self, ws: &DockWorkspace) -> bool {
@@ -326,7 +325,7 @@ impl DockWorkspace {
     pub(crate) fn window_session(&self, stamp: Stamp) -> WindowSession {
         WindowSession {
             stamp,
-            host_session: self.session,
+            host_session: self.session.session(),
         }
     }
 
