@@ -976,12 +976,7 @@ const fn splitter_cursor(axis: Axis) -> CursorIcon {
 }
 
 fn zoom_restore_rect(solved: &SurfaceLayout, avail: Rect) -> Option<Rect> {
-    if solved.zoomed.is_none()
-        || solved
-            .main
-            .as_ref()
-            .is_some_and(|tree| tree.tabs.iter().any(|t| t.header_bounds.is_some()))
-    {
+    if !solved.needs_surface_unzoom_fallback() {
         return None;
     }
     let bounds = to_egui_rect(solved.main_bounds, avail);

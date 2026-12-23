@@ -8388,3 +8388,450 @@ fn viewer_zoomable_enforced_for_root_floating_focus_command_and_layout_tabs() {
         Some(ZoomTarget::Node(tabs_node))
     );
 }
+
+#[test]
+fn zoomed_split_with_visible_child_tab_bar_shows_unzoom_and_restores_on_click() {
+    use dockspace::SplitterId;
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+
+    let outer_tab = ItemId::const_new::<1>();
+    let inner_tab = ItemId::const_new::<2>();
+    let inner_bare = ItemId::const_new::<3>();
+
+    let inner_split = DockNode::split(
+        Axis::Vertical,
+        [
+            (DockNode::tabs([inner_tab]), 0.5),
+            (DockNode::pane(inner_bare), 0.5),
+        ],
+    )
+    .unwrap();
+    let outer_split = DockNode::split(
+        Axis::Horizontal,
+        [
+            (DockNode::central_tabs([outer_tab]), 0.4),
+            (inner_split, 0.6),
+        ],
+    )
+    .unwrap();
+
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::single(outer_split), DockPolicy::default()).unwrap();
+    let style = EguiDockStyle::default();
+    ws.set_style(style.clone());
+    let mut viewer = TestViewer::new(&[
+        (outer_tab, "Outer"),
+        (inner_tab, "InnerTab"),
+        (inner_bare, "InnerBare"),
+    ]);
+    let mut h = HeadlessHarness::new(920.0, 620.0);
+    h.ctx.all_styles_mut(|egui_style| {
+        egui_style.interaction.tooltip_delay = 0.0;
+        egui_style.interaction.show_tooltips_only_when_still = false;
+    });
+    h.step_idle(&mut ws, &mut viewer);
+
+    let inner_tabs_node = ws.dockspace().item_location(inner_tab).unwrap().node;
+    let inner_split_node = main_tree(&ws)
+        .splitters
+        .iter()
+        .find_map(|s| match s.id {
+            SplitterId::Split { node, .. } if s.axis == Axis::Vertical => Some(node),
+            _ => None,
+        })
+        .expect("vertical inner split node");
+    assert_ne!(inner_split_node, inner_tabs_node);
+
+    ws.dockspace_mut()
+        .zoom(MAIN_SURFACE, ZoomTarget::Node(inner_split_node))
+        .unwrap();
+    let zoomed_frame = h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(inner_split_node))
+    );
+    assert_eq!(
+        viewer.rendered_items,
+        [inner_tab, inner_bare],
+        "zoomed split should render only its own children"
+    );
+    assert!(
+        !ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .needs_surface_unzoom_fallback(),
+        "visible child tab bar satisfies unzoom affordance without surface fallback pill"
+    );
+    let main_bounds = ws.last_layout(MAIN_SURFACE).unwrap().main_bounds;
+    let main_rect = Rect::from_min_size(
+        Pos2::new(main_bounds.x() as f32, main_bounds.y() as f32),
+        Vec2::new(main_bounds.width() as f32, main_bounds.height() as f32),
+    );
+    assert!(
+        painted_rects(&zoomed_frame)
+            .find(|r| {
+                r.fill == style.theme.drawers.mode_pill_bg
+                    && (r.rect.width() - 20.0).abs() < 0.01
+                    && (r.rect.height() - 20.0).abs() < 0.01
+                    && main_rect.contains_rect(r.rect)
+            })
+            .is_none(),
+        "headerless fallback pill must not render when zoomed split has a visible child tab bar"
+    );
+
+    let zoom_btn = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, inner_tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .expect("visible child tab bar must show Unzoom action"),
+    );
+    // Hovering the header button confirms it presents ActionIcon::Unzoom ("Restore container").
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(zoom_btn)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let hovered = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&hovered, &style.labels.restore_container).is_some(),
+        "child tab bar zoom button must present Unzoom tooltip while parent split is zoomed"
+    );
+    assert!(
+        text_center(&hovered, &style.labels.zoom_container).is_none(),
+        "child tab bar must not present Zoom tooltip while parent split is zoomed"
+    );
+
+    // Clicking the child tab bar Unzoom button restores the full layout instead of re-zooming child.
+    h.click(&mut ws, &mut viewer, zoom_btn);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+    assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
+    assert!(viewer.rendered_items.contains(&outer_tab));
+    assert!(viewer.rendered_items.contains(&inner_tab));
+    assert!(viewer.rendered_items.contains(&inner_bare));
+}
+
+#[test]
+fn right_click_unselected_zoomable_tab_while_selected_non_zoomable_selects_and_zooms() {
+    use dockspace::ItemPolicyRule;
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+
+    let viewer_fixed = ItemId::const_new::<1>();
+    let policy_fixed = ItemId::const_new::<2>();
+    let zoomable = ItemId::const_new::<3>();
+
+    let policy = DockPolicy::default()
+        .with_item_rule(policy_fixed, ItemPolicyRule::default().with_zoomable(false));
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([
+            viewer_fixed,
+            policy_fixed,
+            zoomable,
+        ])),
+        policy,
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[
+        (viewer_fixed, "ViewerFixed"),
+        (policy_fixed, "PolicyFixed"),
+        (zoomable, "Zoomable"),
+    ]);
+    viewer.non_zoomable.insert(viewer_fixed);
+
+    let mut h = HeadlessHarness::new(860.0, 560.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let tabs_node = main_tree(&ws).tabs[0].node;
+    assert_eq!(
+        ws.dockspace().selected_tab(tabs_node),
+        Some(TabKey::Item(viewer_fixed))
+    );
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_none(),
+        "header Zoom button must be omitted while viewer non-zoomable tab is selected"
+    );
+
+    // 1. Right-click unselected zoomable tab while viewer-non-zoomable tab is selected.
+    let zoomable_tab = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(zoomable));
+    h.right_click(&mut ws, &mut viewer, zoomable_tab);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    let zoom_item = text_center(&menu, "Zoom")
+        .expect("right-clicking unselected zoomable tab must expose Zoom");
+
+    h.click(&mut ws, &mut viewer, zoom_item);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().selected_tab(tabs_node),
+        Some(TabKey::Item(zoomable)),
+        "clicking Zoom on unselected tab must atomically select that tab"
+    );
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(tabs_node))
+    );
+    assert_eq!(viewer.rendered_items, [zoomable]);
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(tabs_node));
+
+    // 2. Unzoom, select core-policy non-zoomable tab, and repeat right-click Zoom on unselected tab.
+    ws.dockspace_mut().unzoom(MAIN_SURFACE).unwrap();
+    ws.dockspace_mut()
+        .select_tab(tabs_node, TabKey::Item(policy_fixed))
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().selected_tab(tabs_node),
+        Some(TabKey::Item(policy_fixed))
+    );
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_none(),
+        "header Zoom button must be omitted while policy non-zoomable tab is selected"
+    );
+
+    let zoomable_tab = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(zoomable));
+    h.right_click(&mut ws, &mut viewer, zoomable_tab);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    let zoom_item = text_center(&menu, "Zoom")
+        .expect("right-clicking unselected zoomable tab must expose Zoom even under core policy");
+
+    h.click(&mut ws, &mut viewer, zoom_item);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().selected_tab(tabs_node),
+        Some(TabKey::Item(zoomable))
+    );
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(tabs_node))
+    );
+    assert_eq!(viewer.rendered_items, [zoomable]);
+}
+
+#[test]
+fn consecutive_same_frame_focus_tab_commands_advance_without_intermediate_show() {
+    use egui_dockspace::dockspace_host::focus::FocusCommand;
+
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
+
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([a, b, c])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(a, "A"), (b, "B"), (c, "C")]);
+    let mut h = HeadlessHarness::new(820.0, 520.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let tabs_node = main_tree(&ws).tabs[0].node;
+    assert_eq!(ws.dockspace().selected_tab(tabs_node), Some(a.into()));
+
+    // No intermediate show() / step_idle() between any of these calls.
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusTabRight, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(tabs_node), Some(b.into()));
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusTabRight, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(tabs_node), Some(c.into()));
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusTabLeft, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(tabs_node), Some(b.into()));
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusFirstTab, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(tabs_node), Some(a.into()));
+
+    assert!(
+        !ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusFirstTab, &mut viewer),
+        "repeating FocusFirstTab when already on first tab must return false"
+    );
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusLastTab, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(tabs_node), Some(c.into()));
+
+    assert!(
+        !ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusLastTab, &mut viewer),
+        "repeating FocusLastTab when already on last tab must return false"
+    );
+}
+
+#[test]
+fn hidden_non_zoomable_item_does_not_block_zooming_visible_items_in_split_float_or_layout_tab() {
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+    use egui_dockspace::dockspace_host::a11y::{A11yActionOwner, A11yIdentity, A11yTree};
+    use egui_dockspace::dockspace_host::focus::FocusCommand;
+
+    let plain = ItemId::const_new::<1>();
+    let layout_ok = ItemId::const_new::<2>();
+    let layout_hidden_fixed = ItemId::const_new::<3>();
+    let float_ok = ItemId::const_new::<4>();
+    let float_hidden_fixed = ItemId::const_new::<5>();
+    let split_fid = FloatingId::const_new::<1>();
+    let float_root = RootId::const_new::<2>();
+
+    let sub_layout = DockNode::split(
+        Axis::Horizontal,
+        [
+            (DockNode::pane(layout_ok), 0.5),
+            (DockNode::pane(layout_hidden_fixed), 0.5),
+        ],
+    )
+    .unwrap();
+    let float_split = DockNode::split(
+        Axis::Horizontal,
+        [
+            (DockNode::pane(float_ok), 0.5),
+            (DockNode::pane(float_hidden_fixed), 0.5),
+        ],
+    )
+    .unwrap();
+
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::central_composed_tabs([plain.into(), sub_layout.named_tab("SubLayout")])
+                .with_selected(1),
+        ),
+    )
+    .with_floating(FloatingSpec::new(
+        split_fid,
+        DockRoot::new(float_root, float_split).with_title("Split Float"),
+        LogicalRect::new(40.0, 260.0, 360.0, 220.0).unwrap(),
+    ));
+
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (plain, "Plain"),
+        (layout_ok, "LayoutOk"),
+        (layout_hidden_fixed, "LayoutHiddenFixed"),
+        (float_ok, "FloatOk"),
+        (float_hidden_fixed, "FloatHiddenFixed"),
+    ]);
+    viewer.non_zoomable.insert(layout_hidden_fixed);
+    viewer.non_zoomable.insert(float_hidden_fixed);
+
+    ws.dockspace_mut()
+        .set_item_visibility(layout_hidden_fixed, false)
+        .unwrap();
+    ws.dockspace_mut()
+        .set_item_visibility(float_hidden_fixed, false)
+        .unwrap();
+
+    let mut h = HeadlessHarness::new(920.0, 620.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let tabs_node = main_tree(&ws).tabs[0].node;
+    let layout_key = main_tree(&ws).tabs[0]
+        .selected
+        .expect("selected layout tab key");
+    assert!(matches!(layout_key, TabKey::Layout(_)));
+
+    // 1. TabKey::Layout with hidden non-zoomable item still allows zooming via header, menu, and ToggleZoom.
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_some(),
+        "hidden non-zoomable item inside layout tab must not hide header Zoom button"
+    );
+
+    let layout_tab_center = tab_body_center(&ws, MAIN_SURFACE, tabs_node, layout_key);
+    h.right_click(&mut ws, &mut viewer, layout_tab_center);
+    let tab_ctx = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&tab_ctx, "Zoom").is_some(),
+        "hidden non-zoomable item inside layout tab must not omit Zoom from tab context menu"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    assert!(
+        ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer),
+        "ToggleZoom must succeed when only hidden item in layout tab is non-zoomable"
+    );
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(tabs_node))
+    );
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+
+    // 2. Split floating root with hidden non-zoomable item still allows zooming via floating titlebar menu.
+    let mut tree = A11yTree::new();
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    let menu_idx = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::Floating(split_fid),
+            HeaderActionId::PaneMenu,
+        ))
+        .expect("floating header menu action in a11y tree");
+    let float_menu_btn = rect_center(tree.get(menu_idx).unwrap().bounds);
+    h.click(&mut ws, &mut viewer, float_menu_btn);
+    let float_menu = h.step_idle(&mut ws, &mut viewer);
+    let float_zoom = text_center(&float_menu, "Zoom")
+        .expect("hidden non-zoomable item inside floating split must not omit Zoom");
+    h.click(&mut ws, &mut viewer, float_zoom);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Root(float_root))
+    );
+
+    // 3. Re-showing the non-zoomable items immediately blocks zooming again.
+    ws.dockspace_mut().unzoom(MAIN_SURFACE).unwrap();
+    ws.dockspace_mut()
+        .set_item_visibility(layout_hidden_fixed, true)
+        .unwrap();
+    ws.dockspace_mut()
+        .set_item_visibility(float_hidden_fixed, true)
+        .unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    let layout_tab_center = tab_body_center(&ws, MAIN_SURFACE, tabs_node, layout_key);
+    h.click(&mut ws, &mut viewer, layout_tab_center);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(tabs_node));
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_none(),
+        "visible non-zoomable item inside layout tab must block header Zoom"
+    );
+    assert!(
+        !ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer),
+        "ToggleZoom must reject layout tab once non-zoomable item becomes visible"
+    );
+
+    let mut tree = A11yTree::new();
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    let menu_idx = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::Floating(split_fid),
+            HeaderActionId::PaneMenu,
+        ))
+        .expect("floating header menu action in a11y tree");
+    h.click(
+        &mut ws,
+        &mut viewer,
+        rect_center(tree.get(menu_idx).unwrap().bounds),
+    );
+    let float_menu_blocked = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&float_menu_blocked, "Zoom").is_none(),
+        "visible non-zoomable item inside floating split must omit Zoom from floating menu"
+    );
+}

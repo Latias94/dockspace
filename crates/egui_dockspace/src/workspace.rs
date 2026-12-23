@@ -29,9 +29,9 @@ use crate::multiview::{NativeViewportHandles, NoNativeHandles};
 use crate::pane::PaneViewer;
 use crate::style::{EguiDockStyle, ResolvedMetrics};
 use dockspace::{
-    CloseScope, DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy,
-    Dockspace, ItemId, LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabKey, WorkspaceInstanceId, ZoomTarget,
+    DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy, Dockspace, ItemId,
+    LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId, SurfaceId, SurfaceKind, SurfaceLayout,
+    TabKey, WorkspaceInstanceId, ZoomTarget,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -878,28 +878,13 @@ pub const fn main_surface() -> SurfaceId {
 
 pub(super) fn viewer_allows_zoom(
     core: &Dockspace,
+    surface: SurfaceId,
     target: ZoomTarget,
     explicit_key: Option<TabKey>,
     viewer: &impl PaneViewer,
 ) -> bool {
-    let scope_allows = |scope: CloseScope| {
-        let mut nonempty = false;
-        core.all_in_scope(scope, |item| {
-            nonempty = true;
-            viewer.zoomable(item)
-        })
-        .unwrap_or(false)
-            && nonempty
-    };
-    match target {
-        ZoomTarget::Item(item) => viewer.zoomable(item),
-        ZoomTarget::Node(node) => match explicit_key.or_else(|| core.selected_tab(node)) {
-            Some(TabKey::Item(item)) => viewer.zoomable(item),
-            Some(TabKey::Layout(sub)) => scope_allows(CloseScope::Node(sub)),
-            None => scope_allows(CloseScope::Node(node)),
-        },
-        ZoomTarget::Root(root) => scope_allows(CloseScope::Root(root)),
-    }
+    core.can_zoom_with(surface, target, explicit_key, |item| viewer.zoomable(item))
+        .is_ok()
 }
 
 #[cfg(test)]

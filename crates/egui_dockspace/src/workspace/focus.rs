@@ -330,10 +330,10 @@ impl EguiDockWorkspace {
             }
             FocusIntent::Action(action) => match action {
                 DockAction::SelectTab(node, key) => {
-                    if let Some(ctx) = ctx {
-                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-                    }
-                    if self.dockspace.select_tab(node, key).is_ok() {
+                    if self.dockspace.select_tab(node, key).unwrap_or(false) {
+                        if let Some(ctx) = ctx {
+                            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                        }
                         self.drain_core_outputs();
                         self.focus_tab(surface, node, key);
                         if let Some(ctx) = ctx {
@@ -349,10 +349,29 @@ impl EguiDockWorkspace {
                     .is_ok(),
                 DockAction::Close(scope) => self.request_interactive_close(scope, viewer).is_ok(),
                 DockAction::Zoom(surf, target) => {
-                    if super::viewer_allows_zoom(&self.dockspace, target, None, viewer)
+                    if super::viewer_allows_zoom(&self.dockspace, surf, target, None, viewer)
                         && self.dockspace.zoom(surf, target).is_ok()
                     {
                         self.drain_core_outputs();
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                DockAction::ZoomTab(surf, tabs, key) => {
+                    if super::viewer_allows_zoom(
+                        &self.dockspace,
+                        surf,
+                        ZoomTarget::Node(tabs),
+                        Some(key),
+                        viewer,
+                    ) && self.dockspace.zoom_tab(surf, tabs, key).is_ok()
+                    {
+                        self.drain_core_outputs();
+                        self.focus_tab(surf, tabs, key);
                         if let Some(ctx) = ctx {
                             ctx.request_repaint();
                         }
