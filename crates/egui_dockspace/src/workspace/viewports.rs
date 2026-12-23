@@ -12,8 +12,8 @@ use crate::multiview::{
 };
 #[cfg(feature = "native-multiview")]
 use crate::multiview::{
-    NativePlacementResult, NativePlacementUpdate, NativeViewportHandles,
-    apply_native_viewport_placement, native_viewport_placement,
+    NativePlacementUpdate, NativeViewportHandles, apply_native_viewport_placement,
+    apply_provisional_window_update, native_viewport_placement,
 };
 use crate::pane::PaneViewer;
 use dockspace::{
@@ -21,28 +21,63 @@ use dockspace::{
     ViewportPlacement,
 };
 use dockspace_chrome::{ContentSlotSpec, HeaderActionId, HeaderActionSlot, SolvedHeader};
+#[cfg(feature = "native-multiview")]
+use dockspace_host::placement::ObservedPlacement;
 use dockspace_host::{
+    menus::pop_out_leaves_open_item,
     session::{
         DeliveredWindow, ExistingWindowSlot, ReconcilePlan, SurfaceInstance, WindowSlotState,
     },
-    windows::{PlacementSync, prune_node_map},
+    windows::{PlacementSync, ProvisionalCoordinator, ProvisionalTransition, prune_node_map},
 };
+#[cfg(feature = "native-multiview")]
+use dockspace_os::ProvisionalWindowState;
 use egui::{
     Context, CursorIcon, FontId, Id, LayerId, Layout, Order, PointerButton, Rect, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand, ViewportId,
 };
-use std::ops::ControlFlow;
 #[cfg(feature = "native-multiview")]
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub(super) struct ProvisionalViewportState {
-    pub(super) surface: SurfaceId,
-    pub(super) bounds: PhysicalRect,
+    pub(super) coordinator: ProvisionalCoordinator,
     pub(super) title: String,
-    pub(super) visible: bool,
     #[cfg(feature = "native-multiview")]
-    pub(super) native_configured: bool,
+    pub(super) native_state: ProvisionalWindowState,
+}
+
+impl ProvisionalViewportState {
+    pub(super) const fn new(surface: SurfaceId, bounds: PhysicalRect, title: String) -> Self {
+        Self {
+            coordinator: ProvisionalCoordinator::new(surface, bounds),
+            title,
+            #[cfg(feature = "native-multiview")]
+            native_state: ProvisionalWindowState {
+                placement: None,
+                visible: None,
+                passthrough: None,
+                native_configured: false,
+                connection_generation: 0,
+            },
+        }
+    }
+
+    pub(super) const fn surface(&self) -> SurfaceId {
+        self.coordinator.surface()
+    }
+
+    pub(super) const fn bounds(&self) -> PhysicalRect {
+        self.coordinator.desired().bounds
+    }
+
+    pub(super) const fn desired_visible(&self) -> bool {
+        self.coordinator.desired().visible
+    }
+
+    pub(super) fn is_effectively_visible(&self) -> bool {
+        self.coordinator.is_effectively_visible()
+    }
 }
 
 #[derive(Default)]
@@ -326,13 +361,13 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
         if let Some(prov) = self.provisional.clone() {
-            let prov_vid = self.viewport_id(prov.surface);
+            let prov_vid = self.viewport_id(prov.surface());
             if ctx.embed_viewports() {
-                if prov.visible {
+                if prov.desired_visible() {
                     ctx.show_viewport_immediate(
                         prov_vid,
                         provisional_viewport_builder(
-                            prov.bounds,
+                            prov.bounds(),
                             &prov.title,
                             true,
                             EguiScale::current(ctx).units(),
@@ -343,13 +378,13 @@ impl EguiDockWorkspace {
                 }
             } else {
                 #[cfg(feature = "native-multiview")]
-                let native_managed = handles.is_some() && prov.native_configured;
+                let native_managed = handles.is_some() && prov.native_state.native_configured;
                 #[cfg(not(feature = "native-multiview"))]
                 let native_managed = false;
                 let builder = provisional_viewport_builder(
-                    prov.bounds,
+                    prov.bounds(),
                     &prov.title,
-                    prov.visible,
+                    prov.desired_visible(),
                     EguiScale::current(ctx).units(),
                     native_managed,
                 );
@@ -359,18 +394,25 @@ impl EguiDockWorkspace {
                         && let Some(handles) = handles
                         && let Some(state) = &mut self.provisional
                     {
-                        state.native_configured = handles.update_provisional_window(
-                            prov_vid,
-                            state.bounds,
-                            state.visible,
-                            state.native_configured,
-                        );
-                        if !state.native_configured {
-                            ctx.request_repaint_after(Duration::from_millis(16));
+                        state.coordinator.set_native_managed(true);
+                        if let Some(target) = state.coordinator.pending_target() {
+                            let ok = apply_provisional_window_update(
+                                handles,
+                                prov_vid,
+                                target,
+                                &mut state.native_state,
+                            );
+                            if state.coordinator.record_apply_result(target, ok, false)
+                                == ProvisionalTransition::Retry
+                            {
+                                ctx.request_repaint_after(Duration::from_millis(16));
+                            }
                         }
                     }
                     let _ = class;
-                    self.render_provisional(&prov, ghost_ui, viewer);
+                    if let Some(current) = self.provisional.clone() {
+                        self.render_provisional(&current, ghost_ui, viewer);
+                    }
                 });
             }
         }
@@ -383,13 +425,13 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
     ) {
         let preview_item = self.preview.live_item();
-        if !prov.visible
+        if !prov.is_effectively_visible()
             || self.preview.omit_source() != preview_item
             || preview_item.is_some_and(|item| !self.mark_item_rendered(ui.ctx(), item))
         {
             return;
         }
-        let style = self.resolve_style(prov.surface, ui.visuals());
+        let style = self.resolve_style(prov.surface(), ui.visuals());
         let rect = ui.available_rect_before_wrap();
         if rect.width() <= 4.0 || rect.height() <= 4.0 {
             return;
@@ -413,7 +455,7 @@ impl EguiDockWorkspace {
                     crate::pane::hint(&style.labels.provisional_footer, &style)
                         .with_tag_value(crate::pane::PREVIEW_DIRECTION, self.direction),
                 )
-                .id_salt(self.widget_id(("provisional", prov.surface)))
+                .id_salt(self.widget_id(("provisional", prov.surface())))
                 .max_rect(inner)
                 .layout(Layout::top_down(egui::Align::Min)),
         );
@@ -550,7 +592,7 @@ impl EguiDockWorkspace {
         } else {
             self.provisional
                 .as_ref()
-                .map(|p| self.viewport_id(p.surface))
+                .map(|p| self.viewport_id(p.surface()))
         };
         self.hosted_pop_outs
             .values()
@@ -630,7 +672,12 @@ impl EguiDockWorkspace {
     }
 
     pub(super) fn finish_viewport_reconcile(&mut self, mut outcome: ReconcileOutcome) {
-        self.placement_sync.clear();
+        self.placement_sync
+            .retain(|&id, _| self.dockspace.surface_kind(id) == Some(SurfaceKind::PopOut));
+        for state in self.placement_sync.values_mut() {
+            state.sync.clear_for_unplaced_surface(None);
+            state.restore_requested = false;
+        }
         self.provisional = None;
         self.initial_pop_out_placements.clear();
         let primary_mount = self.surface_mounts.remove(&self.bound_primary);
@@ -761,6 +808,7 @@ impl EguiDockWorkspace {
                     self.focused_bare_panes.remove(&surface);
                     self.divider_hovers.remove(&surface);
                     self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
+                    self.chrome_states.remove(&surface);
                     self.pending_tab_reveals
                         .retain(|(sid, _), _| *sid != surface);
                     self.revealed_closes.retain(|(sid, _), _| *sid != surface);
@@ -773,7 +821,7 @@ impl EguiDockWorkspace {
                     if self
                         .provisional
                         .as_ref()
-                        .is_some_and(|p| p.surface == surface)
+                        .is_some_and(|p| p.surface() == surface)
                     {
                         self.provisional = None;
                         self.preview.release();
@@ -788,31 +836,41 @@ impl EguiDockWorkspace {
                     if let Some(source) = self.dockspace.active_drag_source() {
                         self.preview.acquire(&self.dockspace, source, None);
                     }
-                    self.provisional = Some(ProvisionalViewportState {
-                        surface,
-                        bounds,
-                        title: title.unwrap_or_else(|| match &self.gesture {
-                            Gesture::Drag { title, .. } => title.clone(),
-                            _ => String::new(),
-                        }),
-                        visible: true,
-                        #[cfg(feature = "native-multiview")]
-                        native_configured: false,
+                    let title = title.unwrap_or_else(|| match &self.gesture {
+                        Gesture::Drag { title, .. } => title.clone(),
+                        _ => String::new(),
                     });
+                    self.provisional = Some(ProvisionalViewportState::new(surface, bounds, title));
                 }
-                DockEffect::MoveSurface { surface, bounds } => {
+                effect @ (DockEffect::MoveSurface { .. }
+                | DockEffect::SetSurfaceVisible { .. }
+                | DockEffect::SetSurfacePassthrough { .. }) => {
                     if let Some(prov) = &mut self.provisional
-                        && prov.surface == surface
+                        && let transition = prov.coordinator.apply_effect(&effect)
                     {
-                        prov.bounds = bounds;
+                        if transition == ProvisionalTransition::ReleasePreviewIfHidden {
+                            self.preview.release();
+                        } else if matches!(
+                            effect,
+                            DockEffect::SetSurfaceVisible {
+                                surface,
+                                visible: true,
+                            } if surface == prov.surface()
+                        ) {
+                            self.preview.release();
+                            if let Some(source) = self.dockspace.active_drag_source() {
+                                self.preview.acquire(&self.dockspace, source, None);
+                            }
+                        }
                     }
                 }
                 DockEffect::UpdateSurfacePlacement { surface, placement } => {
                     if let Some(initial) = self.initial_pop_out_placements.get_mut(&surface) {
                         *initial = InitialPopOutPlacement::Saved(placement);
                     } else if self.host_effects.is_none() {
-                        self.placement_sync
-                            .insert(surface, PopOutPlacement::new(placement));
+                        let entry = self.placement_sync.entry(surface).or_default();
+                        entry.sync.request(placement, false);
+                        entry.restore_requested = false;
                     }
                 }
                 DockEffect::UpdateSurfaceTitle { surface, title } => {
@@ -821,18 +879,6 @@ impl EguiDockWorkspace {
                     }
                     self.set_pop_out_title(surface, title);
                 }
-                DockEffect::SetSurfaceVisible { surface, visible } => {
-                    if let Some(prov) = &mut self.provisional
-                        && prov.surface == surface
-                    {
-                        prov.visible = visible;
-                        self.preview.release();
-                        if visible && let Some(source) = self.dockspace.active_drag_source() {
-                            self.preview.acquire(&self.dockspace, source, None);
-                        }
-                    }
-                }
-                DockEffect::SetSurfacePassthrough { .. } => {}
                 DockEffect::ActivateSurface { surface } => {
                     self.queue_managed_focus(surface);
                 }
@@ -898,6 +944,7 @@ impl EguiDockWorkspace {
             match apply_native_viewport_placement(vid, placement, handles) {
                 NativePlacementUpdate::Applied(placement) => {
                     pending.sync.acknowledge(write, true);
+                    pending.sync.seed_applied(placement, false);
                     let _ = self.dockspace.record_viewport_placement(surface, placement);
                     return true;
                 }
@@ -978,28 +1025,25 @@ impl EguiDockWorkspace {
             if let Some(previous) = previous
                 && sync.applied().is_none_or(|w| w.placement != previous)
             {
-                sync.request(previous, false);
-                if let Some(write) = sync.pending() {
-                    sync.acknowledge(write, true);
-                }
+                sync.seed_applied(previous, false);
             }
             sync.observe(placement, false)
                 .or_else(|| previous.is_none().then_some(placement))
         };
         #[cfg(feature = "native-multiview")]
-        let placement = match handles.map_or(NativePlacementResult::Unavailable, |h| {
+        let placement = match handles.and_then(|h| {
             native_viewport_placement(
                 vid,
                 ctx.input(|i| i.viewport().native_pixels_per_point.unwrap_or(ppp)),
                 h,
             )
         }) {
-            NativePlacementResult::Ready(p) => Some(p),
-            NativePlacementResult::StateOnly(state) => previous
+            Some(ObservedPlacement::Ready(p)) => Some(p),
+            Some(ObservedPlacement::StateOnly(state)) => previous
                 .or_else(egui_placement)
                 .map(|placement| placement.with_state(state)),
-            NativePlacementResult::Minimized => None,
-            NativePlacementResult::Unavailable => fallback(),
+            Some(ObservedPlacement::Minimized) => None,
+            None => fallback(),
         };
         #[cfg(not(feature = "native-multiview"))]
         let placement = {
@@ -1014,36 +1058,7 @@ impl EguiDockWorkspace {
     }
 
     pub(super) fn can_pop_out_from(&self, surface: SurfaceId, source: DragSource) -> bool {
-        if self.dockspace.can_pop_out(source).is_err() {
-            return false;
-        }
-        if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
-            return true;
-        }
-
-        let mut moved = 0usize;
-        if self
-            .dockspace
-            .visit_drag_source_items(source, |item| {
-                moved += usize::from(self.dockspace.is_item_open(item));
-                ControlFlow::<()>::Continue(())
-            })
-            .is_err()
-        {
-            return false;
-        }
-        let mut remaining = moved;
-        self.dockspace
-            .visit_scope_items(CloseScope::Surface(surface), |item| {
-                if self.dockspace.is_item_open(item) {
-                    if remaining == 0 {
-                        return ControlFlow::Break(());
-                    }
-                    remaining -= 1;
-                }
-                ControlFlow::Continue(())
-            })
-            .is_ok_and(|flow| flow.is_break())
+        pop_out_leaves_open_item(&self.dockspace, surface, source)
     }
 }
 

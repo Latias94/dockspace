@@ -145,14 +145,15 @@ impl EguiDockWorkspace {
                 let dirty = self.tab_is_dirty(m.key, viewer);
                 let shared_slot = style.metrics.tab_strip.close_button_extent > 0.0;
                 TabMeasurement::new(f64::from(w))
-                    .with_leading(if matches!(m.key, TabKey::Layout(_)) {
+                    .with_leading(if m.pinned || matches!(m.key, TabKey::Layout(_)) {
                         LAYOUT_ICON_WIDTH
                     } else {
                         0.0
                     })
                     .with_closable(
-                        !self.dockspace.policy().locked
-                            && self.dockspace.can_close_scope(m.key.close_scope()).is_ok()
+                        !m.pinned
+                            && !self.dockspace.policy().locked
+                            && self.dockspace.can_close_tab(tabs.node, m.key)
                             && self
                                 .dockspace
                                 .all_in_scope(m.key.close_scope(), |item| viewer.closable(item))
@@ -393,7 +394,17 @@ impl EguiDockWorkspace {
                 .leading_slot()
                 .and_then(|slot| paint_slot(&tab_painter, slot, avail))
             {
-                paint_action_icon(&painter, bounds.center(), ActionIcon::LayoutGrid, color);
+                let icon = if tab.pinned {
+                    ActionIcon::Pin
+                } else {
+                    ActionIcon::LayoutGrid
+                };
+                let icon_color = if tab.pinned && tab.selected && focused {
+                    tokens.active_indicator
+                } else {
+                    color
+                };
+                paint_action_icon(&painter, bounds.center(), icon, icon_color);
             }
             let mut label_truncated = true;
             if let Some((text_painter, bounds)) = paint_slot(&tab_painter, tab.label_slot(), avail)

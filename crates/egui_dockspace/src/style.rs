@@ -1,6 +1,6 @@
 //! Theme seeds, semantic tokens, sizing and localized labels for dock workspaces.
 
-use dockspace_chrome::{TabStripConfig, composite_srgb_over, prefer_dark_ink_on_srgb};
+use dockspace_chrome::{Srgba8, TabStripConfig, is_dark_srgb, prefer_dark_ink_over};
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
 #[cfg(feature = "serde")]
@@ -179,9 +179,11 @@ impl EguiDockPalette {
         let surface = rgb([24, 27, 34], [250, 251, 253]);
         let [bg_r, bg_g, bg_b, _] = surface.to_srgba_unmultiplied();
         let [fg_r, fg_g, fg_b, _] = accent.to_srgba_unmultiplied();
-        let [r, g, b] = composite_srgb_over([fg_r, fg_g, fg_b, GUIDE_ALPHA], [bg_r, bg_g, bg_b]);
         // Choose the larger WCAG contrast ratio against the composited guide.
-        let on_accent = if prefer_dark_ink_on_srgb(r, g, b) {
+        let on_accent = if prefer_dark_ink_over(
+            Srgba8::rgba(fg_r, fg_g, fg_b, GUIDE_ALPHA),
+            [bg_r, bg_g, bg_b],
+        ) {
             Color32::BLACK
         } else {
             Color32::WHITE
@@ -214,7 +216,7 @@ impl Default for EguiDockPalette {
 }
 fn is_dark(color: Color32) -> bool {
     let [red, green, blue, _] = color.to_srgba_unmultiplied();
-    299 * u32::from(red) + 587 * u32::from(green) + 114 * u32::from(blue) < 128_000
+    is_dark_srgb(red, green, blue)
 }
 const GUIDE_ALPHA: u8 = 230;
 
@@ -504,6 +506,8 @@ labels! {
     restore_container("unzoom", "restore_layout"): "Restore container",
     zoom_container("maximize_panel"): "Zoom container",
     panel_actions: "Panel actions",
+    pin_tab: "Pin Tab",
+    unpin_tab: "Unpin Tab",
     split_right: "Split Right",
     split_down: "Split Down",
     restore: "Restore",

@@ -55,15 +55,11 @@ pub mod color {
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Color32, D::Error> {
         match Color::deserialize(deserializer)? {
             Color::Css(value) => {
-                let digits = value.strip_prefix('#').unwrap_or_default();
-                if !matches!(digits.len(), 3 | 4 | 6 | 8)
-                    || !digits.bytes().all(|digit| digit.is_ascii_hexdigit())
-                {
-                    return Err(D::Error::custom(
-                        "expected #rgb, #rgba, #rrggbb or #rrggbbaa",
-                    ));
-                }
-                Color32::from_hex(&value).map_err(|_| D::Error::custom("invalid CSS color"))
+                let parsed = dockspace_chrome::parse_css_hex(&value)
+                    .map_err(|_| D::Error::custom("expected #rgb, #rgba, #rrggbb or #rrggbbaa"))?;
+                Ok(Color32::from_rgba_unmultiplied(
+                    parsed.r, parsed.g, parsed.b, parsed.a,
+                ))
             }
             Color::Additive {
                 premultiplied: [red, green, blue, alpha],
@@ -120,6 +116,8 @@ pub mod tab_strip {
     struct EguiTabStripWire {
         min_tab_width: f64,
         max_tab_width: f64,
+        pinned_min_tab_width: Option<f64>,
+        pinned_max_tab_width: Option<f64>,
         tab_horizontal_padding: f64,
         close_button_extent: f64,
         reserve_close_slot: bool,
@@ -136,6 +134,8 @@ pub mod tab_strip {
             Self {
                 min_tab_width: defaults.min_tab_width,
                 max_tab_width: defaults.max_tab_width,
+                pinned_min_tab_width: defaults.pinned_min_tab_width,
+                pinned_max_tab_width: defaults.pinned_max_tab_width,
                 tab_horizontal_padding: defaults.tab_horizontal_padding,
                 close_button_extent: defaults.close_button_extent,
                 reserve_close_slot: defaults.reserve_close_slot,
@@ -162,6 +162,8 @@ pub mod tab_strip {
         Ok(TabStripConfig {
             min_tab_width: wire.min_tab_width,
             max_tab_width: wire.max_tab_width,
+            pinned_min_tab_width: wire.pinned_min_tab_width,
+            pinned_max_tab_width: wire.pinned_max_tab_width,
             tab_horizontal_padding: wire.tab_horizontal_padding,
             close_button_extent: wire.close_button_extent,
             reserve_close_slot: wire.reserve_close_slot,

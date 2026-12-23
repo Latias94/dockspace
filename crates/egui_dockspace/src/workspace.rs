@@ -37,9 +37,11 @@ use dockspace::{
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
 #[cfg(feature = "motion")]
 use dockspace::{MotionPreference, MotionSettings};
-use dockspace_chrome::SolvedTabStrip;
+use dockspace_chrome::{ChromeSurfaceState, SolvedTabStrip};
 use dockspace_host::{
+    a11y::A11yTree,
     close::CloseCoordinator,
+    focus::FocusCommand,
     gesture::GestureCoordinator,
     press::{MiddleClickTrigger, PressContext, PressPolicy, PressTracker, SlopMetric},
     session::{SessionState, ShutdownMode},
@@ -103,6 +105,7 @@ pub struct EguiDockWorkspace {
     surface_mounts: BTreeMap<SurfaceId, SurfaceMount>,
     elevated_layers: BTreeMap<SurfaceId, Vec<LayerId>>,
     last_tab_strips: BTreeMap<(SurfaceId, NodeId), SolvedTabStrip>,
+    chrome_states: BTreeMap<SurfaceId, ChromeSurfaceState>,
     initial_pop_out_placements: BTreeMap<SurfaceId, InitialPopOutPlacement>,
     placement_sync: BTreeMap<SurfaceId, PopOutPlacement>,
     pop_out_titles: BTreeMap<SurfaceId, String>,
@@ -166,6 +169,7 @@ impl EguiDockWorkspace {
             surface_mounts: BTreeMap::new(),
             elevated_layers: BTreeMap::new(),
             last_tab_strips: BTreeMap::new(),
+            chrome_states: BTreeMap::new(),
             initial_pop_out_placements: BTreeMap::new(),
             placement_sync: BTreeMap::new(),
             pop_out_titles: BTreeMap::new(),
@@ -231,7 +235,7 @@ impl EguiDockWorkspace {
             && self
                 .provisional
                 .as_ref()
-                .is_some_and(|prov| prov.surface == surface)
+                .is_some_and(|prov| prov.surface() == surface)
         {
             return ViewportId::from_hash_of((
                 id,
@@ -410,6 +414,81 @@ impl EguiDockWorkspace {
             .filter(|_| self.core_is_current())
     }
 
+    /// Pins a direct tab member to the leading edge of `tabs`.
+    pub fn pin_tab(&mut self, tabs: NodeId, key: TabKey) -> Result<(), DockError> {
+        self.set_tab_pinned(tabs, key, true)
+    }
+
+    /// Unpins a pinned direct tab member in `tabs`.
+    pub fn unpin_tab(&mut self, tabs: NodeId, key: TabKey) -> Result<(), DockError> {
+        self.set_tab_pinned(tabs, key, false)
+    }
+
+    /// Sets whether `key` is pinned at the leading edge of `tabs`.
+    pub fn set_tab_pinned(
+        &mut self,
+        tabs: NodeId,
+        key: TabKey,
+        pinned: bool,
+    ) -> Result<(), DockError> {
+        self.reconcile_core_identity();
+        self.dockspace.set_tab_pinned(tabs, key, pinned)?;
+        self.drain_core_outputs();
+        Ok(())
+    }
+
+    /// Returns whether `key` is currently pinned inside `tabs`.
+    #[must_use]
+    pub fn is_tab_pinned(&self, tabs: NodeId, key: TabKey) -> bool {
+        self.dockspace.is_tab_pinned(tabs, key)
+    }
+
+    /// Projects the accessibility tree for `surface` into `out`, reusing its arena capacity.
+    ///
+    /// Returns `false` (leaving `out` empty) if `surface` has not been solved in the current
+    /// workspace session.
+    pub fn a11y_tree_into(&self, surface: SurfaceId, out: &mut A11yTree) -> bool {
+        let Some(layout) = self.last_layout(surface) else {
+            out.clear();
+            return false;
+        };
+        out.project_into(&self.dockspace, layout, self.chrome_states.get(&surface));
+        true
+    }
+
+    /// Returns the currently focused node on `surface`, if any.
+    #[must_use]
+    pub fn focused_node(&self, surface: SurfaceId) -> Option<NodeId> {
+        self.focused_nodes
+            .get(&surface)
+            .copied()
+            .filter(|_| self.core_is_current())
+    }
+
+    /// Dispatches a keyboard [`FocusCommand`] against the most recently solved layout of `surface`.
+    ///
+    /// Returns `true` when the command resolved to an eligible intent and was applied.
+    pub fn dispatch_focus_command(
+        &mut self,
+        surface: SurfaceId,
+        command: FocusCommand,
+        viewer: &mut impl PaneViewer,
+    ) -> bool {
+        self.reconcile_core_identity();
+        let Some(solved) = self.last_layouts.get(&surface).cloned() else {
+            return false;
+        };
+        let focused = self.focused_nodes.get(&surface).copied();
+        let Some(intent) = (dockspace_host::focus::FocusNavigator {
+            core: &self.dockspace,
+            layout: &solved,
+        })
+        .resolve(focused, command) else {
+            return false;
+        };
+        self.execute_focus_intent(&solved, intent, viewer, None)
+    }
+
     /// Returns whether the most recently rendered host and platform support native tear-off.
     #[must_use]
     pub fn supports_live_tear_off(&self) -> bool {
@@ -529,6 +608,7 @@ impl EguiDockWorkspace {
         self.surface_metrics.clear();
         self.last_layouts.clear();
         self.last_tab_strips.clear();
+        self.chrome_states.clear();
         self.tab_scroll_offsets.clear();
         self.scroll_pruned_at = None;
         self.pending_tab_reveals.clear();
@@ -697,7 +777,7 @@ impl EguiDockWorkspace {
         if let Some(prov) = self
             .provisional
             .clone()
-            .filter(|prov| prov.surface == surface)
+            .filter(|prov| prov.surface() == surface)
         {
             self.remember_surface_mount(surface, Some(viewport), ui);
             self.render_provisional(&prov, ui, viewer);
@@ -740,11 +820,7 @@ impl EguiDockWorkspace {
             }
         };
         let opacity = &mut style.theme.tabs.dragging_opacity;
-        *opacity = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
-        } else {
-            0.42
-        };
+        *opacity = dockspace_chrome::sanitize_bounded_f32(*opacity, 0.42, 0.0, 1.0);
         style.metrics = if (self.dockspace.is_dragging()
             || self.is_external_dragging()
             || self.pending_cross_viewport_drop.is_some())
@@ -779,6 +855,7 @@ impl EguiDockWorkspace {
         }
         if let Some(previous) = self.last_layouts.remove(&surface) {
             self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
+            self.chrome_states.remove(&surface);
             self.pending_tab_reveals
                 .retain(|(sid, _), _| *sid != surface);
             self.revealed_closes.retain(|(sid, _), _| *sid != surface);

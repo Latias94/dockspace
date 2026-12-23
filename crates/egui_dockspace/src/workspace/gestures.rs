@@ -513,6 +513,11 @@ impl EguiDockWorkspace {
                                 .insert(slot.tabs_node, bar.strip.scroll_offset);
                             self.last_tab_strips
                                 .insert((surface, slot.tabs_node), bar.strip.clone());
+                            self.chrome_states.entry(surface).or_default().set_strip(
+                                surface,
+                                slot.tabs_node,
+                                bar.strip.clone(),
+                            );
                             update.tab_slot = bar.strip.drop_hit_at_clipped(point, clip);
                             update.over_own_chrome = update.tab_slot.is_none();
                             status = frame
@@ -807,7 +812,7 @@ impl EguiDockWorkspace {
             let prov_vid = self
                 .provisional
                 .as_ref()
-                .map(|p| self.viewport_id(p.surface));
+                .map(|p| self.viewport_id(p.surface()));
             return sample_desktop_drag(&tracked, prov_vid, handles);
         }
         None

@@ -1,42 +1,13 @@
 #[cfg(feature = "serde")]
 use super::wire;
 use super::{CornerRadius, TabStripConfig};
+use dockspace_chrome::{
+    sanitize_bounded_f32, sanitize_bounded_f64, sanitize_non_negative_or_default_f32,
+};
 
-/// tab indicator placement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabIndicatorPlacement {
-    /// None.
-    None,
-    /// Top.
-    Top,
-    /// Bottom.
-    Bottom,
-}
-
-/// tab indicator scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabIndicatorScope {
-    /// Active Tab.
-    ActiveTab,
-    /// Tab Bar.
-    TabBar,
-}
-
-/// tab shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabShape {
-    /// Flat.
-    Flat,
-    /// Top Rounded.
-    TopRounded,
-    /// Pill.
-    Pill,
-}
-
-pub use dockspace_chrome::TabStripConfigPatch as EguiTabStripPatch;
+pub use dockspace_chrome::{
+    TabIndicatorPlacement, TabIndicatorScope, TabShape, TabStripConfigPatch as EguiTabStripPatch,
+};
 
 macro_rules! metrics {
     ( $( $field:ident: $ty:ty $(=> $adapter:literal, $optional:literal)? = $value:expr, )* @strip { $( $slot:ident: $slot_ty:ty = $size:expr, )* } ) => {
@@ -109,6 +80,8 @@ metrics! {
     @strip {
         min_tab_width: f64 = 76.0,
         max_tab_width: f64 = 210.0,
+        pinned_min_tab_width: Option<f64> = None,
+        pinned_max_tab_width: Option<f64> = None,
         tab_horizontal_padding: f64 = 20.0,
         close_button_extent: f64 = 18.0,
         reserve_close_slot: bool = true,
@@ -126,64 +99,70 @@ pub(crate) struct ResolvedMetrics(pub EguiDockMetrics);
 impl ResolvedMetrics {
     pub fn new(mut metrics: EguiDockMetrics) -> Self {
         let defaults = EguiDockMetrics::default();
-        macro_rules! bound {
-            ($field:ident, $min:expr, $max:expr) => {
-                metrics.$field = if metrics.$field.is_finite() {
-                    metrics.$field.clamp($min, $max)
-                } else {
-                    defaults.$field
-                };
-            };
-        }
-        macro_rules! non_negative_or_default {
-            ($field:ident, $max:expr) => {
-                metrics.$field = if metrics.$field.is_finite() && metrics.$field >= 0.0 {
-                    metrics.$field.min($max)
-                } else {
-                    defaults.$field
-                };
-            };
-        }
-        non_negative_or_default!(tab_bar_height, 96.0);
-        non_negative_or_default!(floating_title_height, 96.0);
-        bound!(border_width, 0.0, 16.0);
-        bound!(focus_border_width, 0.0, 16.0);
-        bound!(tab_indicator_thickness, 0.0, 16.0);
-        bound!(tab_indicator_inset_x, 0.0, 256.0);
-        bound!(tab_divider_inset_y, 0.0, 256.0);
-        bound!(tab_font_size, 1.0, 96.0);
-        bound!(splitter_pill_thickness, 0.0, 16.0);
-        bound!(splitter_pill_hover_length, 0.0, 256.0);
-        bound!(splitter_pill_active_length, 0.0, 256.0);
-        let strip = &mut metrics.tab_strip;
-        macro_rules! dimension {
-            ($field:ident, $max:expr) => {
-                strip.$field = if strip.$field.is_finite() {
-                    strip.$field.clamp(0.0, $max)
-                } else {
-                    defaults.tab_strip.$field
-                };
-            };
-        }
-        dimension!(min_tab_width, 4096.0);
-        dimension!(max_tab_width, 4096.0);
-        dimension!(tab_horizontal_padding, 256.0);
-        dimension!(close_button_extent, 256.0);
-        dimension!(overflow_button_extent, 256.0);
-        dimension!(spacing, 256.0);
-        dimension!(action_spacing, 256.0);
-        dimension!(leading_slot_spacing, 256.0);
-        dimension!(status_slot_spacing, 256.0);
-        strip.max_tab_width = strip.max_tab_width.max(strip.min_tab_width);
+        metrics.tab_bar_height = sanitize_non_negative_or_default_f32(
+            metrics.tab_bar_height,
+            defaults.tab_bar_height,
+            96.0,
+        );
+        metrics.floating_title_height = sanitize_non_negative_or_default_f32(
+            metrics.floating_title_height,
+            defaults.floating_title_height,
+            96.0,
+        );
+        metrics.border_width =
+            sanitize_bounded_f32(metrics.border_width, defaults.border_width, 0.0, 16.0);
+        metrics.focus_border_width = sanitize_bounded_f32(
+            metrics.focus_border_width,
+            defaults.focus_border_width,
+            0.0,
+            16.0,
+        );
+        metrics.tab_indicator_thickness = sanitize_bounded_f32(
+            metrics.tab_indicator_thickness,
+            defaults.tab_indicator_thickness,
+            0.0,
+            16.0,
+        );
+        metrics.tab_indicator_inset_x = sanitize_bounded_f32(
+            metrics.tab_indicator_inset_x,
+            defaults.tab_indicator_inset_x,
+            0.0,
+            256.0,
+        );
+        metrics.tab_divider_inset_y = sanitize_bounded_f32(
+            metrics.tab_divider_inset_y,
+            defaults.tab_divider_inset_y,
+            0.0,
+            256.0,
+        );
+        metrics.tab_font_size =
+            sanitize_bounded_f32(metrics.tab_font_size, defaults.tab_font_size, 1.0, 96.0);
+        metrics.splitter_pill_thickness = sanitize_bounded_f32(
+            metrics.splitter_pill_thickness,
+            defaults.splitter_pill_thickness,
+            0.0,
+            16.0,
+        );
+        metrics.splitter_pill_hover_length = sanitize_bounded_f32(
+            metrics.splitter_pill_hover_length,
+            defaults.splitter_pill_hover_length,
+            0.0,
+            256.0,
+        );
+        metrics.splitter_pill_active_length = sanitize_bounded_f32(
+            metrics.splitter_pill_active_length,
+            defaults.splitter_pill_active_length,
+            0.0,
+            256.0,
+        );
+        metrics.tab_strip = metrics
+            .tab_strip
+            .sanitized(defaults.tab_strip, 4096.0, 256.0, 0.0);
         Self(metrics)
     }
 
     pub fn radius(radius: CornerRadius, bounds: egui::Rect, inset: f32) -> CornerRadius {
-        let inset = if inset.is_finite() {
-            f64::from(inset.max(0.0))
-        } else {
-            0.0
-        };
+        let inset = sanitize_bounded_f64(f64::from(inset), 0.0, 0.0, f64::MAX);
         let Ok(bounds) = dockspace::LogicalRect::new(
             0.0,
             0.0,

@@ -1233,14 +1233,14 @@ impl Workbench<'_> {
         }
     }
 
-    fn assert_close_outcome(&self, items: &[ItemId]) {
-        if items.contains(&PINNED) || items.contains(&UNSAVED) {
+    fn assert_close_outcome(&self, items: &[ItemId], pinned: bool) {
+        if pinned || items.contains(&PINNED) || items.contains(&UNSAVED) {
             assert!(
                 items
                     .iter()
                     .all(|&item| self.ws.dockspace().is_item_open(item))
             );
-            if !items.contains(&PINNED) {
+            if !pinned && !items.contains(&PINNED) {
                 assert!(
                     self.ws.pending_close_plans().iter().any(|plan| {
                         plan.pending_items
@@ -1272,7 +1272,7 @@ impl Workbench<'_> {
         self.frame([Event::PointerGone], Modifiers::NONE);
         // The selected row is painted with the hover color. Keyboard navigation also scrolls
         // rows into view if the menu is taller than the viewport.
-        for _ in 0..12 {
+        for _ in 0..14 {
             self.key(Key::ArrowDown, Modifiers::NONE);
             if self.text_center(label).is_some_and(|point| {
                 self.output
@@ -1433,13 +1433,23 @@ impl Workbench<'_> {
                     )
                 })
             {
+                let dx = if pos.x + 30.0 <= self.screen.max.x - 2.0 {
+                    30.0
+                } else {
+                    -30.0
+                };
+                let dy = if pos.y + 24.0 <= self.screen.max.y - 2.0 {
+                    24.0
+                } else {
+                    -24.0
+                };
                 hits.push(ResizeHit {
                     target: ActiveResizeTarget::Floating {
                         surface: MAIN_SURFACE,
                         floating: float.id,
                     },
                     pos,
-                    delta: vec2(30.0, 24.0),
+                    delta: vec2(dx, dy),
                 });
             }
         }
@@ -2292,6 +2302,7 @@ impl Workbench<'_> {
             }
             Kind::CloseButton | Kind::MiddleClose => {
                 let items = self.tab_items(tab.key);
+                let pinned = self.ws.is_tab_pinned(tab.node, tab.key);
                 self.close_tab(
                     tab,
                     if kind == Kind::CloseButton {
@@ -2301,7 +2312,7 @@ impl Workbench<'_> {
                     },
                 );
                 self.frame([], Modifiers::NONE);
-                self.assert_close_outcome(&items);
+                self.assert_close_outcome(&items, pinned);
             }
             Kind::Zoom => {
                 let before = self.layout().zoomed;
@@ -2359,10 +2370,11 @@ impl Workbench<'_> {
             }
             Kind::CtrlClose => {
                 let items = self.tab_items(tab.key);
+                let pinned = self.ws.is_tab_pinned(tab.node, tab.key);
                 self.primary(tab.pos);
                 self.key(Key::W, Modifiers::CTRL);
                 self.frame([], Modifiers::NONE);
-                self.assert_close_outcome(&items);
+                self.assert_close_outcome(&items, pinned);
             }
             Kind::PopOut => {
                 self.context_menu(tab);
