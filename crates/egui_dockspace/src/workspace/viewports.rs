@@ -62,6 +62,77 @@ pub(super) struct HostedPopOut {
     title_item: Option<ItemId>,
 }
 
+pub(super) struct ReconcileOutcome {
+    rebound_mounts: Vec<(SurfaceId, SurfaceMount)>,
+    rebound_titles: Vec<(SurfaceId, String)>,
+    effects: Vec<DockEffect>,
+}
+
+pub(super) fn existing_window_slots<'a>(
+    hosted_provisional: Option<(SurfaceInstance, ViewportId)>,
+    hosted_pop_outs: &'a std::collections::BTreeMap<SurfaceId, HostedPopOut>,
+    placement_sync: &std::collections::BTreeMap<SurfaceId, PopOutPlacement>,
+    custom_host: bool,
+) -> Vec<ExistingWindowSlot<DeliveredWindow<'a, Option<SurfaceMount>>>> {
+    let ghost = hosted_provisional.map(|(instance, _)| ExistingWindowSlot {
+        instance,
+        state: WindowSlotState::Ready,
+        kind: SurfaceKind::Provisional,
+        handle: DeliveredWindow {
+            mount: None,
+            title: None,
+            title_item: None,
+            placement: None,
+        },
+    });
+    let windows = hosted_pop_outs
+        .iter()
+        .map(|(&id, window)| ExistingWindowSlot {
+            instance: window.instance,
+            state: WindowSlotState::Ready,
+            kind: SurfaceKind::PopOut,
+            handle: DeliveredWindow {
+                mount: window.mount,
+                title: window.title.as_deref(),
+                title_item: window.title_item,
+                placement: window.placement.filter(|_| {
+                    custom_host
+                        || placement_sync
+                            .get(&id)
+                            .is_none_or(|p| p.sync.pending().is_none())
+                }),
+            },
+        });
+    ghost.into_iter().chain(windows).collect()
+}
+
+pub(super) fn extract_reconcile_outcome(
+    dockspace: &mut dockspace::Dockspace,
+    plan: &ReconcilePlan<DeliveredWindow<'_, Option<SurfaceMount>>>,
+) -> ReconcileOutcome {
+    let mut effects = Vec::new();
+    plan.rebuild_effects(dockspace, &mut effects);
+    let rebound_mounts = plan
+        .rebind
+        .iter()
+        .filter_map(|slot| slot.handle.mount.map(|mount| (slot.instance.0, mount)))
+        .collect();
+    let rebound_titles = plan
+        .rebind
+        .iter()
+        .filter_map(|slot| {
+            slot.handle
+                .title
+                .map(|title| (slot.instance.0, title.to_owned()))
+        })
+        .collect();
+    ReconcileOutcome {
+        rebound_mounts,
+        rebound_titles,
+        effects,
+    }
+}
+
 impl PopOutPlacement {
     fn new(placement: ViewportPlacement) -> Self {
         let mut sync = PlacementSync::default();
@@ -453,11 +524,10 @@ impl EguiDockWorkspace {
     }
 
     pub(super) fn surface_instance(&self, id: SurfaceId) -> SurfaceInstance {
-        self.hosted_pop_outs
-            .get(&id)
-            .map_or(SurfaceInstance(id, self.host_session.generation()), |h| {
-                h.instance
-            })
+        self.hosted_pop_outs.get(&id).map_or(
+            SurfaceInstance(id, self.session.session().generation()),
+            |h| h.instance,
+        )
     }
 
     pub(super) fn surviving_pop_out(&self, surface: SurfaceId) -> bool {
@@ -559,66 +629,19 @@ impl EguiDockWorkspace {
         }
     }
 
-    pub(super) fn reconcile_viewports(&mut self) {
-        // Reset effects describe the previous core tree, which can differ from
-        // the windows the host saw. Rebuild the diff from the durable surfaces.
-        self.collect_core_events();
-        let pending = std::mem::take(&mut self.placement_sync);
-        let ghost = self
-            .hosted_provisional
-            .map(|(instance, _)| ExistingWindowSlot {
-                instance,
-                state: WindowSlotState::Ready,
-                kind: SurfaceKind::Provisional,
-                handle: DeliveredWindow {
-                    mount: None,
-                    title: None,
-                    title_item: None,
-                    placement: None,
-                },
-            });
-        let windows = self
-            .hosted_pop_outs
-            .iter()
-            .map(|(&id, window)| ExistingWindowSlot {
-                instance: window.instance,
-                state: WindowSlotState::Ready,
-                kind: SurfaceKind::PopOut,
-                handle: DeliveredWindow {
-                    mount: window.mount,
-                    title: window.title.as_deref(),
-                    title_item: window.title_item,
-                    placement: window.placement.filter(|_| {
-                        self.host_effects.is_some()
-                            || pending.get(&id).is_none_or(|p| p.sync.pending().is_none())
-                    }),
-                },
-            });
-        let mut plan = ReconcilePlan::diff(&self.dockspace, ghost.into_iter().chain(windows));
-        if self.closes.retiring_children() {
-            plan.open.clear();
-            plan.retire.extend(
-                plan.rebind
-                    .drain(..)
-                    .map(|slot| (slot, dockspace_host::session::RetireReason::Shutdown)),
-            );
-        }
-        let mut effects = Vec::new();
-        plan.rebuild_effects(&mut self.dockspace, &mut effects);
+    pub(super) fn finish_viewport_reconcile(&mut self, mut outcome: ReconcileOutcome) {
+        self.placement_sync.clear();
         self.provisional = None;
         self.initial_pop_out_placements.clear();
         let primary_mount = self.surface_mounts.remove(&self.bound_primary);
         self.bound_primary = self.dockspace.primary_surface();
         self.surface_mounts.clear();
         self.pop_out_titles.clear();
-        for slot in &plan.rebind {
-            let id = slot.instance.0;
-            if let Some(mount) = slot.handle.mount {
-                self.surface_mounts.insert(id, mount);
-            }
-            if let Some(title) = slot.handle.title {
-                self.pop_out_titles.insert(id, title.to_owned());
-            }
+        for (id, mount) in outcome.rebound_mounts {
+            self.surface_mounts.insert(id, mount);
+        }
+        for (id, title) in outcome.rebound_titles {
+            self.pop_out_titles.insert(id, title);
         }
         if let Some(mount) = primary_mount {
             self.surface_mounts.insert(self.bound_primary, mount);
@@ -634,7 +657,7 @@ impl EguiDockWorkspace {
             }
         }
         // Retirements describe old instances. They must never clear a new primary mount.
-        effects.retain(|effect| {
+        outcome.effects.retain(|effect| {
             if let DockEffect::CloseSurface { surface } = *effect {
                 if let Some(queue) = &mut self.host_effects {
                     queue.push(effect.clone());
@@ -646,10 +669,10 @@ impl EguiDockWorkspace {
                 true
             }
         });
-        self.apply_core_effects(effects);
+        self.apply_core_effects(outcome.effects);
     }
 
-    fn collect_core_events(&mut self) {
+    pub(super) fn collect_core_events(&mut self) {
         for event in self.dockspace.drain_events() {
             if self.host_effects.is_some()
                 && let DockEvent::ViewportPlacementChanged { surface, placement } = event
@@ -825,6 +848,9 @@ impl EguiDockWorkspace {
                 .surface()
                 .is_some_and(|sid| self.dockspace.surface_kind(sid).is_none())
         {
+            if matches!(self.gesture, Gesture::External { .. }) {
+                self.gestures.end_external_drag(&mut self.dockspace);
+            }
             self.gesture = Gesture::Idle;
         }
     }
