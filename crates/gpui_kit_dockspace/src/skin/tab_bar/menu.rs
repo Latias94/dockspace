@@ -352,7 +352,7 @@ impl TabActions {
                                 && ws.can_zoom_tab_key(surface, node, key, cx)
                                 && ws.select_tab(node, key, window, cx).is_ok()
                             {
-                                let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node), window, cx);
+                                let _ = ws.zoom(surface, ZoomTarget::Node(node), cx);
                             }
                         });
                     }),
