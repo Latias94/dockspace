@@ -625,10 +625,7 @@ impl DockWorkspace {
             }
             SurfaceKind::PopOut
                 if !self.close.retiring_children()
-                    && (closing
-                        || self
-                            .window_record(self.dockspace.primary_surface())
-                            .is_some()) =>
+                    && (closing || self.has_live_primary_window()) =>
             {
                 let _ = self.dockspace.recover_surface_to_primary(surface);
             }

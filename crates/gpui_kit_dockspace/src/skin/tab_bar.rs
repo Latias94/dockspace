@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -382,9 +382,18 @@ pub(super) fn render(
     }
     if metrics.show_tab_list_button && visible_members.len() > 1 {
         let ws_list = ctx.workspace.clone();
-        let items_list: Vec<(TabKey, SharedString, bool)> = tab_metas
+        let items_list: Vec<(TabKey, u64, SharedString, bool, bool)> = visible_members
             .iter()
-            .map(|(k, title, ..)| (*k, title.clone(), Some(*k) == ctx.tabs.selected))
+            .zip(&tab_metas)
+            .map(|((ordinal, member), (k, title, ..))| {
+                (
+                    *k,
+                    (node_id.get() << 16) ^ (*ordinal as u64),
+                    title.clone(),
+                    Some(*k) == ctx.tabs.selected,
+                    member.pinned,
+                )
+            })
             .collect();
         suffix = suffix.child(
             Button::new(instance.menu_id("dockspace-tab-list", node_id.get()))
@@ -395,20 +404,57 @@ pub(super) fn render(
                 .tooltip(skin.labels.list_tabs.clone())
                 .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                     menu = menu.scrollable(true);
-                    for (key, title, selected) in &items_list {
+                    for (key, row_uid, title, selected, pinned) in &items_list {
                         let ws = ws_list.clone();
                         let key = *key;
-                        menu = menu.item(
+                        let item = if *pinned {
+                            let label = title.clone();
+                            let row_uid = *row_uid;
+                            PopupMenuItem::element(move |_, cx| {
+                                let rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
+                                h_flex()
+                                    .when(rtl, Styled::flex_row_reverse)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("dockspace-tab-list-pinned", row_uid))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .test_support()
+                                            .child(
+                                                Icon::default()
+                                                    .data(PIN_SVG)
+                                                    .xsmall()
+                                                    .text_color(cx.theme().muted_foreground),
+                                            ),
+                                    )
+                            })
+                            .accessibility_label(title.clone())
+                        } else {
                             PopupMenuItem::new(title.clone())
-                                .checked(*selected)
-                                .on_click(move |_, window, cx| {
-                                    ws.update(cx, |ws, cx| {
-                                        if binding.matches(ws, key, window) {
-                                            let _ = ws.select_tab(node_id, key, window, cx);
-                                        }
-                                    });
-                                }),
-                        );
+                        };
+                        menu = menu.item(item.checked(*selected).on_click(move |_, window, cx| {
+                            ws.update(cx, |ws, cx| {
+                                if binding.matches(ws, key, window) {
+                                    let _ = ws.select_tab(node_id, key, window, cx);
+                                }
+                            });
+                        }));
                     }
                     menu
                 }),

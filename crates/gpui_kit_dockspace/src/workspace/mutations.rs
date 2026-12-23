@@ -611,6 +611,11 @@ impl DockWorkspace {
         Ok(surface)
     }
 
+    pub(crate) fn has_live_primary_window(&self) -> bool {
+        self.window_record(self.dockspace.primary_surface())
+            .is_some()
+    }
+
     /// Docks a pop-out surface back into `target_node` and closes the pop-out OS window.
     pub fn dock_surface_back(
         &mut self,
@@ -626,11 +631,17 @@ impl DockWorkspace {
 
     /// Docks a pop-out surface back into the primary surface (central anchor or main layout)
     /// and closes the pop-out OS window.
+    ///
+    /// Fails with [`DockError::PolicyRejected`] if the primary window has closed or has not
+    /// been mounted yet.
     pub fn dock_surface_back_to_primary(
         &mut self,
         surface: SurfaceId,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
+        if !self.has_live_primary_window() {
+            return Err(DockError::PolicyRejected("primary window is unavailable"));
+        }
         self.dockspace.dock_back_to_primary(surface)?;
         self.sync_and_notify(cx);
         Ok(())

@@ -36,16 +36,23 @@ impl DockspaceElement {
                 key == "f6" && !modifiers.control && !modifiers.platform && !modifiers.alt;
             let tab_shortcut =
                 (ctrl || platform_close) && !modifiers.alt && matches!(key, "tab" | "w");
+            let blocked_by_modal = window.context_stack().iter().any(|ctx| {
+                ["Dialog", "Sheet", "PopupMenu", "PopoverContent"]
+                    .iter()
+                    .any(|key| ctx.contains(key))
+            });
+            let blocked_by_input = tab_shortcut
+                && window
+                    .context_stack()
+                    .iter()
+                    .any(|ctx| ctx.contains("Input"));
             if phase != DispatchPhase::Bubble
                 || !(region_shortcut || tab_shortcut)
                 || modifiers.function
                 || ws_key.read(cx).has_active_gesture()
                 || window.has_active_prompt()
-                || window.context_stack().iter().any(|ctx| {
-                    ["Input", "Dialog", "Sheet", "PopupMenu", "PopoverContent"]
-                        .iter()
-                        .any(|key| ctx.contains(key))
-                })
+                || blocked_by_modal
+                || blocked_by_input
             {
                 return;
             }

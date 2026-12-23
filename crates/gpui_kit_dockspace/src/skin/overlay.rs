@@ -446,7 +446,7 @@ fn classify_drag_hint(ctx: &OverlayRenderContext<'_>) -> Option<DragHintKind> {
     } else if !ctx.can_float {
         None
     } else if ctx.docking_with_shift {
-        Some(DragHintKind::ReleaseToFloat)
+        Some(DragHintKind::ReleaseShiftToFloat)
     } else {
         Some(DragHintKind::HoldShiftToFloat)
     }
@@ -470,15 +470,12 @@ fn drag_hint_for_kind<'a>(
         Some(DragHintKind::DropRejected) => labels.drop_not_allowed.as_ref(),
         Some(DragHintKind::HoldShiftToDock) => labels.hold_shift_to_dock_hint.as_ref(),
         Some(DragHintKind::HoldShiftToFloat) => labels.hold_shift_to_float_hint.as_ref(),
+        Some(DragHintKind::ReleaseShiftToFloat) => labels.release_shift_to_float_hint.as_ref(),
         Some(DragHintKind::ReleaseToPopOut) => labels.provisional_ghost_hint.as_ref(),
         Some(DragHintKind::AltToRedock) => labels.dock_back.as_ref(),
         Some(DragHintKind::ReleaseToFloat) => {
             if ctx.drag_modifiers.suppress_docking {
                 labels.release_shift_to_dock_hint.as_ref()
-            } else if ctx.overlay.floating_preview.is_some() {
-                labels.float_hint.as_ref()
-            } else if ctx.docking_with_shift {
-                labels.release_shift_to_float_hint.as_ref()
             } else {
                 labels.float_hint.as_ref()
             }
@@ -547,14 +544,35 @@ mod tests {
             assert_eq!(drag_hint(&labels, &ctx), expected);
         }
         ctx.hover_state = None;
-        for (suppress, shift, expected) in [
-            (true, true, "按住上档键停靠"),
-            (true, false, "松开上档键停靠"),
-            (false, true, "松开上档键浮动"),
-            (false, false, "按住上档键浮动"),
+        for (suppress, shift, expected_kind, expected) in [
+            (
+                true,
+                true,
+                Some(DragHintKind::HoldShiftToDock),
+                "按住上档键停靠",
+            ),
+            (
+                true,
+                false,
+                Some(DragHintKind::ReleaseToFloat),
+                "松开上档键停靠",
+            ),
+            (
+                false,
+                true,
+                Some(DragHintKind::ReleaseShiftToFloat),
+                "松开上档键浮动",
+            ),
+            (
+                false,
+                false,
+                Some(DragHintKind::HoldShiftToFloat),
+                "按住上档键浮动",
+            ),
         ] {
             ctx.drag_modifiers.suppress_docking = suppress;
             ctx.docking_with_shift = shift;
+            assert_eq!(classify_drag_hint(&ctx), expected_kind);
             assert_eq!(drag_hint(&labels, &ctx), expected);
         }
         ctx.can_float = false;
@@ -566,6 +584,10 @@ mod tests {
         };
         ctx.overlay = &preview;
         assert_eq!(drag_hint(&labels, &ctx), "浮动");
+        assert_eq!(
+            drag_hint_for_kind(&labels, Some(DragHintKind::ReleaseShiftToFloat), &ctx),
+            "松开上档键浮动"
+        );
         assert_eq!(
             drag_hint_for_kind(&labels, Some(DragHintKind::ReleaseToPopOut), &ctx),
             "松开以弹出"

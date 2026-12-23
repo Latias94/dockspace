@@ -325,13 +325,14 @@ impl DockWorkspace {
     /// Projects the most recently presented layout of `surface` into `out`, reusing its arena
     /// capacity for zero-allocation steady-state updates.
     ///
+    /// Because native `gpui-component` chrome does not maintain a retained
+    /// [`dockspace_chrome::ChromeSurfaceState`], this projection passes `None` for chrome state
+    /// while populating the full layout tree (surface, regions, tab lists, tabs with
+    /// selected/pinned state, floating title bars, and panes).
+    ///
     /// Returns `true` when `surface` has a current presented layout, or clears `out` and
     /// returns `false` otherwise.
-    pub fn a11y_tree_into(
-        &self,
-        surface: SurfaceId,
-        out: &mut dockspace_chrome::a11y::A11yTree,
-    ) -> bool {
+    pub fn a11y_tree_into(&self, surface: SurfaceId, out: &mut crate::a11y::A11yTree) -> bool {
         let Some(layout) = self.last_layout(surface) else {
             out.clear();
             return false;
