@@ -489,6 +489,13 @@ impl DockWorkspace {
         self.flush_effects(cx);
     }
 
+    pub(crate) fn has_live_primary_window(&self) -> bool {
+        self.windows
+            .slots
+            .get(&self.core.primary_surface())
+            .is_some_and(|slot| slot.state == WindowSlotState::Ready && slot.handle.is_some())
+    }
+
     pub(crate) fn stamp_for(&self, surface: SurfaceId) -> Option<Stamp> {
         Some(self.windows.slots.get(&surface)?.stamp(surface))
     }

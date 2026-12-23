@@ -91,9 +91,6 @@ pub struct DockWorkspace {
     pub(crate) session: HostSession,
     pub(crate) binding: CoreBinding,
     pub(crate) close: CloseCoordinator,
-    // A raw edit can move a controller out before its host batch can be cancelled.
-    // Retain cancellation addresses only, never tokens or approval state.
-    detached_cancellations: Vec<dockspace::CloseRequestId>,
     pub(crate) windows: WindowRegistry,
     pub(crate) panels: BTreeMap<ItemId, AnyDockPanel>,
     pub(crate) skin: Rc<dyn DockChromeSkin>,
@@ -166,7 +163,6 @@ impl DockWorkspace {
             windows: WindowRegistry::new(core.primary_surface()),
             session: HostSession::default(),
             binding: CoreBinding::capture(&core),
-            detached_cancellations: Vec::new(),
             close: Self::close_coordinator(behavior),
             last_geometry_version: core.geometry_version(),
             core,
@@ -228,19 +224,15 @@ impl DockWorkspace {
     /// Returns [`DockError::InvalidLayout`] if the primary surface IDs differ.
     pub fn replace_dockspace(
         &mut self,
-        mut core: Dockspace,
+        core: Dockspace,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         if core.primary_surface() != self.windows.primary {
             return Err(DockError::InvalidLayout("primary surface mismatch"));
         }
-        // The incoming controller can be the original, temporarily swapped out by the caller.
-        if core.instance_id() == self.binding.workspace {
-            self.close.cancel_primary(&mut core);
-        } else {
-            self.close.cancel_primary(&mut self.core);
-        }
+        self.close.cancel_primary(&mut self.core);
         self.core = core;
+        self.close.cancel_detached_for(&mut self.core);
         self.rebind(cx);
         self.flush_effects(cx);
         Ok(())
@@ -248,25 +240,12 @@ impl DockWorkspace {
 
     /// Edits the layout and dispatches its committed events and window effects.
     pub fn edit<T>(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Dockspace) -> T) -> T {
-        let cancellations = self.primary_requests();
         let result = edit(&mut self.core);
-        if self.binding.workspace != self.core.instance_id() {
-            self.detached_cancellations.extend(cancellations);
-        }
         self.flush_effects(cx);
         result
     }
 
     fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.close.cancel_primary(&mut self.core);
-        self.detached_cancellations.retain(|&request| {
-            if request.workspace() != self.core.instance_id() {
-                return true;
-            }
-            self.core
-                .resolve_close_plan(request, dockspace::CloseDecision::Veto);
-            false
-        });
         self.session.advance();
         self.binding = CoreBinding::capture(&self.core);
         let plan = ReconcilePlan::diff(&self.core, self.windows.existing());
@@ -282,6 +261,9 @@ impl DockWorkspace {
     /// Distributes pending core effects and refreshes all mounted surfaces.
     pub fn flush_effects(&mut self, cx: &mut Context<Self>) {
         if self.binding != CoreBinding::capture(&self.core) {
+            // A raw edit can swap out the batch owner. The coordinator remembers
+            // its requests until this controller is installed again.
+            self.close.cancel_primary(&mut self.core);
             self.rebind(cx);
         }
         self.cancel_stale_primary_close();
@@ -704,12 +686,20 @@ impl DockWorkspace {
         })
     }
 
+    pub(crate) fn can_dock_surface_back(&self, surface: SurfaceId) -> bool {
+        self.has_live_primary_window() && self.core.can_dock_back(surface).is_ok()
+    }
+
     /// Returns a durable pop-out's content to the primary surface.
+    /// Fails if the primary window has closed or has not been mounted yet.
     pub fn dock_surface_back_to_primary(
         &mut self,
         surface: SurfaceId,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
+        if !self.has_live_primary_window() {
+            return Err(DockError::PolicyRejected("primary window is unavailable"));
+        }
         let returning: BTreeSet<_> = self
             .core
             .main_root(surface)
@@ -941,12 +931,19 @@ impl DockWorkspace {
     }
 
     pub(crate) fn can_zoom(&self, surface: SurfaceId, node: NodeId, cx: &App) -> bool {
-        let items = self.core.items_in_node(node);
-        !items.is_empty()
-            && self.core.can_zoom(surface, ZoomTarget::Node(node)).is_ok()
-            && items
-                .iter()
-                .all(|item| self.panels.get(item).is_none_or(|panel| panel.zoomable(cx)))
+        if self.core.can_zoom(surface, ZoomTarget::Node(node)).is_err() {
+            return false;
+        }
+        let mut nonempty = false;
+        self.core
+            .all_in_scope(CloseScope::Node(node), |item| {
+                nonempty = true;
+                self.panels
+                    .get(&item)
+                    .is_none_or(|panel| panel.zoomable(cx))
+            })
+            .unwrap_or(false)
+            && nonempty
     }
 
     pub(crate) fn toggle_zoom(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
@@ -1075,20 +1072,7 @@ impl DockWorkspace {
             f64::from(bounds.size.height),
         )
         .ok()?;
-        let mut layout = self.solve_layout(stamp.surface, rect, cx)?;
-        if let Some(dwell) = layout
-            .overlay
-            .as_mut()
-            .and_then(|overlay| overlay.hovered_tab_dwell.as_mut())
-            && let Some(deadline) = self.core.next_timer_deadline()
-        {
-            let interval = self.core.config().hover_tab_dwell.as_secs_f32();
-            if interval > 0.0 {
-                dwell.progress = (1.0
-                    - deadline.saturating_sub(self.now(cx)).as_secs_f32() / interval)
-                    .clamp(0.0, 1.0);
-            }
-        }
+        let layout = self.solve_layout(stamp.surface, rect, cx)?;
         self.reconcile_focus(&layout);
         let layout = Rc::new(layout);
         self.windows.get_mut(stamp)?.layout = Some(Rc::clone(&layout));
@@ -1129,7 +1113,11 @@ impl DockWorkspace {
             .map(|(settings, preference)| dockspace::MotionFrame {
                 now: self.now(cx),
                 settings,
-                preference,
+                preference: if cx.reduce_motion() {
+                    dockspace::MotionPreference::Reduced
+                } else {
+                    preference
+                },
             });
         let metrics = Metrics {
             chrome: &self.style.metrics,

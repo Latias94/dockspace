@@ -253,6 +253,10 @@ impl Render for ProvisionalDragView {
                 mount.live_item().map(|_| panel.view().into_any_element())
             })
             .unwrap_or_else(|| skin.render_hint(DockHint::DraggingOut, &style));
+        let border_width = 1.0;
+        let mut title_style = (*style).clone();
+        title_style.metrics.floating_radius =
+            crate::ResolvedMetrics::inner(style.metrics.floating_radius, border_width);
         div().size_full().p(px(2.0)).child(
             div()
                 .size_full()
@@ -261,7 +265,7 @@ impl Render for ProvisionalDragView {
                 .flex_col()
                 .overflow_hidden()
                 .rounded(px(style.metrics.floating_radius))
-                .p(px(1.0))
+                .p(px(border_width))
                 .bg(style.theme.floating.bg)
                 .when(style.metrics.floating_title_height > 0.0, |el| {
                     el.child(
@@ -269,7 +273,13 @@ impl Render for ProvisionalDragView {
                             .w_full()
                             .h(px(style.metrics.floating_title_height))
                             .flex_none()
-                            .child(skin.render_title_bar(title, true, direction, px(0.0), &style)),
+                            .child(skin.render_title_bar(
+                                title,
+                                true,
+                                direction,
+                                px(0.0),
+                                &title_style,
+                            )),
                     )
                 })
                 .child(
@@ -285,7 +295,7 @@ impl Render for ProvisionalDragView {
                         .absolute()
                         .inset_0()
                         .rounded(px(style.metrics.floating_radius))
-                        .border_1()
+                        .border(px(border_width))
                         .border_color(style.theme.floating.border_frontmost),
                 ),
         )

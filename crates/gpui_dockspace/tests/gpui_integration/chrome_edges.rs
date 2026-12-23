@@ -249,24 +249,12 @@ fn narrow_tab_list_click_selects_a_closable_row(cx: &mut TestAppContext) {
         for width in [22.0, 36.0] {
             let mut work = overflowing_tabs(cx, direction);
             let probe = ChromeProbe::default();
-            let marker = gpui::Hsla::from(gpui::rgb(0x32_fd_54));
-            work.update(|ws, _, cx| {
-                ws.set_skin(probe.clone(), cx);
-                ws.customize_style(|style| style.theme.popups.item_selected_bg = marker, cx);
-            });
+            work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
             work.ui.simulate_resize(size(px(width), px(300.0)));
             work.frame();
             work.click(probe.control(DockIcon::ChevronsUpDown));
-            let second = work.ui.update(|window, _| {
-                let row = window
-                    .painted_quads()
-                    .into_iter()
-                    .find(|q| q.background == marker.into())
-                    .unwrap()
-                    .bounds;
-                let y = (row.center().y + row.size.height).as_f32() / window.scale_factor();
-                point(px(width * 0.5), px(y))
-            });
+            let row = work.ui.debug_bounds("dock-selected-tab-row").unwrap();
+            let second = point(px(width * 0.5), row.center().y + row.size.height);
             work.click(second);
             assert!(work.active(B), "{width}pt {direction:?}");
         }
@@ -297,4 +285,43 @@ fn tab_list_close_cannot_move_to_a_different_row_during_press(cx: &mut TestAppCo
         work.click(close);
         assert_eq!(work.order(node), [A, B, C, D, F]);
     }
+}
+
+#[gpui::test]
+fn dirty_slot_swaps_immediately_and_pressed_chrome_is_tinted(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let (_, panel) = work.panel(A, "Draft");
+    panel.dirty.set(true);
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
+    work.frame();
+    let at = dirty_center(&mut work);
+    probe.take();
+    work.ui.simulate_mouse_move(at, None, Modifiers::none());
+    work.frame();
+    let close = probe.control(DockIcon::Close);
+    assert!(work.tab(A).contains(&close));
+    work.ui.update(|window, cx| {
+        let color = work.ws.read(cx).theme().tabs.dirty_dot;
+        assert!(
+            !window
+                .painted_quads()
+                .iter()
+                .any(|q| q.background == color.into())
+        );
+    });
+    work.press(close);
+    work.frame();
+    work.ui.update(|window, cx| {
+        let tint = work.ws.read(cx).theme().surfaces.focus_ring.opacity(0.28);
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|q| q.background == tint.into()
+                    && q.bounds.contains(&close.scale(window.scale_factor())))
+        );
+    });
+    work.release(close, Modifiers::none());
+    assert!(!work.read(|ws| ws.dockspace().is_item_open(A)));
 }

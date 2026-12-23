@@ -119,22 +119,19 @@ fn tab_list_scrolls_above_trigger_and_reveals_active_row_on_open(cx: &mut TestAp
     let probe = ChromeProbe::default();
     let node = work.tabs(B);
     let marker = gpui::Hsla::from(gpui::rgb(0x21_fe_45));
-    let selected = gpui::Hsla::from(gpui::rgb(0x32_fd_54));
     work.update(|ws, _, cx| {
         ws.select_tab(node, F.into(), cx).unwrap();
         ws.set_skin(probe.clone(), cx);
-        ws.customize_style(
-            |style| {
-                style.theme.popups.bg = marker;
-                style.theme.popups.item_selected_bg = selected;
-            },
-            cx,
-        );
+        ws.customize_style(|style| style.theme.popups.bg = marker, cx);
     });
     work.ui.simulate_resize(size(px(340.0), px(220.0)));
     work.frame();
     let trigger = probe.control(DockIcon::ChevronsUpDown);
     work.click(trigger);
+    let row = work
+        .ui
+        .debug_bounds("dock-selected-tab-row")
+        .expect("selected last row is visible on open");
     work.ui.update(|window, _| {
         let scale = window.scale_factor();
         let quads = window.painted_quads();
@@ -144,12 +141,8 @@ fn tab_list_scrolls_above_trigger_and_reveals_active_row_on_open(cx: &mut TestAp
             .expect("popup background");
         assert!(popup.bounds.bottom() < trigger.y.scale(scale));
         assert!(popup.bounds.size.height < px(150.0).scale(scale));
-        let row = quads
-            .iter()
-            .find(|q| q.background == selected.into())
-            .expect("selected last row is visible on open");
-        assert!(row.bounds.bottom() <= popup.bounds.bottom());
-        assert!(row.bounds.top() >= popup.bounds.top());
+        assert!(row.bottom().scale(scale) <= popup.bounds.bottom());
+        assert!(row.top().scale(scale) >= popup.bounds.top());
     });
     work.ui.simulate_keystrokes("down enter");
     work.frame();
@@ -180,8 +173,14 @@ fn floating_preview_badge_tracks_logical_trailing_edge(cx: &mut TestAppContext) 
         work.press(from);
         work.drag_to(to, Modifiers::none());
         let preview = work.layout().overlay.unwrap().floating_preview.unwrap();
-        work.ui.update(|window, _| {
+        work.ui.update(|window, cx| {
             let quads = window.painted_quads();
+            let style = work.ws.read(cx).style();
+            assert!(quads.iter().any(|quad| {
+                quad.background == style.theme.overlays.floating_preview_title_bg.into()
+                    && quad.corner_radii.top_left
+                        == px(style.metrics.floating_radius - 1.0).scale(window.scale_factor())
+            }));
             let badge = quads
                 .iter()
                 .find(|q| q.background == marker.into())

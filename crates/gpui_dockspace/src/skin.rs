@@ -5,7 +5,7 @@ use dockspace::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels,
-    SharedString, Styled, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled, div, px,
 };
 
 use crate::{DockIcon, DockStyle, ResolvedMetrics, TabShape};
@@ -250,6 +250,7 @@ pub trait DockChromeSkin: 'static {
             (tabs.control_ink, tabs.control_hover_bg, tabs.control_ink)
         };
         div()
+            .id("dock-control-icon")
             .size_full()
             .flex()
             .items_center()
@@ -263,6 +264,7 @@ pub trait DockChromeSkin: 'static {
             })
             .when(enabled, |el| {
                 el.hover(move |style| style.bg(hover).text_color(hover_ink))
+                    .active(move |style| style.bg(hover_ink.opacity(0.22)).text_color(hover_ink))
             })
             .child(icon.inherited())
             .into_any_element()
@@ -320,6 +322,7 @@ pub trait DockChromeSkin: 'static {
     }
 
     /// Renders the full title band underneath the action buttons.
+    /// The supplied floating radius is inset to the inside edge of the frame.
     fn render_title_bar(
         &self,
         title: SharedString,
@@ -342,10 +345,7 @@ pub trait DockChromeSkin: 'static {
             } else {
                 style.theme.floating.title_bg_inactive
             })
-            .rounded_t(px(ResolvedMetrics::inner(
-                style.metrics.floating_radius,
-                1.0,
-            )))
+            .rounded_t(px(style.metrics.floating_radius))
             .border_b_1()
             .border_color(style.theme.floating.title_border)
             .text_color(if frontmost {
@@ -441,9 +441,7 @@ pub trait DockChromeSkin: 'static {
         let text = match hint {
             DockHint::EmptyCentral => labels.empty_central.clone(),
             DockHint::EmptySurface => labels.empty_surface.clone(),
-            DockHint::MissingPanel(item) => {
-                format!("{} · {}", labels.missing_panel, item.get()).into()
-            }
+            DockHint::MissingPanel(_) => labels.missing_panel.clone(),
             DockHint::DraggingOut => labels.dragging_out.clone(),
         };
         div()
@@ -572,11 +570,13 @@ pub trait DockChromeSkin: 'static {
         style: &DockStyle,
     ) -> AnyElement {
         let title_height = style.metrics.floating_title_height;
+        let border_width = 1.0;
+        let title_radius = ResolvedMetrics::inner(style.metrics.floating_radius, border_width);
         div()
             .size_full()
             .overflow_hidden()
             .rounded(px(style.metrics.floating_radius))
-            .border_1()
+            .border(px(border_width))
             .border_color(style.theme.overlays.floating_preview_border)
             .bg(style.theme.overlays.floating_preview_fill)
             .when(style.metrics.shadows_enabled, Styled::shadow_lg)
@@ -584,6 +584,7 @@ pub trait DockChromeSkin: 'static {
                 el.child(
                     div()
                         .h(px(title_height))
+                        .rounded_t(px(title_radius))
                         .when(direction == LayoutDirection::Rtl, Styled::flex_row_reverse)
                         .max_h_full()
                         .flex()
@@ -601,6 +602,7 @@ pub trait DockChromeSkin: 'static {
                         .child(div().flex_1().min_w_0().truncate().child(title))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_1()
                                 .rounded_sm()
                                 .bg(style.theme.overlays.floating_preview_badge_bg)

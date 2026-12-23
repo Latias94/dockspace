@@ -100,7 +100,7 @@ impl Painter<'_> {
             buttons.push((
                 DockIcon::DockBack,
                 self.style.labels.dock_back_to_main.clone(),
-                ws.core.can_dock_back(self.session.stamp.surface).is_ok(),
+                ws.can_dock_surface_back(self.session.stamp.surface),
                 Action::Dock(DockAction::DockPopOutBack(self.session.stamp.surface)),
             ));
         }
@@ -131,11 +131,14 @@ impl Painter<'_> {
         let text = self.window.text_system();
         let style = self.style.clone();
         let font_size = px(style.metrics.tab_font_size);
-        let mut details: BTreeMap<_, _> = tabs
+        // Keep original ordinals, including hidden members, for constant-time projection.
+        let mut details: Vec<_> = tabs
             .members
             .iter()
-            .filter(|m| m.visible)
             .map(|member| {
+                if !member.visible {
+                    return None;
+                }
                 let panel = member.key.item().and_then(|item| ws.panel(item));
                 let icon = match member.key {
                     TabKey::Item(_) => panel.as_ref().and_then(|panel| panel.tab_icon(self.cx)),
@@ -161,24 +164,20 @@ impl Painter<'_> {
                 );
                 // Account for the selected tab's side borders.
                 let label_width = width.ceil() + 2.0;
-                (
-                    member.key,
-                    TabDetails {
-                        title,
-                        tooltip: member
-                            .layout_title
-                            .as_ref()
-                            .map(|title| SharedString::from(title.clone()))
-                            .or_else(|| {
-                                panel.as_ref().and_then(|panel| panel.tab_tooltip(self.cx))
-                            }),
-                        label_width,
-                        icon,
-                        close: ws.core.can_close_tab(tabs.node, member.key)
-                            && ws.members_closable(member.key.close_scope(), self.cx),
-                        dirty: ws.tab_is_dirty(member.key, self.cx),
-                    },
-                )
+                Some(TabDetails {
+                    title,
+                    tooltip: member
+                        .layout_title
+                        .as_ref()
+                        .map(|title| SharedString::from(title.clone()))
+                        .or_else(|| panel.as_ref().and_then(|panel| panel.tab_tooltip(self.cx))),
+                    label_width,
+                    icon,
+                    // Solved members already belong to this strip. Recheck membership on click.
+                    close: !ws.core.policy().locked
+                        && ws.can_close_scope(member.key.close_scope(), self.cx),
+                    dirty: ws.tab_is_dirty(member.key, self.cx),
+                })
             })
             .collect();
         let can_drag_group = ws.core.can_drag(DragSource::Tabs(tabs.node)).is_ok();
@@ -212,8 +211,11 @@ impl Painter<'_> {
         }
 
         let direction = self.direction;
-        let mut measured = MeasuredTabStrip::from_measurements(&tabs.members, |member| {
-            let detail = &details[&member.key];
+        let mut visible_details = details.iter().flatten();
+        let mut measured = MeasuredTabStrip::from_measurements(&tabs.members, |_| {
+            let detail = visible_details
+                .next()
+                .expect("each visible member has details");
             let measurement = TabMeasurement::new(detail.label_width)
                 .with_leading(if detail.icon.is_some() { 16.0 } else { 0.0 })
                 .with_closable(detail.close);
@@ -232,7 +234,7 @@ impl Painter<'_> {
             Action::Menu(MenuKind::Tabs(tabs.node), header),
         );
         let mut strip = measured.reproject(header, offset, direction);
-        if details.len() >= 2 && strip.max_scroll_offset == 0.0 {
+        if tabs.is_switchable() && strip.max_scroll_offset == 0.0 {
             let id = HeaderActionId::TabList;
             slots.insert(toolbar.len(), HeaderActionSlot::new(id, CONTROL_WIDTH, 1));
             measured = measured.with_actions(&[], &slots);
@@ -323,7 +325,7 @@ impl Painter<'_> {
         });
         let mut previous_inactive = false;
         for tab in &strip.tabs {
-            let Some(mut detail) = details.remove(&tab.key) else {
+            let Some(mut detail) = details[tab.ordinal].take() else {
                 continue;
             };
             let Some(visible) = tab.visible_bounds.intersect(strip_clip) else {
@@ -553,8 +555,9 @@ impl Painter<'_> {
             }
             return;
         }
-        let show_dirty = detail.dirty && (!hovered || !detail.close);
-        let show_close = detail.close && (tab.selected || hovered) && !show_dirty;
+        let pressed = detail.close && self.tab_pressed(node, TabPressPart::Close(key));
+        let show_dirty = detail.dirty && !(detail.close && (hovered || pressed));
+        let show_close = detail.close && (tab.selected || hovered || pressed) && !show_dirty;
         let slot = if show_close {
             tab.close_slot()
         } else if show_dirty {
@@ -580,14 +583,13 @@ impl Painter<'_> {
         else {
             return;
         };
-        let id = format!("tab-slot-{node:?}-{key:?}");
         let slot = if show_close {
             if !slot.is_center_visible_in(clip) {
                 return;
             }
             self.tab_target(node, TabPressPart::Close(key), clip);
             self.button(
-                id.clone().into(),
+                format!("tab-slot-{node:?}-{key:?}").into(),
                 Some(self.style.labels.close.clone()),
                 self.skin.render_control(DockIcon::Close, true, &self.style),
                 true,
@@ -596,17 +598,14 @@ impl Painter<'_> {
         } else {
             dirty_dot(&self.style)
         };
-        let slot = div().size_full().child(slot);
-        let slot = if detail.dirty {
-            slot.with_animation(
-                SharedString::from(format!("{id}-{show_close}")),
-                Animation::new(Duration::from_millis(90)),
-                move |el, progress| el.opacity(opacity * (0.25 + 0.75 * progress)),
-            )
-            .into_any_element()
-        } else {
-            slot.opacity(opacity).into_any_element()
-        };
+        let slot = div()
+            .size_full()
+            .opacity(opacity)
+            .when(pressed, |el| {
+                el.bg(self.style.theme.surfaces.focus_ring.opacity(0.28))
+            })
+            .child(slot)
+            .into_any_element();
         self.draw(slot, bounds, clip);
     }
 }

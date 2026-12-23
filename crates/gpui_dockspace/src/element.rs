@@ -18,13 +18,12 @@ use dockspace_chrome::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, AvailableSpace, Bounds,
-    ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity, FileDropEvent,
-    FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    InteractiveElement as _, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point,
-    Render, Role, ScrollEvent, SharedString, StatefulInteractiveElement as _, Style, Styled as _,
-    TextRun, Window, div, point, px, size,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, ContentMask, Context, CursorStyle,
+    DispatchPhase, Element, ElementId, Entity, FileDropEvent, FocusHandle, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, InteractiveElement as _, IntoElement, KeyDownEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PinchEvent, Pixels, Point, Render, Role, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Style, Styled as _, TextRun, Window, div, point, px, size,
 };
 
 use crate::multiview_bridge::{Stamp, WindowSession};
@@ -491,7 +490,7 @@ impl Painter<'_> {
                     (
                         DockIcon::DockBack,
                         self.style.labels.dock_back_to_main.clone(),
-                        ws.core.can_dock_back(self.session.stamp.surface).is_ok(),
+                        ws.can_dock_surface_back(self.session.stamp.surface),
                         Action::Dock(DockAction::DockPopOutBack(self.session.stamp.surface)),
                     ),
                 ));
@@ -647,12 +646,7 @@ impl Element for DockspaceElement {
                 session,
                 painting: Painting {
                     session: Some(session),
-                    animation: demand.animate
-                        || layout.overlay.as_ref().is_some_and(|overlay| {
-                            overlay
-                                .hovered_tab_dwell
-                                .is_some_and(|dwell| dwell.progress < 1.0)
-                        }),
+                    animation: demand.animate,
                     ..Painting::default()
                 },
                 frame: FrameGeometry {

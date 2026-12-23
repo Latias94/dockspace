@@ -185,6 +185,20 @@ impl Painter<'_> {
         }
     }
 
+    // Close slots capture presses before GPUI's bubbling active-state handler runs.
+    pub(super) fn tab_pressed(&self, node: NodeId, part: TabPressPart) -> bool {
+        self.workspace
+            .read(self.cx)
+            .press
+            .captured()
+            .and_then(|press| press.tab)
+            == Some(TabTarget {
+                stamp: self.session.stamp,
+                node,
+                part,
+            })
+    }
+
     pub(super) fn button(
         &self,
         id: SharedString,
@@ -225,6 +239,7 @@ impl Painter<'_> {
                         .focus_visible(move |style| style.bg(ring.opacity(0.18)))
                 })
                 .cursor_pointer()
+                .active(move |style| style.bg(ring.opacity(0.28)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
                     activate(window, cx);

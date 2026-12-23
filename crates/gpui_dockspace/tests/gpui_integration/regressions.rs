@@ -695,3 +695,42 @@ fn replacing_core_at_same_geometry_revision_refreshes_pop_out_title(cx: &mut Tes
     frame(&mut pop);
     assert_eq!(pop.window_title().as_deref(), Some("Profiler"));
 }
+
+#[gpui::test]
+fn dwell_deadline_survives_disabled_and_reduced_motion(cx: &mut TestAppContext) {
+    for reduced in [false, true] {
+        let mut app = cx.new_app();
+        let mut work = Fixture::new(&mut app, tabs_layout(), DockPolicy::default());
+        work.ui.update(|_, cx| cx.set_reduce_motion(reduced));
+        #[cfg(feature = "motion")]
+        if reduced {
+            work.update(|ws, _, cx| {
+                ws.set_motion(
+                    Some((
+                        dockspace::MotionSettings::default(),
+                        dockspace::MotionPreference::Unknown,
+                    )),
+                    cx,
+                );
+            });
+        }
+        let interval = work.read(|ws| ws.dockspace().config().hover_tab_dwell);
+        let from = work.tab(A).center();
+        let inactive = work.tab(B).center();
+        work.press(from);
+        work.drag_to(inactive, Modifiers::none());
+        app.executor().advance_clock(interval / 2);
+        work.frame();
+        let layout = work.layout();
+        assert!(!layout.motion_active);
+        let dwell = layout.overlay.unwrap().hovered_tab_dwell.unwrap();
+        if !reduced || !cfg!(feature = "motion") {
+            assert_eq!(dwell.progress, 0.0);
+        }
+        assert!(work.active(A));
+        app.executor().advance_clock(interval);
+        work.frame();
+        assert!(work.active(B));
+        work.release(inactive, Modifiers::none());
+    }
+}

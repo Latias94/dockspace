@@ -294,7 +294,7 @@ impl Menu {
             let allowed = if let Some(floating) = float {
                 ws.core.can_dock_floating_back(surface, floating).is_ok()
             } else {
-                ws.core.can_dock_back(surface).is_ok()
+                ws.can_dock_surface_back(surface)
             };
             rows.push(Row::command(
                 &labels.dock_back,
@@ -745,13 +745,6 @@ impl Painter<'_> {
             } else {
                 theme.item_disabled_ink
             };
-            let icon_color = if row.selected {
-                style.theme.surfaces.focus_ring
-            } else if row.enabled {
-                theme.item_ink
-            } else {
-                color
-            };
             let rtl = self.direction == LayoutDirection::Rtl;
             let show_close = row.close.is_some() && inner.width() >= MIN_LABEL + CLOSE_SPACE;
             if show_close
@@ -789,7 +782,7 @@ impl Painter<'_> {
                         div()
                             .w(px(ICON_WIDTH as f32))
                             .flex_none()
-                            .children(row.icon.map(|icon| icon.render(icon_color))),
+                            .children(row.icon.map(|icon| icon.render(color))),
                     )
                 })
                 .child(div().min_w_0().truncate().child(row.label));
@@ -810,6 +803,9 @@ impl Painter<'_> {
                 invoke(false),
             );
             let close = show_close.then(|| {
+                let pressed = matches!(row.command,
+                    Command::Dock(Action::Dock(DockAction::SelectTab(node, key)))
+                        if self.tab_pressed(node, super::TabPressPart::PopupClose(key)));
                 let close = self.click_button(
                     format!("{group}-close").into(),
                     None,
@@ -822,18 +818,26 @@ impl Painter<'_> {
                     .w(px(CLOSE_WIDTH as f32))
                     .h(px(CLOSE_WIDTH as f32))
                     .flex_none()
-                    .opacity(0.0)
+                    .opacity(if pressed { 1.0 } else { 0.0 })
+                    .when(pressed, |el| {
+                        el.bg(style.theme.surfaces.focus_ring.opacity(0.28))
+                    })
                     .group_hover(group.clone(), |style| style.opacity(1.0))
                     .child(close)
             });
             let row = div()
                 .group(group)
+                .when(row.selected, |el| {
+                    el.debug_selector(|| "dock-selected-tab-row".into())
+                })
                 .size_full()
                 .flex()
                 .items_center()
-                .rounded_sm()
+                .rounded(px(crate::ResolvedMetrics::inner(
+                    style.metrics.popup_radius,
+                    INSET as f32,
+                )))
                 .when(rtl, Styled::flex_row_reverse)
-                .when(row.selected, |el| el.bg(theme.item_selected_bg))
                 .when(focused, |el| el.bg(hover))
                 .when(row.enabled, |el| el.hover(move |style| style.bg(hover)))
                 .child(div().flex_1().min_w_0().h_full().child(main))
