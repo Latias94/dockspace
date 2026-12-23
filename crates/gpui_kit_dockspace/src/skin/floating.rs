@@ -410,6 +410,20 @@ impl FloatingActions {
                                             });
                                         })
                                 }
+                                (
+                                    MenuItemRole::Zoom,
+                                    DockAction::ZoomTab(target_surface, tabs, key),
+                                ) => {
+                                    let actions = self.clone();
+                                    PopupMenuItem::new(self.labels.maximize_panel.clone())
+                                        .icon(IconName::Maximize)
+                                        .disabled(!item.enabled)
+                                        .on_click(move |_, window, cx| {
+                                            actions.update_if_live(window, cx, |ws, _, cx| {
+                                                let _ = ws.zoom_tab(target_surface, tabs, key, cx);
+                                            });
+                                        })
+                                }
                                 (MenuItemRole::Zoom, DockAction::Zoom(target_surface, target)) => {
                                     let actions = self.clone();
                                     PopupMenuItem::new(self.labels.maximize_panel.clone())

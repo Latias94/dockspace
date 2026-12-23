@@ -229,32 +229,9 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         self.ensure_bound_core(cx);
-        let focused = self.focused_node(surface, window, cx);
-        let Some(last) = self.last_layout(surface) else {
-            return false;
-        };
-        let target_node = FocusNavigator {
-            core: &self.dockspace,
-            layout: last,
-        }
-        .target(focused);
-        let mut synced_layout;
-        let layout = if let Some(node) = target_node
-            && let Some(tabs) = last.tabs(node)
-            && let Some(live_selected) = self.dockspace.selected_tab(node)
-            && tabs.selected != Some(live_selected)
-        {
-            synced_layout = last.clone();
-            sync_layout_selected_tab(&mut synced_layout, node, live_selected);
-            &synced_layout
-        } else {
-            last
-        };
-        let Some(FocusIntent::Action(DockAction::SelectTab(node, key))) = FocusNavigator {
-            core: &self.dockspace,
-            layout,
-        }
-        .resolve(focused, command) else {
+        let Some(FocusIntent::Action(DockAction::SelectTab(node, key))) =
+            self.resolve_navigation_intent(surface, command, window, cx)
+        else {
             return false;
         };
         self.select_tab(node, key, window, cx).unwrap_or(false)
@@ -333,6 +310,10 @@ impl DockWorkspace {
     /// Returns `true` when `surface` has a current presented layout, or clears `out` and
     /// returns `false` otherwise.
     pub fn a11y_tree_into(&self, surface: SurfaceId, out: &mut crate::a11y::A11yTree) -> bool {
+        if self.current_surface_instance(surface).is_none() {
+            out.clear();
+            return false;
+        }
         let Some(layout) = self.last_layout(surface) else {
             out.clear();
             return false;
@@ -458,29 +439,6 @@ impl DockWorkspace {
 
 pub(super) fn has_focus_area(rect: LogicalRect) -> bool {
     rect.width() > 0.5 && rect.height() > 0.5
-}
-
-fn sync_tree_selected_tab(tree: &mut dockspace::SolvedTree, node: NodeId, selected: TabKey) {
-    if let Some(tabs) = tree.tabs.iter_mut().find(|tabs| tabs.node == node) {
-        tabs.selected = Some(selected);
-        for member in &mut tabs.members {
-            member.selected = member.key == selected;
-        }
-    }
-}
-
-fn sync_layout_selected_tab(layout: &mut SurfaceLayout, node: NodeId, selected: TabKey) {
-    if let Some(main) = &mut layout.main {
-        sync_tree_selected_tab(main, node, selected);
-    }
-    for dock in &mut layout.edge_docks {
-        if let Some(tree) = &mut dock.tree {
-            sync_tree_selected_tab(tree, node, selected);
-        }
-    }
-    for frame in &mut layout.contained {
-        sync_tree_selected_tab(&mut frame.tree, node, selected);
-    }
 }
 
 fn focus_node_is_visible(layout: &SurfaceLayout, node: NodeId) -> bool {

@@ -9788,7 +9788,8 @@ mod wave6 {
         assert_eq!(to_fl2, (Some(fl2_node), Some(fl2_id)));
         redraw(&mut ui);
 
-        // Now region order is `[Main, EdgeDock, fl1, fl2]`; stepping backward twice reaches `EdgeDock`.
+        // Now region order is `[Main, EdgeDock, fl1, fl2]`; stepping backward raises `fl1`,
+        // updating live Z-order to `[Main, EdgeDock, fl2, fl1]`.
         let back_to_fl1 = ui.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
@@ -9798,14 +9799,28 @@ mod wave6 {
         assert_eq!(back_to_fl1, Some(fl1_node));
         redraw(&mut ui);
 
-        let back_to_drawer = ui.update(|window, cx| {
+        // Two same-frame `focus_prev_region` calls observe live Z-order immediately:
+        // `fl1 -> fl2` (raising `fl2`) and then `fl2 -> fl1` (raising `fl1`), while
+        // stepping forward from frontmost `fl1` wraps `Main -> EdgeDock` and back to `Main`.
+        let same_frame_live_cycle = ui.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.focused_node(MAIN_SURFACE, window, cx), Some(fl2_node));
                 assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
-                ws.focused_node(MAIN_SURFACE, window, cx)
+                let after_second_prev = ws.focused_node(MAIN_SURFACE, window, cx);
+                assert!(ws.focus_next_region(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.focused_node(MAIN_SURFACE, window, cx), Some(main_node));
+                assert!(ws.focus_next_region(MAIN_SURFACE, window, cx));
+                let on_drawer = ws.focused_node(MAIN_SURFACE, window, cx);
+                assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
+                let back_to_main = ws.focused_node(MAIN_SURFACE, window, cx);
+                (after_second_prev, on_drawer, back_to_main)
             })
         });
-        assert_eq!(back_to_drawer, Some(drawer_node));
+        assert_eq!(
+            same_frame_live_cycle,
+            (Some(fl1_node), Some(drawer_node), Some(main_node))
+        );
     }
 
     #[gpui_kit::test]
@@ -10401,5 +10416,198 @@ mod wave6 {
                 Some(ZoomTarget::Item(fl_item))
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn a11y_tree_into_rejects_closing_pop_out_slot_and_clears_output(cx: &mut TestAppContext) {
+        let [main_item, pop_item] = [531, 532].map(|n| ItemId::try_new(n).unwrap());
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let layout = DockLayout::single(DockNode::central_tabs([main_item, pop_item]));
+            let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            let p_main = cx.new(|cx| DemoPanel::new("Main", "main", cx));
+            let p_pop = cx.new(|cx| DemoPanel::new("PopOut", "pop", cx));
+            ws.update(cx, |ws, cx| {
+                ws.register_panel(main_item, p_main, cx);
+                ws.register_panel(pop_item, p_pop, cx);
+            });
+            ws
+        });
+
+        let main_window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut main_ui = VisualTestContext::from_window(main_window.into(), cx);
+        redraw(&mut main_ui);
+
+        let pop_surface = main_ui.update(|window, cx| {
+            let loc = workspace
+                .read(cx)
+                .dockspace()
+                .item_location(pop_item)
+                .unwrap();
+            workspace.update(cx, |ws, cx| {
+                ws.pop_out_tab(loc.node, TabKey::Item(pop_item), window, cx)
+                    .unwrap()
+            })
+        });
+        main_ui.run_until_parked();
+
+        let pop_handle = cx
+            .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
+            .expect("pop-out window must open");
+        let mut pop_ui = VisualTestContext::from_window(pop_handle, cx);
+        redraw(&mut pop_ui);
+
+        let mut tree = A11yTree::new();
+        assert!(pop_ui.update(|_, cx| workspace.read(cx).a11y_tree_into(pop_surface, &mut tree)));
+        assert!(!tree.is_empty());
+
+        // Mark the pop-out window slot closing without pumping deferred window removal.
+        cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_all_pop_out_windows(cx);
+                assert!(
+                    ws.last_layout(pop_surface).is_some(),
+                    "pop-out layout remains cached until deferred window close finishes"
+                );
+                assert!(!ws.a11y_tree_into(pop_surface, &mut tree));
+                assert!(tree.is_empty());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn right_click_zoom_on_unselected_zoomable_tab_selects_and_zooms_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        for policy_veto in [false, true] {
+            let [a, b, c] = [541, 542, 543].map(|n| ItemId::try_new(n).unwrap());
+            let workspace = cx.update(|cx| {
+                gpui_kit::init(cx);
+                let layout = DockLayout::single(
+                    DockNode::equal_split(
+                        Axis::Horizontal,
+                        [DockNode::central_tabs([a, b]), DockNode::tabs([c])],
+                    )
+                    .unwrap(),
+                );
+                let policy = if policy_veto {
+                    DockPolicy::default()
+                        .with_item_rule(a, ItemPolicyRule::default().with_zoomable(false))
+                } else {
+                    DockPolicy::default()
+                };
+                let ws = DockWorkspace::new(layout, policy, cx).unwrap();
+                let pa = cx.new(|cx| {
+                    let mut p = DemoPanel::new("Fixed", "fixed", cx);
+                    if !policy_veto {
+                        p.zoomable = false;
+                    }
+                    p
+                });
+                let pb = cx.new(|cx| DemoPanel::new("Zoomable", "zoomable", cx));
+                let pc = cx.new(|cx| DemoPanel::new("Side", "side", cx));
+                ws.update(cx, |ws, cx| {
+                    #[cfg(feature = "motion")]
+                    ws.set_motion_preference(dockspace::MotionPreference::Reduced, cx);
+                    ws.register_panel(a, pa, cx);
+                    ws.register_panel(b, pb, cx);
+                    ws.register_panel(c, pc, cx);
+                });
+                ws
+            });
+
+            let host = cx.add_window(|window, cx| {
+                let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+                Root::new(view, window, cx)
+            });
+            let mut ui = VisualTestContext::from_window(host.into(), cx);
+            ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+            redraw(&mut ui);
+
+            let (node, a_pos, b_pos) = ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let node = ws.dockspace().item_location(a).unwrap().node;
+                assert_eq!(ws.dockspace().selected_tab(node), Some(a.into()));
+                let tabs = ws.last_layout(MAIN_SURFACE).unwrap().tabs(node).unwrap();
+                assert!(!ws.can_zoom_tabs(tabs, cx));
+                let a_pos = ws
+                    .measured_tab_bounds(MAIN_SURFACE, node, a.into())
+                    .unwrap()
+                    .center();
+                let b_pos = ws
+                    .measured_tab_bounds(MAIN_SURFACE, node, b.into())
+                    .unwrap()
+                    .center();
+                (node, a_pos, b_pos)
+            });
+
+            // Right-clicking selected non-zoomable tab A opens its menu and omits `Maximize Panel`.
+            right_click(&mut ui, a_pos);
+            ui.update(|window, _| {
+                assert!(
+                    popup_item(window, "Split Right").is_some(),
+                    "tab A context menu must open (policy_veto={policy_veto})"
+                );
+                assert!(
+                    popup_item(window, "Maximize Panel").is_none(),
+                    "selected non-zoomable tab A must omit Maximize Panel (policy_veto={policy_veto})"
+                );
+            });
+            ui.simulate_keystrokes("escape");
+            redraw(&mut ui);
+            ui.update(|window, _| {
+                assert!(
+                    popup_item(window, "Split Right").is_none(),
+                    "escape must dismiss tab A context menu before opening tab B menu"
+                );
+            });
+
+            // Direct zoom_tab on non-zoomable tab A fails with PolicyRejected without mutating state.
+            ui.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    assert!(matches!(
+                        ws.zoom_tab(MAIN_SURFACE, node, a.into(), cx),
+                        Err(dockspace::DockError::PolicyRejected(_))
+                    ));
+                    assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
+                    assert_eq!(ws.dockspace().selected_tab(node), Some(a.into()));
+                });
+            });
+
+            // Right-clicking unselected zoomable tab B enables `Maximize Panel` (`DockAction::ZoomTab`).
+            right_click(&mut ui, b_pos);
+            let zoom_click = ui.update(|window, _| {
+                popup_item(window, "Maximize Panel")
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "unselected zoomable tab B must offer Maximize Panel (policy_veto={policy_veto})"
+                        )
+                    })
+                    .center()
+            });
+
+            // Executing it selects B and zooms the container cleanly.
+            ui.simulate_click(zoom_click, Modifiers::none());
+            redraw(&mut ui);
+            ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(
+                    ws.dockspace().selected_tab(node),
+                    Some(b.into()),
+                    "ZoomTab must select tab B (policy_veto={policy_veto})"
+                );
+                assert!(
+                    ws.dockspace().can_unzoom(MAIN_SURFACE),
+                    "ZoomTab must zoom the surface (policy_veto={policy_veto})"
+                );
+                assert_eq!(
+                    ws.dockspace().zoomed(MAIN_SURFACE),
+                    Some(ZoomTarget::Node(node))
+                );
+            });
+        }
     }
 }
