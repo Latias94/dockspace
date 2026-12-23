@@ -10,6 +10,10 @@ use std::ops::ControlFlow;
 pub enum DockAction {
     /// Select one direct member.
     SelectTab(NodeId, TabKey),
+    /// Pin one direct tab member to the leading edge of its tab bar.
+    PinTab(NodeId, TabKey),
+    /// Unpin one pinned direct tab member.
+    UnpinTab(NodeId, TabKey),
     /// Close one direct member.
     CloseTab(NodeId, TabKey),
     /// Capture matching keys before dispatching sequential close requests.
@@ -43,6 +47,8 @@ impl DockAction {
             Self::SelectTab(n, k) => core
                 .drag_source_surface(DragSource::Tab { tabs: n, key: k })
                 .is_ok(),
+            Self::PinTab(n, k) => core.can_pin_tab(n, k),
+            Self::UnpinTab(n, k) => core.can_unpin_tab(n, k),
             Self::CloseTab(n, k) => core.can_close_tab(n, k),
             Self::CloseTabs(n, s) => TabCloseCandidates::any(
                 core,
@@ -89,7 +95,7 @@ impl TabCloseCandidates {
     ) -> Self {
         let mut keys = Vec::new();
         let _ = core.visit_matching_tabs(tabs, selection, direction, |key| {
-            if core.can_close_scope(key.close_scope()).is_ok() {
+            if core.can_close_tab(tabs, key) {
                 keys.push(key);
             }
             ControlFlow::<()>::Continue(())
@@ -105,7 +111,7 @@ impl TabCloseCandidates {
         direction: LayoutDirection,
     ) -> bool {
         core.visit_matching_tabs(tabs, selection, direction, |key| {
-            if core.can_close_scope(key.close_scope()).is_ok() {
+            if core.can_close_tab(tabs, key) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())

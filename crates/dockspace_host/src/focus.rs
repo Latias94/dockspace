@@ -1,16 +1,29 @@
 //! Resolve already-authorized shortcuts. The adapter owns editor, modal and popup priority.
 use crate::actions::DockAction;
 use dockspace::{
-    CloseScope, Dockspace, NodeId, SplitterAdjustment, SplitterId, SurfaceLayout, ZoomTarget,
+    CloseScope, Dockspace, FloatingId, NodeId, SplitterAdjustment, SplitterId, SurfaceHitOwner,
+    SurfaceLayout, ZoomTarget,
 };
 
 /// Keyboard commands after toolkit routing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FocusCommand {
-    /// Cycle forward.
+    /// Cycle forward in logical tab order.
     FocusNextTab,
-    /// Cycle backward.
+    /// Cycle backward in logical tab order.
     FocusPrevTab,
+    /// Move to the tab physically to the left (respecting [`dockspace::LayoutDirection::Rtl`]).
+    FocusTabLeft,
+    /// Move to the tab physically to the right (respecting [`dockspace::LayoutDirection::Rtl`]).
+    FocusTabRight,
+    /// Move to the first visible tab in logical order.
+    FocusFirstTab,
+    /// Move to the last visible tab in logical order.
+    FocusLastTab,
+    /// Cycle focus forward to the next top-level surface region (`F6`).
+    FocusNextRegion,
+    /// Cycle focus backward to the previous top-level surface region (`Shift+F6`).
+    FocusPrevRegion,
     /// Close the selected tab or bare item.
     CloseFocused,
     /// Toggle focused group or item zoom.
@@ -28,6 +41,15 @@ pub enum FocusIntent {
     Action(DockAction),
     /// Pass the signed offset to the core tab cycler.
     Cycle(NodeId, isize),
+    /// Move keyboard focus to another top-level surface region, optionally raising its floating frame.
+    FocusRegion {
+        /// Target paint and hit-test layer.
+        owner: SurfaceHitOwner,
+        /// Preferred focusable node inside that region.
+        node: NodeId,
+        /// Non-frontmost floating frame to raise before focusing, if any.
+        raise_floating: Option<FloatingId>,
+    },
     /// Cancel the host gesture.
     Cancel,
     /// Adjust an operable divider.
@@ -77,6 +99,62 @@ impl FocusNavigator<'_> {
                         -1
                     },
                 ))
+            }
+            FocusCommand::FocusTabLeft
+            | FocusCommand::FocusTabRight
+            | FocusCommand::FocusFirstTab
+            | FocusCommand::FocusLastTab => {
+                if matches!(l.zoomed, Some(ZoomTarget::Item(_))) {
+                    return None;
+                }
+                let node = self.target(focused)?;
+                let tabs = l.tabs(node)?;
+                let current = tabs.selected?;
+                let next = match command {
+                    FocusCommand::FocusTabLeft => {
+                        tabs.visual_adjacent_visible_key(current, -1, l.direction)?
+                    }
+                    FocusCommand::FocusTabRight => {
+                        tabs.visual_adjacent_visible_key(current, 1, l.direction)?
+                    }
+                    FocusCommand::FocusFirstTab => tabs.first_visible_key()?,
+                    FocusCommand::FocusLastTab => tabs.last_visible_key()?,
+                    _ => unreachable!(),
+                };
+                if next == current {
+                    return None;
+                }
+                let action = DockAction::SelectTab(node, next);
+                action
+                    .eligible(self.core, Some(l))
+                    .then_some(FocusIntent::Action(action))
+            }
+            FocusCommand::FocusNextRegion | FocusCommand::FocusPrevRegion => {
+                let regions = self.core.focusable_regions(l);
+                if regions.len() <= 1 {
+                    return None;
+                }
+                let current_owner = self
+                    .target(focused)
+                    .and_then(|node| l.layer_for_node(node))
+                    .map(|layer| layer.owner);
+                let current_index = current_owner
+                    .and_then(|owner| regions.iter().position(|region| region.owner == owner));
+                let next_index = match (command, current_index) {
+                    (FocusCommand::FocusNextRegion, Some(index)) => (index + 1) % regions.len(),
+                    (FocusCommand::FocusNextRegion, None) => 0,
+                    (FocusCommand::FocusPrevRegion, Some(index)) => {
+                        (index + regions.len() - 1) % regions.len()
+                    }
+                    (FocusCommand::FocusPrevRegion, None) => regions.len() - 1,
+                    _ => unreachable!(),
+                };
+                let target = regions[next_index];
+                Some(FocusIntent::FocusRegion {
+                    owner: target.owner,
+                    node: target.focus_node,
+                    raise_floating: target.raise_floating,
+                })
             }
             FocusCommand::CloseFocused | FocusCommand::ToggleZoom => {
                 let node = self.target(focused)?;

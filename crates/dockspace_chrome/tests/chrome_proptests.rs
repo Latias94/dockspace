@@ -15,6 +15,7 @@ fn member(id: u64) -> TabMemberInfo {
         layout_title: None,
         visible: true,
         selected: false,
+        pinned: false,
     }
 }
 
@@ -126,6 +127,7 @@ proptest! {
                     layout_title: None,
                     visible,
                     selected: sel,
+                    pinned: false,
                 }
             })
             .collect();

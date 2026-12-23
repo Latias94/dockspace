@@ -104,14 +104,20 @@ struct StripCache {
     solved: Option<SolvedTabStrip>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ActionBucket {
+    items: Vec<(HeaderActionId, LogicalRect)>,
+    stale: bool,
+}
+
 /// Presentation data for one surface. The host controls cache invalidation and dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct ChromeSurfaceState {
     strips: BTreeMap<NodeId, StripCache>,
     navigation: PopupNavigation<TabKey>,
     popup: Option<OverflowPopup>,
-    floating_actions: Vec<(FloatingId, SolvedHeaderAction)>,
-    dock_actions: Vec<(RootId, SolvedHeaderAction)>,
+    floating_actions: BTreeMap<FloatingId, ActionBucket>,
+    dock_actions: BTreeMap<RootId, ActionBucket>,
 }
 
 impl ChromeSurfaceState {
@@ -248,20 +254,40 @@ impl ChromeSurfaceState {
             .map(|_| &mut self.navigation)
     }
 
-    /// Clears frame-local registrations while preserving allocation capacity.
+    /// Clears frame-local registrations while preserving allocation capacity for active owners.
     pub fn clear_actions(&mut self) {
-        self.floating_actions.clear();
-        self.dock_actions.clear();
+        clear_buckets(&mut self.floating_actions);
+        clear_buckets(&mut self.dock_actions);
     }
 
     /// Registers a title button in paint order.
     pub fn register_floating_action(&mut self, id: FloatingId, action: SolvedHeaderAction) {
-        self.floating_actions.push((id, action));
+        let bucket = self.floating_actions.entry(id).or_default();
+        bucket.items.push((action.id, action.bounds));
+        bucket.stale = false;
     }
 
     /// Registers a drawer control in paint order, including a fallback pill or strip toggle.
     pub fn register_edge_dock_action(&mut self, root: RootId, action: SolvedHeaderAction) {
-        self.dock_actions.push((root, action));
+        let bucket = self.dock_actions.entry(root).or_default();
+        bucket.items.push((action.id, action.bounds));
+        bucket.stale = false;
+    }
+
+    /// Returns registered title actions for `id` in paint order.
+    #[must_use]
+    pub fn floating_actions(&self, id: FloatingId) -> &[(HeaderActionId, LogicalRect)] {
+        self.floating_actions
+            .get(&id)
+            .map_or(&[], |bucket| bucket.items.as_slice())
+    }
+
+    /// Returns registered drawer actions for `root` in paint order.
+    #[must_use]
+    pub fn edge_dock_actions(&self, root: RootId) -> &[(HeaderActionId, LogicalRect)] {
+        self.dock_actions
+            .get(&root)
+            .map_or(&[], |bucket| bucket.items.as_slice())
     }
 }
 
@@ -322,7 +348,7 @@ impl ChromeSurfaceState {
                     return hit(Hit::FloatingResize(f.id, edge));
                 }
                 if f.visible_title_bounds().is_some_and(|r| r.contains(point)) {
-                    let action = action_at(&self.floating_actions, f.id, point);
+                    let action = action_at(self.floating_actions(f.id), point);
                     return hit(action.map_or(Hit::FloatingTitle(f.id), |id| {
                         Hit::FloatingHeaderAction(f.id, id)
                     }));
@@ -357,7 +383,7 @@ impl ChromeSurfaceState {
         dock: &SolvedEdgeDock,
         point: LogicalPoint,
     ) -> Option<SurfaceHitKind<'static>> {
-        if let Some(id) = action_at(&self.dock_actions, dock.root, point) {
+        if let Some(id) = action_at(self.edge_dock_actions(dock.root), point) {
             return Some(SurfaceHitKind::EdgeDockAction(dock.side, id));
         }
         dock.resize_handle
@@ -408,14 +434,25 @@ impl ChromeSurfaceState {
     }
 }
 
-fn action_at<Id: PartialEq + Copy>(
-    actions: &[(Id, SolvedHeaderAction)],
-    id: Id,
+fn clear_buckets<K: Ord>(buckets: &mut BTreeMap<K, ActionBucket>) {
+    buckets.retain(|_, bucket| {
+        if bucket.items.is_empty() && bucket.stale {
+            false
+        } else {
+            bucket.stale = bucket.items.is_empty();
+            bucket.items.clear();
+            true
+        }
+    });
+}
+
+fn action_at(
+    actions: &[(HeaderActionId, LogicalRect)],
     point: LogicalPoint,
 ) -> Option<HeaderActionId> {
     actions
         .iter()
         .rev()
-        .find(|(owner, a)| *owner == id && a.bounds.contains(point))
-        .map(|(_, a)| a.id)
+        .find(|(_, bounds)| bounds.contains(point))
+        .map(|(id, _)| *id)
 }

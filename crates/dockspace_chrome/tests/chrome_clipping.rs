@@ -16,6 +16,7 @@ fn member(item: ItemId) -> TabMemberInfo {
         item: Some(item),
         visible: true,
         selected: false,
+        pinned: false,
         layout_title: None,
     }
 }

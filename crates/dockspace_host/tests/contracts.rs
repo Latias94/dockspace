@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, time::Duration};
 mod chrome;
 #[path = "contracts/wave5.rs"]
 mod wave5;
+#[path = "contracts/wave6.rs"]
+mod wave6;
 const CHILD: SurfaceId = SurfaceId::const_new::<2>();
 fn item(n: u64) -> ItemId {
     ItemId::try_new(n).unwrap()

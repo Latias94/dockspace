@@ -1,0 +1,1010 @@
+use super::{CHILD, bounds, item, key, model};
+use dockspace::*;
+use dockspace_host::{actions::*, focus::*, menus::*, windows::*};
+
+fn solve_in(core: &Dockspace, surface: SurfaceId, direction: LayoutDirection) -> SurfaceLayout {
+    core.solve(surface, bounds(), direction, &DefaultMetrics)
+        .unwrap()
+}
+
+#[test]
+fn pin_actions_and_close_candidates_respect_pinning_and_lock() {
+    let mut core = model();
+    let tabs = core.item_location(item(1)).unwrap().node;
+
+    assert!(DockAction::PinTab(tabs, key(1)).eligible(&core, None));
+    assert!(!DockAction::UnpinTab(tabs, key(1)).eligible(&core, None));
+
+    core.pin_tab(tabs, key(1)).unwrap();
+    core.pin_tab(tabs, key(2)).unwrap();
+
+    assert!(!DockAction::PinTab(tabs, key(1)).eligible(&core, None));
+    assert!(DockAction::UnpinTab(tabs, key(1)).eligible(&core, None));
+    assert!(!DockAction::CloseTab(tabs, key(1)).eligible(&core, None));
+
+    // Batch close candidates skip pinned tabs in All, Others, and RightOf (both LTR & RTL).
+    assert_eq!(
+        TabCloseCandidates::capture(&core, tabs, TabSelection::All, LayoutDirection::Ltr).keys,
+        vec![key(3), key(4), key(5)]
+    );
+    assert_eq!(
+        TabCloseCandidates::capture(
+            &core,
+            tabs,
+            TabSelection::Others(key(3)),
+            LayoutDirection::Ltr
+        )
+        .keys,
+        vec![key(4), key(5)]
+    );
+    // In RTL, physical right of key(3) is indices < 2, which are pinned [key(1), key(2)] -> none closable!
+    assert!(!TabCloseCandidates::any(
+        &core,
+        tabs,
+        TabSelection::RightOf(key(3)),
+        LayoutDirection::Rtl
+    ));
+    assert!(TabCloseCandidates::any(
+        &core,
+        tabs,
+        TabSelection::RightOf(key(3)),
+        LayoutDirection::Ltr
+    ));
+
+    // Locking policy disables both pin and unpin.
+    core.policy_mut().locked = true;
+    assert!(!DockAction::PinTab(tabs, key(3)).eligible(&core, None));
+    assert!(!DockAction::UnpinTab(tabs, key(1)).eligible(&core, None));
+}
+
+struct StrictPolicy;
+impl MenuHostPolicy for StrictPolicy {
+    fn can_pop_out(&self, core: &Dockspace, surface: SurfaceId, source: DragSource) -> bool {
+        pop_out_leaves_open_item(core, surface, source)
+    }
+    fn has_panel_custom_actions(&self, _item: ItemId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
+    let left_root = RootId::const_new::<10>();
+    let fl_id = FloatingId::const_new::<20>();
+    let fl_root = RootId::const_new::<21>();
+    let fl_multi_id = FloatingId::const_new::<22>();
+    let fl_multi_root = RootId::const_new::<23>();
+    let bare_fl_id = FloatingId::const_new::<24>();
+    let bare_fl_root = RootId::const_new::<25>();
+
+    let main_surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::tabs([item(1), item(2), item(3)]).with_pinned_count(1),
+        ),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(left_root, DockNode::tabs([item(4), item(5)])),
+            200.0,
+        )
+        .with_open(true),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, DockNode::tabs([item(6)])),
+        LogicalRect::new(100.0, 100.0, 260.0, 200.0).unwrap(),
+    ))
+    .with_floating(FloatingSpec::new(
+        fl_multi_id,
+        DockRoot::new(
+            fl_multi_root,
+            DockNode::split(
+                Axis::Horizontal,
+                [
+                    (DockNode::tabs([item(7)]), 1.0),
+                    (DockNode::tabs([item(8)]), 1.0),
+                ],
+            )
+            .unwrap(),
+        ),
+        LogicalRect::new(200.0, 140.0, 340.0, 220.0).unwrap(),
+    ))
+    .with_floating(FloatingSpec::new(
+        bare_fl_id,
+        DockRoot::new(bare_fl_root, DockNode::pane(item(9))),
+        LogicalRect::new(320.0, 180.0, 240.0, 180.0).unwrap(),
+    ));
+    let child_surface = DockSurface::new(
+        CHILD,
+        DockRoot::new(RootId::const_new::<30>(), DockNode::tabs([item(10)])),
+    );
+    let core = Dockspace::from_layout(
+        DockLayout::new([main_surface, child_surface]).unwrap(),
+        DockPolicy::new(),
+    )
+    .unwrap();
+
+    let solved_ltr = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    let solved_rtl = solve_in(&core, MAIN_SURFACE, LayoutDirection::Rtl);
+    let main_tabs = core.item_location(item(1)).unwrap().node;
+    let drawer_tabs = core.item_location(item(4)).unwrap().node;
+    let bare_node = core.item_location(item(9)).unwrap().node;
+
+    // 1. Critical ordering invariant on pinned tab in main strip:
+    //    UnpinTab is in Layout; CloseAllTabs is the very last item in Close.
+    let pinned_menu = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::TabContext {
+            tabs: main_tabs,
+            key: key(1),
+        },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    assert_eq!(pinned_menu.len(), 4);
+    let MenuSection::Layout(layout_items) = &pinned_menu[0] else {
+        panic!("expected Layout section first");
+    };
+    let layout_roles: Vec<_> = layout_items.iter().map(|i| i.role).collect();
+    assert_eq!(
+        layout_roles,
+        vec![
+            MenuItemRole::UnpinTab,
+            MenuItemRole::SplitRight,
+            MenuItemRole::SplitDown,
+            MenuItemRole::Zoom,
+        ]
+    );
+    let MenuSection::Window(win_items) = &pinned_menu[1] else {
+        panic!("expected Window section second");
+    };
+    assert_eq!(
+        win_items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        vec![MenuItemRole::Float, MenuItemRole::PopOut]
+    );
+    assert_eq!(pinned_menu[2], MenuSection::PanelCustom(item(1)));
+    let MenuSection::Close(close_items) = &pinned_menu[3] else {
+        panic!("expected Close section last");
+    };
+    assert_eq!(
+        close_items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        vec![
+            MenuItemRole::Close,
+            MenuItemRole::CloseOtherTabs,
+            MenuItemRole::CloseTabsToRight,
+            MenuItemRole::CloseAllTabs,
+        ]
+    );
+    // Pinned tab cannot close itself, but unpinned tabs [2, 3] are closable.
+    assert!(!close_items[0].enabled);
+    assert!(close_items[1].enabled);
+    assert!(close_items[2].enabled);
+    assert!(close_items[3].enabled);
+
+    // 2. RTL flips SplitRight to DropZone::Left and flips CloseTabsToRight.
+    let rtl_menu = build_menu(
+        &core,
+        &solved_rtl,
+        MenuTarget::TabContext {
+            tabs: main_tabs,
+            key: key(2),
+        },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    let MenuSection::Layout(rtl_layout) = &rtl_menu[0] else {
+        panic!()
+    };
+    assert_eq!(rtl_layout[0].role, MenuItemRole::PinTab);
+    assert_eq!(
+        rtl_layout[1].action,
+        DockAction::Split(main_tabs, key(2), DropZone::Left)
+    );
+    let MenuSection::Close(rtl_close) = &rtl_menu[3] else {
+        panic!()
+    };
+    // In RTL, physical right of key(2) is key(1) which is pinned -> disabled!
+    assert!(!rtl_close[2].enabled);
+
+    // 3. DrawerMenuStyle::ModeFirst vs CollapseAndModeAfterZoom.
+    let mode_first = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::TabContext {
+            tabs: drawer_tabs,
+            key: key(4),
+        },
+        MenuOptions {
+            drawer_style: DrawerMenuStyle::ModeFirst,
+            ..MenuOptions::default()
+        },
+        &DefaultMenuHostPolicy,
+    );
+    let MenuSection::Layout(mf_items) = &mode_first[0] else {
+        panic!()
+    };
+    assert_eq!(
+        mf_items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        vec![
+            MenuItemRole::SetDrawerMode {
+                side: DockSide::Left,
+                target_mode: EdgeDockMode::Island,
+            },
+            MenuItemRole::PinTab,
+            MenuItemRole::SplitRight,
+            MenuItemRole::SplitDown,
+            MenuItemRole::Zoom,
+        ]
+    );
+
+    let after_zoom = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::TabContext {
+            tabs: drawer_tabs,
+            key: key(4),
+        },
+        MenuOptions {
+            drawer_style: DrawerMenuStyle::CollapseAndModeAfterZoom,
+            include_pin_action: false,
+            disabled_policy: DisabledPolicy::OmitDisabled,
+        },
+        &DefaultMenuHostPolicy,
+    );
+    let MenuSection::Layout(az_items) = &after_zoom[0] else {
+        panic!()
+    };
+    assert_eq!(
+        az_items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        vec![
+            MenuItemRole::SplitRight,
+            MenuItemRole::SplitDown,
+            MenuItemRole::Zoom,
+            MenuItemRole::CollapseDrawer {
+                side: DockSide::Left,
+                physical_side: DockSide::Left,
+            },
+            MenuItemRole::SetDrawerMode {
+                side: DockSide::Left,
+                target_mode: EdgeDockMode::Island,
+            },
+        ]
+    );
+
+    // 4. PanelActions rejects unselected tabs, accepts bare floating pane.
+    assert_eq!(
+        build_menu(
+            &core,
+            &solved_ltr,
+            MenuTarget::PanelActions {
+                node: main_tabs,
+                key: key(2),
+            },
+            MenuOptions::default(),
+            &DefaultMenuHostPolicy,
+        ),
+        Vec::new()
+    );
+    let bare_menu = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::PanelActions {
+            node: bare_node,
+            key: key(9),
+        },
+        MenuOptions {
+            disabled_policy: DisabledPolicy::OmitDisabled,
+            ..MenuOptions::default()
+        },
+        &DefaultMenuHostPolicy,
+    );
+    assert!(
+        matches!(bare_menu[0], MenuSection::Layout(ref v) if v.len() == 1 && v[0].role == MenuItemRole::Zoom)
+    );
+    assert!(
+        matches!(bare_menu[1], MenuSection::Window(ref v) if v.iter().any(|i| i.role == MenuItemRole::DockFloatingBack))
+    );
+    assert_eq!(bare_menu[2], MenuSection::PanelCustom(item(9)));
+    assert!(
+        matches!(bare_menu[3], MenuSection::Close(ref v) if v.len() == 1 && v[0].role == MenuItemRole::Close)
+    );
+
+    // 5. Floating target: single-pane includes PanelCustom, multi-pane omits it.
+    let single_fl = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::Floating { id: fl_id },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    assert_eq!(single_fl[1], MenuSection::PanelCustom(item(6)));
+    let multi_fl = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::Floating { id: fl_multi_id },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    assert!(
+        !multi_fl
+            .iter()
+            .any(|s| matches!(s, MenuSection::PanelCustom(_)))
+    );
+
+    // 6. TabList target exposes pinned & closable flags.
+    let tab_list = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::TabList { tabs: main_tabs },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    let MenuSection::TabList(rows) = &tab_list[0] else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0].role,
+        MenuItemRole::SelectTab {
+            key: key(1),
+            selected: true,
+            closable: false,
+            pinned: true,
+        }
+    );
+    assert_eq!(
+        rows[1].role,
+        MenuItemRole::SelectTab {
+            key: key(2),
+            selected: false,
+            closable: true,
+            pinned: false,
+        }
+    );
+
+    // 7. pop_out_leaves_open_item & custom MenuHostPolicy on pop-out surface.
+    let child_tabs = core.item_location(item(10)).unwrap().node;
+    assert!(pop_out_leaves_open_item(
+        &core,
+        MAIN_SURFACE,
+        DragSource::Tab {
+            tabs: main_tabs,
+            key: key(1)
+        }
+    ));
+    assert!(!pop_out_leaves_open_item(
+        &core,
+        CHILD,
+        DragSource::Tab {
+            tabs: child_tabs,
+            key: key(10)
+        }
+    ));
+
+    let child_solved = solve_in(&core, CHILD, LayoutDirection::Ltr);
+    let child_menu = build_menu(
+        &core,
+        &child_solved,
+        MenuTarget::TabContext {
+            tabs: child_tabs,
+            key: key(10),
+        },
+        MenuOptions {
+            disabled_policy: DisabledPolicy::OmitDisabled,
+            ..MenuOptions::default()
+        },
+        &StrictPolicy,
+    );
+    assert!(
+        !child_menu
+            .iter()
+            .any(|s| matches!(s, MenuSection::PanelCustom(_)))
+    );
+    let MenuSection::Window(child_win) = child_menu
+        .iter()
+        .find(|s| matches!(s, MenuSection::Window(_)))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(!child_win.iter().any(|i| i.role == MenuItemRole::PopOut));
+    assert!(
+        child_win
+            .iter()
+            .any(|i| i.role == MenuItemRole::DockPopOutBack)
+    );
+}
+
+#[test]
+fn focus_navigator_handles_rtl_tab_arrows_home_end_and_f6_regions() {
+    let left_root = RootId::const_new::<10>();
+    let back_fl = FloatingId::const_new::<20>();
+    let front_fl = FloatingId::const_new::<21>();
+
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::tabs([item(1), item(2), item(3), item(4)]),
+        ),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(left_root, DockNode::tabs([item(5)])),
+            180.0,
+        )
+        .with_open(true),
+    )
+    .with_floating(FloatingSpec::new(
+        back_fl,
+        DockRoot::new(RootId::const_new::<22>(), DockNode::tabs([item(6)])),
+        LogicalRect::new(40.0, 40.0, 220.0, 180.0).unwrap(),
+    ))
+    .with_floating(FloatingSpec::new(
+        front_fl,
+        DockRoot::new(RootId::const_new::<23>(), DockNode::tabs([item(7)])),
+        LogicalRect::new(500.0, 300.0, 220.0, 180.0).unwrap(),
+    ));
+    let mut core =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::new()).unwrap();
+    core.set_item_visibility(item(2), false).unwrap();
+
+    let main_tabs = core.item_location(item(1)).unwrap().node;
+    let dock_tabs = core.item_location(item(5)).unwrap().node;
+    let back_tabs = core.item_location(item(6)).unwrap().node;
+    let front_tabs = core.item_location(item(7)).unwrap().node;
+
+    // LTR: visible tabs are [1, 3, 4], selected = 1.
+    let ltr = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    let nav_ltr = FocusNavigator {
+        core: &core,
+        layout: &ltr,
+    };
+    assert_eq!(
+        nav_ltr.resolve(Some(main_tabs), FocusCommand::FocusTabRight),
+        Some(FocusIntent::Action(DockAction::SelectTab(
+            main_tabs,
+            key(3)
+        )))
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(main_tabs), FocusCommand::FocusTabLeft),
+        Some(FocusIntent::Action(DockAction::SelectTab(
+            main_tabs,
+            key(4)
+        )))
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(main_tabs), FocusCommand::FocusFirstTab),
+        None
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(main_tabs), FocusCommand::FocusLastTab),
+        Some(FocusIntent::Action(DockAction::SelectTab(
+            main_tabs,
+            key(4)
+        )))
+    );
+
+    // RTL: visual right moves backward (1 -> 4), visual left moves forward (1 -> 3).
+    let rtl = solve_in(&core, MAIN_SURFACE, LayoutDirection::Rtl);
+    let nav_rtl = FocusNavigator {
+        core: &core,
+        layout: &rtl,
+    };
+    assert_eq!(
+        nav_rtl.resolve(Some(main_tabs), FocusCommand::FocusTabRight),
+        Some(FocusIntent::Action(DockAction::SelectTab(
+            main_tabs,
+            key(4)
+        )))
+    );
+    assert_eq!(
+        nav_rtl.resolve(Some(main_tabs), FocusCommand::FocusTabLeft),
+        Some(FocusIntent::Action(DockAction::SelectTab(
+            main_tabs,
+            key(3)
+        )))
+    );
+
+    // F6 / Shift+F6 region cycling across [Main, LeftDock, back_fl, front_fl].
+    assert_eq!(
+        nav_ltr.resolve(Some(main_tabs), FocusCommand::FocusNextRegion),
+        Some(FocusIntent::FocusRegion {
+            owner: SurfaceHitOwner::DockedEdge(left_root),
+            node: dock_tabs,
+            raise_floating: None,
+        })
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(dock_tabs), FocusCommand::FocusNextRegion),
+        Some(FocusIntent::FocusRegion {
+            owner: SurfaceHitOwner::Floating(back_fl),
+            node: back_tabs,
+            raise_floating: Some(back_fl),
+        })
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(back_tabs), FocusCommand::FocusNextRegion),
+        Some(FocusIntent::FocusRegion {
+            owner: SurfaceHitOwner::Floating(front_fl),
+            node: front_tabs,
+            raise_floating: None,
+        })
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(front_tabs), FocusCommand::FocusNextRegion),
+        Some(FocusIntent::FocusRegion {
+            owner: SurfaceHitOwner::Main,
+            node: main_tabs,
+            raise_floating: None,
+        })
+    );
+    assert_eq!(
+        nav_ltr.resolve(Some(main_tabs), FocusCommand::FocusPrevRegion),
+        Some(FocusIntent::FocusRegion {
+            owner: SurfaceHitOwner::Floating(front_fl),
+            node: front_tabs,
+            raise_floating: None,
+        })
+    );
+
+    // Item zoom disables tab arrow/Home/End and F6 region cycling.
+    core.zoom(MAIN_SURFACE, ZoomTarget::Item(item(1))).unwrap();
+    let zoomed = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    let nav_zoom = FocusNavigator {
+        core: &core,
+        layout: &zoomed,
+    };
+    for cmd in [
+        FocusCommand::FocusTabLeft,
+        FocusCommand::FocusTabRight,
+        FocusCommand::FocusFirstTab,
+        FocusCommand::FocusLastTab,
+        FocusCommand::FocusNextRegion,
+        FocusCommand::FocusPrevRegion,
+    ] {
+        assert_eq!(nav_zoom.resolve(Some(main_tabs), cmd), None);
+    }
+}
+
+#[test]
+fn placement_sync_new_methods_and_provisional_coordinator_transitions() {
+    let p1 = ViewportPlacement::physical(PhysicalRect::new(100.0, 100.0, 600.0, 400.0).unwrap());
+    let p2 = ViewportPlacement::physical(PhysicalRect::new(200.0, 120.0, 640.0, 420.0).unwrap());
+    let mut sync = PlacementSync::default();
+
+    // seed_applied establishes baseline with no pending write.
+    sync.seed_applied(p1, false);
+    assert_eq!(sync.pending(), None);
+    assert_eq!(sync.applied().unwrap().placement, p1);
+    assert!(!sync.bounds_changed_since_applied());
+
+    // request_minimized queues a presentation-only write without claiming bounds changed.
+    sync.request_minimized(true);
+    let min_write = sync.pending().unwrap();
+    assert!(min_write.minimized);
+    assert!(!sync.bounds_changed_since_applied());
+    sync.acknowledge(min_write, true);
+    assert_eq!(sync.pending(), None);
+
+    // Requesting new bounds flips bounds_changed_since_applied to true.
+    sync.request(p2, false);
+    assert!(sync.bounds_changed_since_applied());
+    let old_write = sync.pending().unwrap();
+
+    // clear_for_unplaced_surface suppresses unchanged baseline until bounds or state differ.
+    sync.clear_for_unplaced_surface(Some(p1));
+    assert_eq!(sync.desired(), None);
+    assert_eq!(sync.applied(), None);
+    assert_eq!(sync.pending(), None);
+    // Stale write from before clear is rejected.
+    sync.acknowledge(old_write, true);
+    assert_eq!(sync.applied(), None);
+    // Unchanged baseline and minimized samples are suppressed.
+    assert_eq!(sync.observe(p1, false), None);
+    assert_eq!(sync.observe(p2, true), None);
+    // Maximizing lifts suppression while keeping baseline normal bounds.
+    let max_sample = p2.with_state(ViewportWindowState::Maximized);
+    assert_eq!(
+        sync.observe(max_sample, false),
+        Some(p1.with_state(ViewportWindowState::Maximized))
+    );
+    // Subsequent identical observation is not re-emitted.
+    assert_eq!(sync.observe(max_sample, false), None);
+
+    // ProvisionalCoordinator: toolkit-managed vs native-managed fail-closed lifecycle.
+    let prov_surface = SurfaceId::const_new::<99>();
+    let b1 = PhysicalRect::new(10.0, 20.0, 300.0, 200.0).unwrap();
+    let b2 = PhysicalRect::new(50.0, 60.0, 300.0, 200.0).unwrap();
+    let mut prov = ProvisionalCoordinator::new(prov_surface, b1);
+    assert_eq!(prov.surface(), prov_surface);
+    assert!(!prov.is_native_managed());
+    assert!(prov.is_effectively_visible());
+
+    // Switching to native-managed fails closed until confirmed applied.
+    prov.set_native_managed(true);
+    assert!(prov.is_native_managed());
+    assert!(!prov.is_effectively_visible());
+    let pending = prov.pending_target().unwrap();
+    assert_eq!(
+        pending,
+        ProvisionalTarget {
+            bounds: b1,
+            visible: true,
+            passthrough: true,
+        }
+    );
+
+    // Transient apply failure requests Retry and stays hidden.
+    assert_eq!(
+        prov.record_apply_result(pending, false, false),
+        ProvisionalTransition::Retry
+    );
+    assert!(!prov.is_effectively_visible());
+    assert_eq!(prov.pending_target(), Some(pending));
+
+    // Success confirms applied and makes preview effectively visible.
+    assert_eq!(
+        prov.record_apply_result(pending, true, false),
+        ProvisionalTransition::Steady
+    );
+    assert!(prov.is_effectively_visible());
+    assert_eq!(prov.pending_target(), None);
+    assert_eq!(prov.applied(), Some(pending));
+
+    // Move effect queues new bounds while remaining visible.
+    assert_eq!(
+        prov.apply_effect(&DockEffect::MoveSurface {
+            surface: prov_surface,
+            bounds: b2,
+        }),
+        ProvisionalTransition::Steady
+    );
+    assert!(prov.is_effectively_visible());
+    assert_eq!(prov.pending_target().unwrap().bounds, b2);
+
+    // Unrelated surface effect is ignored.
+    assert_eq!(
+        prov.apply_effect(&DockEffect::SetSurfaceVisible {
+            surface: CHILD,
+            visible: false,
+        }),
+        ProvisionalTransition::Steady
+    );
+    assert!(prov.desired().visible);
+
+    // Hiding emits ReleasePreviewIfHidden and drops effective visibility immediately.
+    assert_eq!(
+        prov.apply_effect(&DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: false,
+        }),
+        ProvisionalTransition::ReleasePreviewIfHidden
+    );
+    assert!(!prov.is_effectively_visible());
+
+    // Fatal failure emits FailClosed and clears applied.
+    assert_eq!(
+        prov.record_apply_result(prov.desired(), false, true),
+        ProvisionalTransition::FailClosed
+    );
+    assert_eq!(prov.applied(), None);
+    assert!(!prov.is_effectively_visible());
+}
+
+#[cfg(feature = "chrome")]
+#[test]
+fn host_reexports_a11y_module_when_chrome_enabled() {
+    let core = model();
+    let solved = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    let mut tree = dockspace_host::a11y::A11yTree::new();
+    tree.project_into(&core, &solved, None);
+    assert!(tree.root.is_some());
+    assert!(
+        tree.find(dockspace_host::a11y::A11yIdentity::Surface(MAIN_SURFACE))
+            .is_some()
+    );
+}
+
+#[cfg(feature = "multiview")]
+mod multiview_placement {
+    use dockspace::*;
+    use dockspace_host::placement::*;
+
+    fn phys(x: f64, y: f64, w: f64, h: f64) -> PhysicalRect {
+        PhysicalRect::new(x, y, w, h).unwrap()
+    }
+
+    fn logi(x: f64, y: f64, w: f64, h: f64) -> LogicalRect {
+        LogicalRect::new(x, y, w, h).unwrap()
+    }
+
+    #[test]
+    fn observe_and_plan_native_placement_respect_scale_floor_and_state_sequence() {
+        let bounds = phys(100.0, 200.0, 800.0, 600.0);
+        // Scale floor 0.25 applies to tiny scales; NaN falls back to 1.0.
+        let obs = observe_native_placement(
+            NativePlacementSnapshot {
+                state: WindowPresentation::Normal,
+                normal_bounds: Some(bounds),
+                desktop_logical: false,
+            },
+            0.1,
+        );
+        assert_eq!(
+            obs,
+            ObservedPlacement::Ready(ViewportPlacement {
+                bounds,
+                coordinate_space: ViewportCoordinateSpace::Physical,
+                scale_factor: 0.25,
+                state: ViewportWindowState::Normal,
+            })
+        );
+        let obs_nan = observe_native_placement(
+            NativePlacementSnapshot {
+                state: WindowPresentation::Maximized,
+                normal_bounds: Some(bounds),
+                desktop_logical: true,
+            },
+            f64::NAN,
+        );
+        assert_eq!(
+            obs_nan,
+            ObservedPlacement::Ready(ViewportPlacement {
+                bounds,
+                coordinate_space: ViewportCoordinateSpace::Logical,
+                scale_factor: 1.0,
+                state: ViewportWindowState::Maximized,
+            })
+        );
+        assert_eq!(
+            observe_native_placement(
+                NativePlacementSnapshot {
+                    state: WindowPresentation::Maximized,
+                    normal_bounds: None,
+                    desktop_logical: false,
+                },
+                1.0,
+            ),
+            ObservedPlacement::StateOnly(ViewportWindowState::Maximized)
+        );
+        assert_eq!(
+            observe_native_placement(
+                NativePlacementSnapshot {
+                    state: WindowPresentation::Minimized,
+                    normal_bounds: Some(bounds),
+                    desktop_logical: false,
+                },
+                1.0,
+            ),
+            ObservedPlacement::Minimized
+        );
+
+        let monitor = MonitorWorkArea::physical(
+            phys(0.0, 0.0, 1920.0, 1040.0),
+            phys(0.0, 0.0, 1920.0, 1080.0),
+            ScaleFactor::ONE,
+            true,
+        );
+        let saved = ViewportPlacement::physical(bounds).with_state(ViewportWindowState::Maximized);
+        // require_monitors = true returns Ok(None) when monitor list is empty.
+        assert_eq!(
+            resolve_native_placement(saved, &[], false, true).unwrap(),
+            None
+        );
+        assert!(
+            resolve_native_placement(saved, &[], false, false)
+                .unwrap()
+                .is_some()
+        );
+
+        let resolved = resolve_native_placement(saved, &[monitor], false, true)
+            .unwrap()
+            .unwrap();
+        let from_normal = plan_native_placement_apply(resolved, Some(WindowPresentation::Normal));
+        assert!(!from_normal.restore_normal_first);
+        assert!(from_normal.maximize_after);
+        assert_eq!(from_normal.bounds, bounds);
+        assert_eq!(
+            from_normal.applied_placement,
+            resolved.to_viewport_placement()
+        );
+
+        let from_max = plan_native_placement_apply(resolved, Some(WindowPresentation::Maximized));
+        assert!(from_max.restore_normal_first);
+        assert!(from_max.maximize_after);
+    }
+
+    #[test]
+    fn mixed_dpi_seam_macos_screen_local_and_empty_monitor_fallback() {
+        // 1. Mixed-DPI Win32: primary 1x (0..1920), secondary 2x (1920..5760).
+        let m0 = DesktopMonitor {
+            bounds: phys(0.0, 0.0, 1920.0, 1080.0),
+            work_area: phys(0.0, 0.0, 1920.0, 1040.0),
+            scale_factor: 1.0,
+            desktop_logical: false,
+            is_primary: true,
+        };
+        let m1 = DesktopMonitor {
+            bounds: phys(1920.0, 0.0, 3840.0, 2160.0),
+            work_area: phys(1920.0, 0.0, 3840.0, 2080.0),
+            scale_factor: 2.0,
+            desktop_logical: false,
+            is_primary: false,
+        };
+        let d0 = ToolkitDisplay::new(10u32, logi(0.0, 0.0, 1920.0, 1080.0), true)
+            .with_visible_bounds(logi(0.0, 0.0, 1920.0, 1040.0));
+        let d1 = ToolkitDisplay::new(20u32, logi(960.0, 0.0, 1920.0, 1080.0), false)
+            .with_visible_bounds(logi(960.0, 0.0, 1920.0, 1040.0));
+        assert_eq!(match_display(&m0, &[d0, d1]).unwrap().id, 10);
+        assert_eq!(match_display(&m1, &[d0, d1]).unwrap().id, 20);
+
+        // Window on secondary 2x display: physical (2120, 200, 1200, 800) -> logical (1060, 100, 600, 400).
+        let on_m1 = ViewportPlacement {
+            bounds: phys(2120.0, 200.0, 1200.0, 800.0),
+            coordinate_space: ViewportCoordinateSpace::Physical,
+            scale_factor: 2.0,
+            state: ViewportWindowState::Normal,
+        };
+        let proj =
+            project_placement_to_displays(on_m1, &[m0, m1], &[d0, d1], Some(10), false).unwrap();
+        assert_eq!(proj.display_id, Some(20));
+        assert_eq!(proj.bounds, logi(1060.0, 100.0, 600.0, 400.0));
+
+        // Exact seam center x = 1920.0 belongs to half-open m1 (1920..5760).
+        let seam = ViewportPlacement {
+            bounds: phys(1620.0, 200.0, 600.0, 400.0),
+            coordinate_space: ViewportCoordinateSpace::Physical,
+            scale_factor: 1.0,
+            state: ViewportWindowState::Normal,
+        };
+        let proj_seam =
+            project_placement_to_displays(seam, &[m0, m1], &[d0, d1], Some(10), false).unwrap();
+        assert_eq!(proj_seam.display_id, Some(20));
+
+        // 2. macOS AppKit (desktop_logical = true): screen-local origin subtraction on secondary and negative-left screen.
+        let mac0 = DesktopMonitor {
+            bounds: phys(0.0, 0.0, 1440.0, 900.0),
+            work_area: phys(0.0, 25.0, 1440.0, 875.0),
+            scale_factor: 2.0,
+            desktop_logical: true,
+            is_primary: true,
+        };
+        let mac1 = DesktopMonitor {
+            bounds: phys(-1920.0, 0.0, 1920.0, 1080.0),
+            work_area: phys(-1920.0, 25.0, 1920.0, 1055.0),
+            scale_factor: 2.0,
+            desktop_logical: true,
+            is_primary: false,
+        };
+        let mac_d0 = ToolkitDisplay::new(1u32, logi(0.0, 0.0, 1440.0, 900.0), true)
+            .with_visible_bounds(logi(0.0, 25.0, 1440.0, 875.0));
+        let mac_d1 = ToolkitDisplay::new(2u32, logi(-1920.0, 0.0, 1920.0, 1080.0), false)
+            .with_visible_bounds(logi(-1920.0, 25.0, 1920.0, 1055.0));
+        let mac_saved =
+            ViewportPlacement::logical(phys(-1820.0, 100.0, 600.0, 400.0), 2.0).unwrap();
+        let mac_proj = project_placement_to_displays(
+            mac_saved,
+            &[mac0, mac1],
+            &[mac_d0, mac_d1],
+            Some(1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(mac_proj.display_id, Some(2));
+        assert_eq!(mac_proj.bounds, logi(100.0, 100.0, 600.0, 400.0));
+
+        // 3. Empty monitors fallback sorted strictly by (id != origin_display, !is_primary).
+        let offscreen =
+            ViewportPlacement::logical(phys(9000.0, 9000.0, 500.0, 300.0), 1.0).unwrap();
+        // Prefers origin_display (non-primary id=2) over primary id=1.
+        let fb_origin =
+            project_placement_to_displays(offscreen, &[], &[mac_d0, mac_d1], Some(2), true)
+                .unwrap();
+        assert_eq!(fb_origin.display_id, Some(2));
+        // Screen-local offset from (-1920, 0) with visible y=25 + 48 = 73.
+        assert_eq!(fb_origin.bounds, logi(48.0, 73.0, 500.0, 300.0));
+
+        // Without matching origin_display, prefers primary (id=1).
+        let fb_primary =
+            project_placement_to_displays(offscreen, &[], &[mac_d1, mac_d0], Some(999), true)
+                .unwrap();
+        assert_eq!(fb_primary.display_id, Some(1));
+        assert_eq!(fb_primary.bounds, logi(48.0, 73.0, 500.0, 300.0));
+
+        // 4. project_logical_pop_out scales physical vs logical and resets state to Normal.
+        let parent_phys = ViewportPlacement {
+            bounds: phys(100.0, 100.0, 1200.0, 800.0),
+            coordinate_space: ViewportCoordinateSpace::Physical,
+            scale_factor: 2.0,
+            state: ViewportWindowState::Maximized,
+        };
+        let pop_phys = project_logical_pop_out(
+            parent_phys,
+            LogicalPoint::new(48.0, 48.0).unwrap(),
+            LogicalSize::new(560.0, 390.0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pop_phys.state, ViewportWindowState::Normal);
+        assert_eq!(pop_phys.bounds, phys(196.0, 196.0, 1120.0, 780.0));
+
+        let parent_log = ViewportPlacement::logical(phys(100.0, 100.0, 800.0, 600.0), 2.0)
+            .unwrap()
+            .with_state(ViewportWindowState::Maximized);
+        let pop_log = project_logical_pop_out(
+            parent_log,
+            LogicalPoint::new(48.0, 48.0).unwrap(),
+            LogicalSize::new(560.0, 390.0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pop_log.state, ViewportWindowState::Normal);
+        assert_eq!(pop_log.bounds, phys(148.0, 148.0, 560.0, 390.0));
+    }
+
+    #[test]
+    fn zoomed_scale_separates_macos_zoom_from_win32_ppp_and_fallback_prefers_off_origin_host() {
+        // macOS Retina (native=2.0, zoom=1.5 => ppp=3.0, desktop_units=1.5).
+        let mac = ZoomedScale::new(3.0, Some(2.0), true);
+        assert_eq!(mac.native_scale(), 2.0);
+        assert_eq!(mac.toolkit_pixels_per_point(), 3.0);
+        assert!(mac.desktop_logical());
+        assert!((mac.zoom() - 1.5).abs() < 1e-12);
+        assert!((mac.desktop_units() - 1.5).abs() < 1e-12);
+
+        let outer = logi(100.0, 50.0, 400.0, 300.0);
+        let mac_p = mac
+            .outer_to_placement(outer, ViewportWindowState::Normal)
+            .unwrap();
+        assert_eq!(mac_p.coordinate_space, ViewportCoordinateSpace::Logical);
+        assert_eq!(mac_p.scale_factor, 2.0);
+        assert_eq!(mac_p.bounds, phys(150.0, 75.0, 600.0, 450.0));
+        let (mac_rt, mac_max) = mac.placement_to_toolkit_rect(mac_p, None).unwrap();
+        assert!(!mac_max);
+        assert_eq!(mac_rt, outer);
+
+        // Win32 150% DPI + 2x UI zoom (native=1.5, ppp=3.0 => zoom=2.0, desktop_units=3.0).
+        let win = ZoomedScale::new(3.0, Some(1.5), false);
+        assert!(!win.desktop_logical());
+        assert!((win.zoom() - 2.0).abs() < 1e-12);
+        assert!((win.desktop_units() - 3.0).abs() < 1e-12);
+        let win_p = win
+            .outer_to_placement(outer, ViewportWindowState::Maximized)
+            .unwrap();
+        assert_eq!(win_p.coordinate_space, ViewportCoordinateSpace::Physical);
+        assert_eq!(win_p.scale_factor, 1.5);
+        assert_eq!(win_p.bounds, phys(300.0, 150.0, 1200.0, 900.0));
+        let (win_rt, win_max) = win.placement_to_toolkit_rect(win_p, None).unwrap();
+        assert!(win_max);
+        assert_eq!(win_rt, outer);
+
+        // Scale floor 0.25 when inputs are tiny.
+        let tiny = ZoomedScale::new(0.05, Some(0.1), false);
+        assert_eq!(tiny.native_scale(), 0.25);
+        assert_eq!(tiny.toolkit_pixels_per_point(), 0.25);
+
+        // fallback_monitor_rect: when monitor (0, 0, 1920, 1080) contains host center, return monitor;
+        // when host sits on a secondary display outside (0, 0, 1920, 1080), prefer host rect!
+        let mon_size = LogicalSize::new(1920.0, 1080.0).unwrap();
+        let on_primary = logi(100.0, 100.0, 800.0, 600.0);
+        assert_eq!(
+            ZoomedScale::fallback_monitor_rect(Some(on_primary), Some(mon_size)),
+            Some(logi(0.0, 0.0, 1920.0, 1080.0))
+        );
+        let on_secondary = logi(2100.0, 100.0, 800.0, 600.0);
+        assert_eq!(
+            ZoomedScale::fallback_monitor_rect(Some(on_secondary), Some(mon_size)),
+            Some(on_secondary)
+        );
+        assert_eq!(
+            ZoomedScale::fallback_monitor_rect(Some(on_secondary), None),
+            Some(on_secondary)
+        );
+        assert_eq!(ZoomedScale::fallback_monitor_rect(None, None), None);
+    }
+}

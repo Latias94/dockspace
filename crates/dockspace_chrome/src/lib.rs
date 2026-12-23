@@ -16,6 +16,7 @@
 //!         item: Some(ItemId::const_new::<1>()),
 //!         visible: true,
 //!         selected: true,
+//!         pinned: false,
 //!         layout_title: None,
 //!     },
 //!     TabMemberInfo {
@@ -23,6 +24,7 @@
 //!         item: Some(ItemId::const_new::<2>()),
 //!         visible: true,
 //!         selected: false,
+//!         pinned: false,
 //!         layout_title: None,
 //!     },
 //! ];
@@ -48,15 +50,26 @@ use dockspace::{
     TabMemberInfo,
 };
 
+pub mod a11y;
+pub mod color;
 mod config;
 mod header;
 mod labels;
 mod native;
 mod navigation;
 mod scroll;
+pub mod theme;
+pub use color::{
+    HexColorError, Srgba8, format_css_hex, format_css_hex_rgba, hsla_to_srgba8, is_dark_hsla,
+    is_dark_srgb, parse_css_hex, prefer_dark_ink_over, srgba8_to_hsla,
+};
 pub use native::{NativeRevealIntent, NativeTabSlot, NativeTabStrip, NativeTabStripInput};
 pub use navigation::PopupNavigation;
 pub use scroll::{AutoScrollConfig, AutoScrollStep};
+pub use theme::{
+    TabIndicatorPlacement, TabIndicatorScope, TabShape, sanitize_bounded_f32, sanitize_bounded_f64,
+    sanitize_non_negative_or_default_f32,
+};
 mod popup;
 mod slots;
 mod surface;
@@ -183,6 +196,8 @@ pub struct SolvedTabItem {
     pub closable: bool,
     /// Whether this tab is currently selected.
     pub selected: bool,
+    /// Whether this tab is pinned at the leading edge of its container.
+    pub pinned: bool,
 }
 
 impl SolvedTabItem {
@@ -314,6 +329,7 @@ struct TabSpan {
     status: f64,
     trailing: f64,
     closable: bool,
+    pinned: bool,
 }
 
 /// Solved horizontal tab strip layout ready for rendering and hit-testing.
@@ -444,6 +460,7 @@ struct MeasuredTab {
     ordinal: usize,
     key: TabKey,
     selected: bool,
+    pinned: bool,
     input: TabMeasurement,
 }
 
@@ -477,11 +494,18 @@ impl MeasuredTabStrip {
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| m.visible)
-                .map(|(ordinal, m)| MeasuredTab {
-                    ordinal,
-                    key: m.key,
-                    selected: m.selected,
-                    input: measure(m).normalized(),
+                .map(|(ordinal, m)| {
+                    let mut input = measure(m).normalized();
+                    if m.pinned {
+                        input.closable = false;
+                    }
+                    MeasuredTab {
+                        ordinal,
+                        key: m.key,
+                        selected: m.selected,
+                        pinned: m.pinned,
+                        input,
+                    }
                 })
                 .collect(),
             member_count: members.len(),
@@ -567,20 +591,33 @@ impl MeasuredTabStrip {
         tab_spans.clear();
         tab_spans.extend(self.members.iter().map(|m| {
             let input = m.input;
+            let closable = input.closable && !m.pinned;
             let leading = input.leading_extent;
             let status = input.status_extent;
-            let trailing =
-                if input.closable || input.reserve_trailing_slot || config.reserve_close_slot {
-                    config.close_button_extent
-                } else {
-                    0.0
-                };
+            let trailing = if closable
+                || input.reserve_trailing_slot
+                || (!m.pinned && config.reserve_close_slot)
+            {
+                config.close_button_extent
+            } else {
+                0.0
+            };
+            let (tab_min, tab_max) = if m.pinned {
+                match (config.pinned_min_tab_width, config.pinned_max_tab_width) {
+                    (Some(lo), Some(hi)) => (lo, hi.max(lo)),
+                    (Some(lo), None) => (lo, config.max_tab_width.max(lo)),
+                    (None, Some(hi)) => (min_width.min(hi), hi),
+                    (None, None) => (min_width, config.max_tab_width),
+                }
+            } else {
+                (min_width, config.max_tab_width)
+            };
             let width = (input.label_width
                 + horizontal_padding
                 + spaced(leading, config.leading_slot_spacing)
                 + spaced(status, config.status_slot_spacing)
                 + trailing)
-                .clamp(min_width, config.max_tab_width);
+                .clamp(tab_min, tab_max);
             let span = TabSpan {
                 key: m.key,
                 ordinal: m.ordinal,
@@ -589,7 +626,8 @@ impl MeasuredTabStrip {
                 leading,
                 status,
                 trailing,
-                closable: input.closable,
+                closable,
+                pinned: m.pinned,
             };
             next_start = (next_start + width + spacing).min(f64::MAX);
             span
@@ -662,6 +700,7 @@ impl MeasuredTabStrip {
                 slots: solve_content_slots(full_bounds, viewport, direction, spec),
                 closable: span.closable,
                 selected: member.selected,
+                pinned: span.pinned,
             });
         }
 

@@ -8,6 +8,7 @@ fn member(id: u64, selected: bool) -> TabMemberInfo {
         layout_title: None,
         visible: true,
         selected,
+        pinned: false,
     }
 }
 
@@ -365,6 +366,8 @@ fn strip_and_popup_sanitize_nonfinite_measurements() {
             TabStripConfig {
                 min_tab_width: value,
                 max_tab_width: value,
+                pinned_min_tab_width: Some(value),
+                pinned_max_tab_width: Some(value),
                 spacing: value,
                 action_spacing: value,
                 leading_slot_spacing: value,
@@ -438,6 +441,8 @@ fn tab_strip_config_serde_roundtrip_and_partial_defaults() {
     let custom = TabStripConfig {
         min_tab_width: 64.0,
         max_tab_width: 180.0,
+        pinned_min_tab_width: None,
+        pinned_max_tab_width: None,
         tab_horizontal_padding: 16.0,
         close_button_extent: 20.0,
         reserve_close_slot: false,

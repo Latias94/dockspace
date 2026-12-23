@@ -10,6 +10,7 @@ mod projection;
 mod strip;
 mod surface;
 mod visual;
+mod wave6;
 
 fn members(count: u64) -> Vec<TabMemberInfo> {
     (1..=count)
@@ -20,6 +21,7 @@ fn members(count: u64) -> Vec<TabMemberInfo> {
                 item: Some(item),
                 visible: true,
                 selected: id == 1,
+                pinned: false,
                 layout_title: None,
             }
         })

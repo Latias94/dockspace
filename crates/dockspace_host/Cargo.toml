@@ -19,6 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 chrome = ["dep:dockspace_chrome"]
+multiview = ["dockspace/multiview"]
 serde = ["dep:serde", "dockspace_chrome?/serde"]
 
 [dependencies]

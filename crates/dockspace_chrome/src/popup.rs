@@ -353,8 +353,9 @@ impl<'a> PopupMenuRequest<'a> {
                 bounds,
                 visible_bounds: bounds.intersect(viewport),
                 slots: solve_content_slots(bounds, viewport, self.direction, spec),
-                closable: input.closable,
+                closable: input.closable && !member.pinned,
                 selected: member.selected,
+                pinned: member.pinned,
             });
         }
         SolvedPopupMenu {
@@ -388,6 +389,8 @@ pub struct SolvedPopupRow {
     pub visible_bounds: Option<LogicalRect>,
     /// Whether this row is currently selected.
     pub selected: bool,
+    /// Whether this row's tab is pinned at the leading edge of its container.
+    pub pinned: bool,
 }
 
 impl SolvedPopupRow {

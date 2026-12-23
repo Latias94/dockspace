@@ -1,7 +1,12 @@
 /// Localizable action labels, drag hints and placeholders for dock chrome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct DockLabels {
+    /// Pin Tab.
+    pub pin_tab: String,
+    /// Unpin Tab.
+    pub unpin_tab: String,
     /// Split Right.
     pub split_right: String,
     /// Split Down.
@@ -55,6 +60,8 @@ pub struct DockLabels {
 impl Default for DockLabels {
     fn default() -> Self {
         Self {
+            pin_tab: "Pin Tab".into(),
+            unpin_tab: "Unpin Tab".into(),
             split_right: "Split Right".into(),
             split_down: "Split Down".into(),
             zoom: "Zoom".into(),
@@ -91,6 +98,8 @@ mod tests {
     fn english_defaults_are_distinct_and_can_be_overridden_independently() {
         let labels = DockLabels::default();
         let values = [
+            &labels.pin_tab,
+            &labels.unpin_tab,
             &labels.split_right,
             &labels.split_down,
             &labels.zoom,
