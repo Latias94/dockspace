@@ -40,6 +40,68 @@ pub struct HeaderActionSlot {
 }
 
 impl HeaderActionSlot {
+    /// Accepts only finite, strictly positive widths.
+    #[must_use]
+    pub const fn try_new(id: HeaderActionId, width: f64, priority: u8) -> Option<Self> {
+        if width.is_finite() && width > 0.0 {
+            Some(Self::new(id, width, priority))
+        } else {
+            None
+        }
+    }
+
+    /// An action that consumes no space and does not shadow another occurrence.
+    #[must_use]
+    pub const fn disabled(id: HeaderActionId, priority: u8) -> Self {
+        Self::new(id, 0.0, priority)
+    }
+
+    /// Canonicalizes invalid widths and both signed zeros to a disabled action.
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        match Self::try_new(self.id, self.width, self.priority) {
+            Some(slot) => slot,
+            None => Self::disabled(self.id, self.priority),
+        }
+    }
+
+    /// Floating title actions in display order. Pass zero for unavailable actions.
+    #[must_use]
+    pub const fn floating_header(dock_back: f64, pop_out: f64, menu: f64, close: f64) -> [Self; 4] {
+        use HeaderActionId::{Close, DockBack, PaneMenu, PopOut};
+        [
+            Self::new(DockBack, dock_back, 2).normalized(),
+            Self::new(PopOut, pop_out, 1).normalized(),
+            Self::new(PaneMenu, menu, 4).normalized(),
+            Self::new(Close, close, 3).normalized(),
+        ]
+    }
+
+    /// Drawer controls for a tab header. Pass zero for unavailable controls.
+    #[must_use]
+    pub const fn drawer_header(collapse: f64, mode: f64) -> [Self; 2] {
+        [
+            Self::new(HeaderActionId::CollapseDrawer, collapse, 90).normalized(),
+            Self::new(HeaderActionId::Pin, mode, 80).normalized(),
+        ]
+    }
+
+    /// Budget a separate pill only for drawer controls missing from the header.
+    #[must_use]
+    pub fn drawer_fallback_pill(
+        collapse: f64,
+        mode: f64,
+        strip: &crate::SolvedTabStrip,
+    ) -> [Self; 2] {
+        Self::drawer_header(collapse, mode).map(|slot| {
+            if strip.action_bounds(slot.id).is_some() {
+                Self::disabled(slot.id, slot.priority)
+            } else {
+                slot
+            }
+        })
+    }
+
     /// Requests a button of `width` logical points with the given retention priority.
     #[must_use]
     pub const fn new(id: HeaderActionId, width: f64, priority: u8) -> Self {
@@ -120,57 +182,80 @@ impl HeaderBand {
         self.end = (split - spacing).max(self.start);
         bounds
     }
+}
 
-    pub(super) fn place_actions(
-        &mut self,
-        leading: &[HeaderActionSlot],
-        trailing: &[HeaderActionSlot],
-        spacing: f64,
-        reserved: f64,
-    ) -> (
-        Vec<SolvedHeaderAction>,
-        Vec<SolvedHeaderAction>,
-        Vec<HeaderActionId>,
-    ) {
+// Rank once per measurement. Resizing only changes the retained prefix.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ActionBudget {
+    slots: Vec<(HeaderActionSlot, usize)>,
+    priority_order: Vec<usize>,
+    leading_count: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Actions {
+    pub leading: Vec<SolvedHeaderAction>,
+    pub trailing: Vec<SolvedHeaderAction>,
+    pub hidden: Vec<HeaderActionId>,
+}
+
+impl ActionBudget {
+    pub fn new(leading: &[HeaderActionSlot], trailing: &[HeaderActionSlot]) -> Self {
         let mut seen = BTreeSet::new();
-        let mut slots = Vec::new();
-        let mut leading_count = 0;
-        for (index, slot) in leading.iter().chain(trailing).enumerate() {
-            if slot.width.is_finite() && slot.width > 0.0 && seen.insert(slot.id) {
-                leading_count += usize::from(index < leading.len());
-                slots.push((slots.len(), slot));
+        let mut budget = Self::default();
+        for (i, slot) in leading.iter().chain(trailing).enumerate() {
+            let slot = slot.normalized();
+            if slot.width > 0.0 && seen.insert(slot.id) {
+                budget.leading_count += usize::from(i < leading.len());
+                budget.priority_order.push(budget.slots.len());
+                budget.slots.push((slot, 0));
             }
         }
-        slots.sort_by_key(|&(index, slot)| (Reverse(slot.priority), index));
+        budget
+            .priority_order
+            .sort_unstable_by_key(|&i| (Reverse(budget.slots[i].0.priority), i));
+        for (rank, &i) in budget.priority_order.iter().enumerate() {
+            budget.slots[i].1 = rank;
+        }
+        budget
+    }
 
-        let mut budget = (self.width() - reserved).max(0.0);
-        let keep = slots
+    pub fn place(&self, band: &mut HeaderBand, spacing: f64, reserved: f64, out: &mut Actions) {
+        let mut budget = (band.width() - reserved).max(0.0);
+        let keep = self
+            .priority_order
             .iter()
-            .take_while(|(_, slot)| {
-                budget -= slot.width + spacing;
+            .take_while(|&&i| {
+                budget -= self.slots[i].0.width + spacing;
                 budget >= 0.0
             })
             .count();
-        let hidden = slots.drain(keep..).map(|(_, slot)| slot.id).collect();
-        slots.sort_unstable_by_key(|&(index, _)| index);
-        let split = slots.partition_point(|&(index, _)| index < leading_count);
-        let leading_actions = slots[..split]
-            .iter()
-            .map(|(_, slot)| SolvedHeaderAction {
-                id: slot.id,
-                bounds: self.take_leading(slot.width, spacing),
-            })
-            .collect();
-        let mut trailing_actions: Vec<_> = slots[split..]
-            .iter()
-            .rev()
-            .map(|(_, slot)| SolvedHeaderAction {
-                id: slot.id,
-                bounds: self.take_trailing(slot.width, spacing),
-            })
-            .collect();
-        trailing_actions.reverse();
-        (leading_actions, trailing_actions, hidden)
+        out.hidden.clear();
+        out.hidden.extend(
+            self.priority_order[keep..]
+                .iter()
+                .map(|&i| self.slots[i].0.id),
+        );
+        out.leading.clear();
+        out.trailing.clear();
+        let (leading, trailing) = self.slots.split_at(self.leading_count);
+        for &(slot, rank) in leading {
+            if rank < keep {
+                out.leading.push(SolvedHeaderAction {
+                    id: slot.id,
+                    bounds: band.take_leading(slot.width, spacing),
+                });
+            }
+        }
+        for &(slot, rank) in trailing.iter().rev() {
+            if rank < keep {
+                out.trailing.push(SolvedHeaderAction {
+                    id: slot.id,
+                    bounds: band.take_trailing(slot.width, spacing),
+                });
+            }
+        }
+        out.trailing.reverse();
     }
 }
 
@@ -204,18 +289,19 @@ impl SolvedHeader {
         trailing_actions: &[HeaderActionSlot],
     ) -> Self {
         let mut band = HeaderBand::new(bounds, direction);
-        let (leading_actions, trailing_actions, hidden_actions) = band.place_actions(
-            leading_actions,
-            trailing_actions,
+        let mut actions = Actions::default();
+        ActionBudget::new(leading_actions, trailing_actions).place(
+            &mut band,
             nonnegative_finite(action_spacing),
             nonnegative_finite(min_content_width),
+            &mut actions,
         );
         Self {
             bounds,
             content_bounds: band.remaining(),
-            leading_actions,
-            trailing_actions,
-            hidden_actions,
+            leading_actions: actions.leading,
+            trailing_actions: actions.trailing,
+            hidden_actions: actions.hidden,
             direction,
         }
     }
