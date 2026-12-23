@@ -122,7 +122,6 @@ impl TabContextMenuState {
 
 struct EguiMenuPolicy<'a, V: PaneViewer> {
     viewer: &'a V,
-    target_key: Option<TabKey>,
 }
 
 impl<V: PaneViewer> MenuHostPolicy for EguiMenuPolicy<'_, V> {
@@ -142,8 +141,23 @@ impl<V: PaneViewer> MenuHostPolicy for EguiMenuPolicy<'_, V> {
     }
 
     fn can_zoom(&self, core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
-        core.can_zoom(surface, target).is_ok()
-            && super::viewer_allows_zoom(core, target, self.target_key, self.viewer)
+        super::viewer_allows_zoom(core, surface, target, None, self.viewer)
+    }
+
+    fn can_zoom_tab(
+        &self,
+        core: &Dockspace,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> bool {
+        super::viewer_allows_zoom(
+            core,
+            surface,
+            ZoomTarget::Node(tabs),
+            Some(key),
+            self.viewer,
+        )
     }
 
     fn can_pop_out(&self, core: &Dockspace, surface: SurfaceId, source: DragSource) -> bool {
@@ -623,15 +637,7 @@ impl EguiDockWorkspace {
             self.dismiss_context_menu(ctx);
             return;
         }
-        let policy = EguiMenuPolicy {
-            viewer,
-            target_key: match menu.target {
-                MenuTarget::TabContext { key, .. } | MenuTarget::PanelActions { key, .. } => {
-                    Some(key)
-                }
-                MenuTarget::Floating { .. } | MenuTarget::TabList { .. } => None,
-            },
-        };
+        let policy = EguiMenuPolicy { viewer };
         let options = MenuOptions {
             disabled_policy: DisabledPolicy::OmitDisabled,
             drawer_style: DrawerMenuStyle::CollapseAndModeAfterZoom,
@@ -799,6 +805,11 @@ impl EguiDockWorkspace {
             }
             DockAction::Zoom(surf, target) => {
                 let _ = self.dockspace.zoom(surf, target);
+            }
+            DockAction::ZoomTab(surf, tabs, key) => {
+                if self.dockspace.zoom_tab(surf, tabs, key).is_ok() {
+                    self.focus_tab(surf, tabs, key);
+                }
             }
             DockAction::Unzoom(surf) => {
                 let _ = self.dockspace.unzoom(surf);

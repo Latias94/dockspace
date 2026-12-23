@@ -983,18 +983,16 @@ impl EguiDockWorkspace {
         key: Option<TabKey>,
         viewer: &impl PaneViewer,
     ) -> Option<ActionIcon> {
-        let is_target = match self.dockspace.zoomed(surface) {
-            Some(ZoomTarget::Node(node)) => node == tabs.node,
-            Some(ZoomTarget::Root(root)) => root == tabs.root,
-            Some(ZoomTarget::Item(item)) => key == Some(TabKey::Item(item)),
-            None => false,
-        };
-        if is_target {
+        if self.dockspace.can_unzoom(surface) {
             Some(ActionIcon::Unzoom)
         } else {
-            let target = ZoomTarget::Node(tabs.node);
-            (super::viewer_allows_zoom(&self.dockspace, target, key, viewer)
-                && self.dockspace.can_zoom(surface, target).is_ok())
+            super::viewer_allows_zoom(
+                &self.dockspace,
+                surface,
+                ZoomTarget::Node(tabs.node),
+                key,
+                viewer,
+            )
             .then_some(ActionIcon::Zoom)
         }
     }
