@@ -111,7 +111,10 @@ struct SurfaceRuntime {
 
 3. **Drain events/effects and query items with zero allocations**:
    - Prefer `core.drain_events_into(&mut events_scratch)` and `core.drain_effects_into(&mut effects_scratch)` over allocating fresh `Vec`s.
-   - Prefer `core.all_items_iter()`, `core.surfaces_iter()`, `core.has_tabs(node)`, `core.visit_scope_items(...)`, `core.visit_matching_tabs(...)`, `core.visit_drag_source_items(...)`, `core.can_close_tab(tabs, key)`, and `core.drag_title_source(source)` (`TitleSource<'_>`).
+   - Prefer `core.all_items_iter()`, `core.surfaces_iter()`, `core.has_tabs(node)`, `core.visit_scope_items(...)`, `core.visit_matching_tabs(...)`, `core.visit_drag_source_items(...)`, `core.can_close_tab(tabs, key)`, `core.can_zoom_with(surface, target, explicit_key, |item| panel_zoomable(item))`, and `core.drag_title_source(source)` (`TitleSource<'_>`).
+   - **Never hand-roll `CloseScope` / `all_in_scope` traversals for per-panel `zoomable` checks**: naive traversals accidentally reject an active zoomable tab because of an inactive sibling or hidden item. Always delegate to `core.can_zoom_with(...)`, and execute tab-context zoom via `core.zoom_tab(surface, tabs, key)` so clicking Zoom on an unselected tab atomically selects it first.
+   - **Always provide a way out of zoomed layouts**: display an inline Unzoom action on every visible tab bar whenever `core.can_unzoom(surface)` is `true` (not only when `zoomed == Some(ZoomTarget::Node(tabs))`, which breaks zoomed `Split`/`Grid` targets), and render a surface-level Restore/Unzoom pill inside `layout.main_bounds` whenever `layout.needs_surface_unzoom_fallback()` is `true` (covering bare-pane floats, `AutoHideSingleTab` / `Never` headers, and `tab_bar_height == 0.0` — floor the fallback button band to at least `24pt` and wrap it in a mouse-blocking pill).
+   - When resolving drop hits over a tab header that was occluded by the dragged floating frame or island drawer, use `layout.visible_header_bounds_excluding(node, DragSource::Root(root))` so ancestor clipping stays exact.
 
 4. **Track fine-grained revisions with `Dockspace::revision()`**:
    - `revision.geometry`: layout/topology/selection/zoom/bounds changed — re-solve and re-measure strips. Pure `bring_floating_to_front` (`DockEvent::FloatingRaised`) does **not** bump `geometry`, so clicking a button on a background floating window works on the first click without geometry-staleness rejection.
@@ -157,9 +160,10 @@ If your toolkit renders tab bars directly (like `gpui_dockspace`, `egui_dockspac
    - Feed normalized `ChromeEvent::{Down, Up, Move, Hover, Popup, Adjust, Cancel}` into `input.handle(stamp, &mut chrome, &layout, options, event, &mut intents)`.
    - Reuse the `intents` scratch `Vec` and process emitted `ChromeIntent`s in append order before mutating `layout` (junction intents borrow `&'a JunctionId` directly from `layout` with zero arm cloning).
    - Notice built-in UX safeguards you get for free:
-     - Double-click is restricted to `TabBody`, `Splitter`, and `Junction` (never fires accidentally on close buttons or action icons).
-     - Clicking a tab whose selection scrolls its close button under the cursor for a stationary second click preserves `TabBody` identity instead of closing the tab!
-     - `ChromeIntent::Hover(sample, TabDropHit)` uses clipped drop slots (`drop_slot_at_clipped`) so partially clipped tabs and toolbar suffixes never steal drop targets.
+     - Double-click is restricted to `TabBody`, `Splitter`, and `Junction` (never fires accidentally on close buttons or action icons), and clicking two distinct junctions inside the same root never fires `EqualizeJunction`.
+     - Clicking a tab whose selection scrolls its close button under the cursor for a stationary second click preserves `TabBody` identity instead of closing the tab — for **both** native `click_count = Some(2)` and synthetic `click_count = None` via `PressTracker::would_double_click`.
+     - `ChromeIntent::Hover(sample, TabDropHit)` uses clipped drop slots (`drop_slot_at_clipped`) and honors `options.excluded_root` via `layout.visible_header_bounds_excluding`, so partially clipped tabs and toolbar suffixes never steal drop targets while dragged floating frames/islands cleanly uncover headers beneath them.
+     - `SlopMetric` sanitizes thresholds `<= 0.0` (requiring strictly positive motion so stationary clicks still fire) and `NaN` (falling back to 5pt).
 
 ### 4.2 Path B: Native Tab Bar Widgets (`NativeTabStrip` + `PressTracker`)
 
@@ -176,14 +180,45 @@ Share tactile polish, theming, and accessibility math instead of re-deriving it 
 - **Concentric corner radii**: `concentric_inner_radius(outer_radius, inset, bounds)` computes mathematically nested inner radii (`max(0, outer - inset)`, clamped to half the minor dimension) for floating headers, tab strips, and drop previews.
 - **Color, CSS hex & WCAG contrast (`dockspace_chrome::color` + crate root)**: `Srgba8`, strict `parse_css_hex` (`#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`), `format_css_hex`, `srgba8_to_hsla`/`hsla_to_srgba8`, `is_dark_srgb`/`is_dark_hsla`, and `prefer_dark_ink_over` in `dockspace_chrome::color` (plus `relative_luminance_srgb`, `composite_srgb_over`, and `prefer_dark_ink_on_srgb` re-exported at the `dockspace_chrome` crate root) guarantee legible text/icons on arbitrary user-supplied accent colors.
 - **Framework-agnostic theme, config & labels (`dockspace_chrome::theme` + crate root)**: `TabIndicatorPlacement`, `TabIndicatorScope`, `TabShape`, numeric sanitizers (`sanitize_bounded_f32`, `sanitize_bounded_f64`, `sanitize_non_negative_or_default_f32`), and 13-color `PaletteSeeds::{dark, light}` -> 7-group `SemanticThemeTokens` in `dockspace_chrome::theme`, alongside `TabStripConfig::sanitized` and localizable `DockLabels` (including `pin_tab` / `unpin_tab`, optional `serde`) at the `dockspace_chrome` crate root.
-- **Zero-allocation accessibility projection (`dockspace_chrome::a11y`, re-exported as `dockspace_host::a11y`)**: `A11yTree::project_into(&mut tree, &core, &layout, Some(&chrome))` populates an intrusive arena of `Copy` `A11yNode`s (zero inner `Vec`/`String` allocations, deterministic FNV-1a `A11yIdentity::stable_u64()`) covering surfaces, regions, tablists, tabs (`pinned`, `selected`, 1-based `pos_in_set`/`set_size`), close buttons, tab panels, panes, splitters (`orientation`, `disabled: !operable`), collapsed drawers, registered header actions, and open overflow popups (`active_descendant` / `controls` links).
+- **Zero-allocation accessibility projection (`dockspace_chrome::a11y`, re-exported as `dockspace_host::a11y`)**: `A11yTree::project_into(&mut tree, &core, &layout, Some(&chrome))` populates an intrusive arena of `Copy` `A11yNode`s (zero inner `Vec`/`String` allocations, deterministic FNV-1a `A11yIdentity::stable_u64()`) covering surfaces, regions, tablists, tabs (`pinned`, `selected`, 1-based `pos_in_set`/`set_size`), close buttons, tab panels, panes, splitters (`orientation`, `disabled: !operable`), collapsed drawers (checking live `allow_edge_dock_toggle` & `collapsible`), registered header/floating/edge actions (clipped to `visible_title_bounds` / `layout.bounds` and suppressed on zero-strip closed drawers), and open overflow popups (`active_descendant` / `controls` links, suppressed when `popup.node` is absent from `layout`). Always guard your host's `a11y_tree_into` entry point on `session.is_current(&core)` and an open non-closing surface slot, clearing `out` and returning `false` otherwise.
 
 ### 4.4 Declarative Menus, Tab Pinning, Keyboard Navigation & Undo/Redo
 
-- **Declarative menu blueprints (`dockspace_host::menus`)**: implement `MenuHostPolicy` for panel permissions (`can_close_scope`, `can_zoom`, `can_zoom_tab`, `can_float`, `can_pop_out`, `can_dock_floating_back`, `can_dock_pop_out_back`, `has_panel_custom_actions`, delegating zoom checks to zero-alloc `core.can_zoom_with(...)` and using `pop_out_leaves_open_item` for pop-out safety) and call `build_menu(&core, layout, target, options, &policy)` to obtain ordered, non-empty `Vec<MenuSection>` (`Layout`, `Window`, `PanelCustom(item)` extension slot, `Close`, `TabList`). Handles `DisabledPolicy::{ShowDisabled, OmitDisabled}`, `DrawerMenuStyle::{ModeFirst, CollapseAndModeAfterZoom}`, `floating_includes_zoom`, `DockAction::ZoomTab` (atomic select-then-zoom via `core.zoom_tab`), RTL `SplitRight`/`CloseTabsToRight`, and `PinTab`/`UnpinTab` while keeping `CloseAllTabs` final for wrap-up keyboard navigation. Check `layout.needs_surface_unzoom_fallback()` to mount a surface-level Restore/Unzoom button whenever a zoomed layout has no visible tab headers.
+- **Declarative menu blueprints (`dockspace_host::menus`)**: implement `MenuHostPolicy` using `core.can_zoom_with(...)` and `pop_out_leaves_open_item(...)`, and call `build_menu(&core, layout, target, options, &policy)` to obtain ordered, non-empty `Vec<MenuSection>` (`Layout`, `Window`, `PanelCustom(item)` extension slot, `Close`, `TabList`):
+  ```rust,ignore
+  struct MyMenuPolicy<'a> {
+      viewer: &'a MyViewer,
+  }
+
+  impl dockspace_host::menus::MenuHostPolicy for MyMenuPolicy<'_> {
+      fn can_close_scope(&self, core: &Dockspace, scope: dockspace::CloseScope) -> bool {
+          core.can_close_scope(scope).is_ok()
+              && core.all_in_scope(scope, |id| self.viewer.closable(id)).unwrap_or(false)
+      }
+      fn can_zoom(&self, core: &Dockspace, surface: SurfaceId, target: dockspace::ZoomTarget) -> bool {
+          core.can_zoom_with(surface, target, None, |id| self.viewer.zoomable(id)).is_ok()
+      }
+      fn can_zoom_tab(
+          &self,
+          core: &Dockspace,
+          surface: SurfaceId,
+          tabs: dockspace::NodeId,
+          key: dockspace::TabKey,
+      ) -> bool {
+          core.can_zoom_with(surface, dockspace::ZoomTarget::Node(tabs), Some(key), |id| {
+              self.viewer.zoomable(id)
+          })
+          .is_ok()
+      }
+      fn can_pop_out(&self, core: &Dockspace, surface: SurfaceId, source: dockspace::DragSource) -> bool {
+          dockspace_host::menus::pop_out_leaves_open_item(core, surface, source)
+      }
+  }
+  ```
+  `build_menu` handles `DisabledPolicy::{ShowDisabled, OmitDisabled}`, `DrawerMenuStyle::{ModeFirst, CollapseAndModeAfterZoom}`, `floating_includes_zoom`, `DockAction::ZoomTab(surface, tabs, key)` (execute via `core.zoom_tab(surface, tabs, key)`), RTL `SplitRight`/`CloseTabsToRight`, and `PinTab`/`UnpinTab` while keeping `CloseAllTabs` final for wrap-up keyboard navigation. On `SurfaceKind::PopOut` surfaces, never render a `DockPopOutBack` button on a contained floating window's internal tab bar (`!matches!(owner, SurfaceHitOwner::Floating(_))`).
 - **First-class Tab Pinning (`dockspace`)**: `Dockspace::{pin_tab, unpin_tab, set_tab_pinned, is_tab_pinned, pinned_tab_count, can_pin_tab, can_unpin_tab}` maintains a contiguous leading pinned prefix (`children[..pinned_count]`, Schema v4 backward-compatible `pinned_count` emitting 0 extra bytes when unpinned). Pinned tabs reject interactive close (`can_close_tab`, `Ctrl+W`, middle-click, `TabCloseCandidates` batch closes) while still closing cleanly on app shutdown (`can_close_for_shutdown`) and `remove_item`, clamp drag gaps to pinned/unpinned zones, suppress dead close slots in `dockspace_chrome`, and invalidate `TabGapIdentity` on in-place pin changes.
-- **Keyboard tablist & region navigation (`dockspace_host::focus`)**: `FocusNavigator::resolve` supports RTL-aware `FocusTabLeft`/`FocusTabRight`/`FocusFirstTab`/`FocusLastTab` plus `F6`/`Shift+F6` landmark region cycling (`FocusNextRegion`/`FocusPrevRegion` over `Dockspace::focusable_regions_into`, skipping auto-collapsed and fully occluded layers and flagging `raise_floating` on background floats).
-- **Optional transactional Layout Undo/Redo (`dockspace::LayoutHistory`)**: bounded `VecDeque<DockLayout>` snapshot stack keyed by `(instance_id, durable_version)` with `PartialEq` deduplication. `apply_undo(&mut core)` / `apply_redo(&mut core)` integrate directly inside `SessionState::run_workspace_transition`, updating cursor and version stamp only after `reset_layout` succeeds so failed transitions leave history intact and post-edit `record(&core)` never wipes the redo stack.
+- **Keyboard tablist & region navigation (`dockspace_host::focus`)**: `FocusNavigator::resolve` reads live `core.selected_tab(node)` and `core.can_unzoom(surface)` directly — hosts do **not** need to clone or patch `SurfaceLayout` between consecutive same-frame `FocusTabLeft`/`FocusTabRight`/`FocusFirstTab`/`FocusLastTab` commands (and should propagate `core.select_tab(node, key).unwrap_or(false)` so no-op selections return `false`). For `F6`/`Shift+F6` landmark cycling (`FocusNextRegion`/`FocusPrevRegion`), `Dockspace::focusable_regions_into` validates live floating membership and live Z-order even against a pre-repaint layout (zero allocations); when focusing a region whose target pane is not yet visible in the painted frame (`raise_floating.is_some() || !layout.is_pane_focusable(item)`), defer focus until the next painted frame.
+- **Optional transactional Layout Undo/Redo (`dockspace::LayoutHistory`)**: bounded `VecDeque<DockLayout>` snapshot stack keyed by `(instance_id, durable_version)` with `PartialEq` deduplication. `apply_undo(&mut core)` / `apply_redo(&mut core)` integrate directly inside `session.run_workspace_transition(...)`, updating cursor and version stamp only after `reset_layout` succeeds so failed transitions leave history intact and post-edit `record(&core)` never wipes the redo stack.
 
 ---
 
@@ -229,6 +264,7 @@ Configure one `CloseCoordinator::new(PopOutCloseBehavior, CloseConflictPolicy, E
    - Coordinates internal drags, resizes, and external data drags (`begin_external_drag` / `end_external_drag` / `cancel_all`).
    - While `gesture.has_active_gesture(&core)` is `true`, **block scroll and pinch events** from reaching underlying pane canvases.
    - Cancel gestures cleanly on `Escape` (ahead of focused text editors), window blur/deactivation, non-primary button release, and lost pointer capture (`pressed_button != Left`).
+   - Because core symmetrically cancels conflicting `ActiveResize` gestures on `equalize_junction`, `zoom`, `unzoom`, `set_edge_dock_open`, `set_edge_dock_size`, `set_edge_dock_mode`, `select_tab` / `activate_item` (when hiding a resized layout tab), `set_floating_bounds`, and `rebase_floating_bounds`, reconcile your local resize gesture state whenever `!core.is_resizing()`.
 2. **Drag pill feedback (`resolve_drag_pill`)**:
    - Pass `&core`, `&status`, `source`, `modifiers`, `docking_with_shift`, and `supports_tear_off` to `dockspace_host::drag::resolve_drag_pill(...)`.
    - Returns `DragPillDescriptor { title: Option<TitleSource>, item_count, hint: Option<DragHintKind>, rejected }`, guaranteeing consistent modifier hints (`HoldShiftToFloat`, `HoldShiftToDock`, `ReleaseShiftToFloat`, `ReleaseToFloat`, `ReleaseToPopOut`, `AltToRedock`, `DropRejected`) and preserving hints across `DragHoverState` transitions.
@@ -249,7 +285,7 @@ Enable `dockspace_host`'s optional `multiview` feature (zero extra crate deps, `
 - **Native snapshot & apply planning**: `observe_native_placement(snapshot, backing_scale)` normalizes `scale_factor` (`<= 0.0` or non-finite -> `1.0`, else `.max(0.25)`), preserves normal bounds across `Maximized`/`Minimized`, and maps `Logical`/`Physical`; `plan_native_placement_apply(...)` plans the exact `Normal -> move_window -> Maximized` sequence (minimized state is never persisted).
 - **Monitor & toolkit display projection**: `MonitorWorkArea::select_for_rect` (half-open seam ownership + primary tie-break), `match_display` (scaled logical bounds L1 match with unscaled-origin fallback and primary/work-area tie-breaks), `project_placement_to_displays` (empty-monitor fallback + macOS screen-local origin subtraction), `resolve_native_placement`, `project_logical_pop_out`, and `ZoomedScale` (zoom-independent desktop unit scaling for zoomable UIs like `egui`).
 - **Placement sync (`PlacementSync`)**: keep one `PlacementSync` per persistent window; supports `request`, `request_minimized` (presentation-only), `seed_applied`, `bounds_changed_since_applied`, `clear_for_unplaced_surface(suppressed_baseline)`, `pending`, `acknowledge`, and `observe` (suppresses observations while a write is pending, never persists iconic coordinates, and preserves normal bounds when `Maximized`).
-- **Provisional ghost coordination (`ProvisionalCoordinator`)**: tracks desired vs applied `(bounds, visible, passthrough)` from `DockEffect::{MoveSurface, SetSurfaceVisible, SetSurfacePassthrough}`, enforces passthrough-gated visibility when configured, tracks `native_managed` geometry ownership, and returns `ProvisionalTransition::{Steady, Retry, FailClosed, ReleasePreviewIfHidden}` for clean teardown with `PreviewMount`.
+- **Provisional ghost coordination (`ProvisionalCoordinator`)**: tracks desired vs applied `(bounds, visible, passthrough)` from `DockEffect::{CreateProvisionalSurface, MoveSurface, SetSurfaceVisible, SetSurfacePassthrough, CloseSurface}`, enforces passthrough-gated visibility when configured, tracks `native_managed` geometry ownership, latches `FailClosed` on fatal apply errors until a fresh `CreateProvisionalSurface`, and returns `ProvisionalTransition::{Steady, Retry, FailClosed, ReleasePreviewIfHidden}`. Always honor `ReleasePreviewIfHidden` (which fires on `SetSurfaceVisible(false)` and `CloseSurface` even after `FailClosed`) to unmount the ghost preview and release `PreviewMount`, and only re-acquire `PreviewMount` on `SetSurfaceVisible(true)` when `coordinator.desired().visible` is `true`.
 
 ### 6.2 Exclusive Live Preview Leasing (`PreviewMount`)
 
@@ -257,13 +293,13 @@ If your toolkit cannot mount the same live view/entity in two windows simultaneo
 1. Acquire a lease with `preview.acquire(&core, source, custom_policy)`.
 2. While `preview.omit_source() == Some(item)`, render a placeholder ("Dragging panel out") in the source pane instead of the live panel, then call `preview.source_unmounted(item)` once the source frame confirms unmount.
 3. Mount the live panel inside the provisional ghost window **only** when `preview.live_item() == Some(item)`.
-4. On tear-off completion or cancel, unmount the preview window first, then call `preview.release()` before returning the panel to its source.
+4. When `ProvisionalCoordinator::apply_effect` returns `ProvisionalTransition::ReleasePreviewIfHidden` (pointer re-entered workspace or ghost closed) or on tear-off completion/cancel, redraw/unmount the preview window first so the live entity detaches, then call `preview.release()` before returning the panel to its source.
 
 ### 6.3 Desktop Probing & Provisional Ghost Updates (`dockspace_os`)
 
 - **Never cache `RawWindowHandle` across frames**: always borrow `WindowHandle<'_>` from the live window owner on demand.
-- **Monitor probing (`MonitorCache`)**: caches monitor work areas for 250ms TTL during drags without holding locks across OS calls, uses monotonic refresh sequences to prevent stale overwrites, and **never caches empty off-thread results** (critical on macOS `AppKit`, where off-main-thread calls fail closed).
-- **Desktop sampling (`DesktopSampler`)**: separates OS window identity probing from geometry probing, falls back safely when viewports are empty, and applies `DesktopDragInput::normalize_surface_local` exactly once.
+- **Monitor probing (`MonitorCache`)**: caches monitor work areas for 250ms TTL during drags without holding locks across OS calls, uses monotonic refresh sequences to prevent stale overwrites, **never caches empty off-thread results** (critical on macOS `AppKit`, where off-main-thread calls fail closed), and gracefully returns an empty `Vec` without calling `Instant::now()` on `wasm32` or unsupported platforms.
+- **Desktop sampling (`DesktopSampler`)**: separates OS window identity probing from geometry probing, preserves the first valid frame on a cold/reconnecting X11 connection, falls back safely when viewports are empty, and applies `DesktopDragInput::normalize_surface_local` exactly once.
 - **Provisional ghost window updates (`apply_provisional_delta`)**: applies `passthrough` and `placement` **before** the first `visible = true` show, retries partial failures cleanly, and tracks `dockspace_os::x11_connection_generation()` so X11 reconnects automatically re-apply `XShape` input regions instead of silently losing click-through.
 
 ---
@@ -275,7 +311,7 @@ Every production adapter should prove these 14 invariants with real toolkit even
 1. **Zero-frame resize lag**: solve `SurfaceLayout` against the exact current-frame viewport bounds during layout/prepaint, never one frame behind.
 2. **Strict clip & occlusion fidelity**: paint back-to-front (`main` -> docked `edge_docks` -> island `edge_docks` -> `contained` floats -> `overlay`), hit-test front-to-back, clip panes/floats to their solved rects, and let modals block all dockspace hits and shortcuts.
 3. **Background floating first-click**: clicking a tab, button, or control inside a non-frontmost contained floating frame raises it **and** dispatches the control in one click (no swallowed first click).
-4. **No trapped bare panes**: dragging or splitting any tabbed or floating item never degrades it into an un-tabbed bare pane outside a floating frame (unless the caller explicitly used low-level bare-pane APIs).
+4. **No trapped bare panes or trapped zoomed surfaces**: dragging or splitting any tabbed or floating item never degrades it into an un-tabbed bare pane outside a floating frame (unless the caller explicitly used low-level bare-pane APIs), and every zoomed surface exposes an interactive Unzoom control — on visible tab bars via `core.can_unzoom(surface)` and on headerless zoomed surfaces via `layout.needs_surface_unzoom_fallback()`.
 5. **Gesture guardrails**: active drags and resizes block underlying pane `Scroll`/`Pinch` events and cancel cleanly on `Escape` (ahead of focused inputs), window blur, non-primary button release, and lost capture.
 6. **Slop & double-click discipline**: drag only begins after crossing `SlopMetric`; moving past slop cancels pending clicks even if the pointer returns; double-click only triggers on `TabBody`, `Splitter`, and `Junction`; selection scroll never turns a stationary double-click into an accidental tab close.
 7. **Clipped tab & suffix safety**: partially clipped close buttons (`!slot.is_center_visible_in(clip)`) are never clickable; toolbar suffixes and blocked chrome never accept tab-gap drops; post-scroll native strips wait for fresh slot measurements (`needs_slot_resample`).
@@ -285,7 +321,7 @@ Every production adapter should prove these 14 invariants with real toolkit even
 11. **Exclusive preview integrity**: a live panel entity is never mounted in both its source pane and a provisional ghost window simultaneously.
 12. **Motion & dwell independence**: `MotionPreference::Reduced` disables animations everywhere via `effective_motion_enabled`, yet hover-tab dwell timers, auto-scroll wakes, and `HoverRevealTimer` continue operating deterministically; animations settle in bounded frames (zero infinite repaint loops).
 13. **RTL & fractional-DPI fidelity**: `LayoutDirection::Rtl` mirrors tab strips, edge strips, popups, headers, and floating/provisional previews; hit targets and radii remain finite, non-overlapping, and legible at 125%/150%/200% DPI and narrow widths.
-14. **Zero-allocation hot path**: warmed frame solves, active drag/resize updates, animated frames, close preflight (`can_close_item` / `can_close_scope` / `can_close_tab`), and `ChromeInputStateMachine` dispatch allocate zero heap bytes.
+14. **Zero-allocation hot path**: warmed frame solves, active drag/resize updates, animated frames, close preflight (`can_close_item` / `can_close_scope` / `can_close_tab`), `can_zoom_with`, `focusable_regions_into`, `A11yTree::project_into`, and `ChromeInputStateMachine` dispatch allocate zero heap bytes.
 
 ---
 
@@ -294,7 +330,7 @@ Every production adapter should prove these 14 invariants with real toolkit even
 Keep these deliberate architectural contracts in mind when designing your adapter:
 
 - **Animated reflow disables divider grabbing (ADR-0005)**: while an animated layout reflow is actively interpolating, `SolvedSplitter::operable` and `SolvedJunction::operable` are `false` by contract. Always honor `operable` before starting a resize or accepting keyboard `SplitterAdjustment`s.
-- **Toolkit-owned accessibility, IME, and text shaping**: `dockspace` and `dockspace_host` intentionally avoid coupling to OS accessibility trees, IME composition state, or font rasterizers. Route keyboard shortcuts to `FocusNavigator` / `ChromeInputStateMachine` only after checking that no text input, IME composition, or modal dialog owns keyboard focus.
+- **Toolkit-owned OS accessibility bridges, IME, and text shaping**: `dockspace_chrome::a11y::A11yTree` (re-exported as `dockspace_host::a11y::A11yTree`) computes the zero-allocation semantic accessibility tree, roles, states, bounds, and stable FNV-1a IDs, while intentionally staying decoupled from OS screen-reader protocols (`AccessKit`, `NSAccessibility`, `UI Automation`, `AT-SPI`), IME composition state, and font rasterizers. Route keyboard shortcuts to `FocusNavigator` / `ChromeInputStateMachine` only after checking that no text input, IME composition, or modal dialog owns keyboard focus.
 - **No hidden clocks in `dockspace_host`**: all timestamps are caller-supplied monotonic `Duration` values from a single origin. This keeps `dockspace_host` 100% deterministic under headless unit tests, simulation fuzzers, and `wasm32`.
 - **Graceful Wayland & WASM degradation**: when `dockspace_os::capabilities().supports_live_tear_off()` returns `false`, keep local docking, contained floating frames, and programmatic OS pop-outs fully functional; only cross-desktop live ghost tear-off degrades to contained floating.
 - **Reference implementations**:
