@@ -297,14 +297,14 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "dockspace-ratatui-demo"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
@@ -314,14 +314,14 @@ dependencies = [
 
 [[package]]
 name = "dockspace_chrome"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dockspace",
 ]
 
 [[package]]
 name = "dockspace_host"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
