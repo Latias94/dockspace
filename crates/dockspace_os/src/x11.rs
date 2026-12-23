@@ -1,7 +1,6 @@
 //! Linux X11 implementation of `dockspace_os` desktop probing and window control.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
 
 use dockspace::{MonitorWorkArea, PhysicalPoint, PhysicalRect, PhysicalSize, ScaleFactor};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
@@ -24,7 +23,7 @@ use crate::coords::x11::{
     expand_client_bounds, outer_to_client_size, output_work_area, parse_work_area, window_strut,
     work_area_offset,
 };
-use crate::x11_input::InputShapes;
+use crate::x11_input::{ConnectionCache, InputShapes};
 use crate::{
     NativeMonitor, NativeWindowGeometry, NativeWindowKey, NativeWindowPlacement,
     NativeWindowPlacementSnapshot, NativeWindowState, PlatformCapabilities,
@@ -63,7 +62,6 @@ struct X11Connection {
     conn: RustConnection,
     screen_num: usize,
     shape: Option<ShapeSupport>,
-    input_shapes: InputShapes<Rectangle>,
 }
 
 impl X11Connection {
@@ -90,12 +88,12 @@ impl X11Connection {
 /// from this X server. They contain numeric XIDs, which can collide across different servers.
 pub struct X11Display {
     name: Option<String>,
-    connection: Mutex<Option<X11Connection>>,
+    connection: ConnectionCache<X11Connection, Rectangle>,
 }
 
 pub(crate) static DEFAULT_DISPLAY: X11Display = X11Display {
     name: None,
-    connection: Mutex::new(None),
+    connection: ConnectionCache::new(),
 };
 
 impl X11Display {
@@ -104,59 +102,69 @@ impl X11Display {
     pub fn connect(name: &str) -> Option<Self> {
         let display = Self {
             name: Some(name.to_owned()),
-            connection: Mutex::new(None),
+            connection: ConnectionCache::new(),
         };
-        display.with_connection(|_| Ok(()))?;
+        display.with_connection(|_, _| Ok(()))?;
         Some(display)
+    }
+
+    /// Changes whenever the connection is established or lost. Saved input shapes
+    /// from a previous generation cannot be assumed restorable.
+    #[must_use]
+    pub fn connection_generation(&self) -> u64 {
+        self.connection.generation()
     }
 
     fn with_connection<T>(
         &self,
-        operation: impl FnOnce(&mut X11Connection) -> Result<T, ReplyError>,
+        operation: impl FnOnce(&mut X11Connection, &mut InputShapes<Rectangle>) -> Result<T, ReplyError>,
     ) -> Option<T> {
-        let mut cached = self.connection.lock().ok()?;
-        if cached.is_none() {
-            let (conn, screen_num) = RustConnection::connect(self.name.as_deref()).ok()?;
-            *cached = Some(X11Connection {
-                conn,
-                screen_num,
-                shape: None,
-                input_shapes: InputShapes::default(),
-            });
-        }
-        // Drop a failed transport without replaying requests on potentially stale XIDs.
-        let x11 = cached.as_mut()?;
-        let result = (|| {
-            while let Some(event) = x11.conn.poll_for_event()? {
-                if let Event::DestroyNotify(event) = event {
-                    x11.input_shapes.forget(event.window);
+        self.connection.with_connection(
+            || {
+                let (conn, screen_num) = RustConnection::connect(self.name.as_deref()).ok()?;
+                Some(X11Connection {
+                    conn,
+                    screen_num,
+                    shape: None,
+                })
+            },
+            |x11, shapes| {
+                while let Some(event) = x11.conn.poll_for_event()? {
+                    if let Event::DestroyNotify(event) = event {
+                        shapes.forget(event.window);
+                    }
                 }
-            }
-            operation(x11)
-        })();
-        if matches!(&result, Err(ReplyError::ConnectionError(err)) if !matches!(err, ConnectionError::UnsupportedExtension))
-        {
-            *cached = None;
-        }
-        result.ok()
+                operation(x11, shapes)
+            },
+            transport_error,
+        )
     }
 
     fn with_window<T>(
         &self,
         handle: WindowHandle<'_>,
-        operation: impl FnOnce(&mut X11Connection, Window, &GetGeometryReply) -> Result<T, ReplyError>,
+        operation: impl FnOnce(
+            &mut X11Connection,
+            &mut InputShapes<Rectangle>,
+            Window,
+            &GetGeometryReply,
+        ) -> Result<T, ReplyError>,
     ) -> Option<T> {
         let window = extract_x11_window(handle)?;
-        self.with_connection(|x11| {
+        self.with_connection(|x11, shapes| {
             let geometry = x11.conn.get_geometry(window)?.reply()?;
             let root = x11.root();
             if geometry.root != root || window == root {
                 return Ok(None);
             }
-            operation(x11, window, &geometry).map(Some)
+            operation(x11, shapes, window, &geometry).map(Some)
         })
         .flatten()
     }
+}
+
+fn transport_error(error: &ReplyError) -> bool {
+    matches!(error, ReplyError::ConnectionError(err) if !matches!(err, ConnectionError::UnsupportedExtension))
 }
 
 fn optional_reply<T: TryParse>(
@@ -200,7 +208,7 @@ impl X11Display {
     /// Reports capabilities within this X screen, excluding any non-X11 desktop windows.
     #[must_use]
     pub fn capabilities(&self) -> PlatformCapabilities {
-        self.with_connection(|x11| {
+        self.with_connection(|x11, _| {
             Ok(PlatformCapabilities {
                 desktop_cursor: true,
                 window_move: true,
@@ -216,7 +224,7 @@ impl X11Display {
     /// Returns the pointer position within this X screen, or `None` if it is on another screen.
     #[must_use]
     pub fn desktop_cursor_position(&self) -> Option<PhysicalPoint> {
-        self.with_connection(|x11| {
+        self.with_connection(|x11, _| {
             let reply = x11.conn.query_pointer(x11.root())?.reply()?;
             if !reply.same_screen {
                 return Ok(None);
@@ -594,6 +602,7 @@ fn snapshot_input_shape(
 
 fn set_input_passthrough(
     x11: &mut X11Connection,
+    shapes: &mut InputShapes<Rectangle>,
     window: Window,
     passthrough: bool,
 ) -> Result<bool, ReplyError> {
@@ -602,7 +611,7 @@ fn set_input_passthrough(
     }
     let conn = &x11.conn;
     let mut destroyed = Vec::new();
-    let result = x11.input_shapes.set_passthrough(
+    let result = shapes.set_passthrough(
         window,
         passthrough,
         || snapshot_input_shape(conn, window, &mut destroyed),
@@ -622,12 +631,12 @@ fn set_input_passthrough(
             };
             request?.check()
         },
+        transport_error,
     );
     for window in destroyed {
-        x11.input_shapes.forget(window);
+        shapes.forget(window);
     }
-    result?;
-    Ok(true)
+    result
 }
 
 fn map_window(conn: &RustConnection, window: Window, visible: bool) -> Result<(), ReplyError> {
@@ -649,7 +658,7 @@ impl X11Display {
     /// Samples the key, outer frame and client origin together on this X screen.
     #[must_use]
     pub fn window_geometry(&self, handle: WindowHandle<'_>) -> Option<NativeWindowGeometry> {
-        self.with_window(handle, |x11, window, geom| {
+        self.with_window(handle, |x11, _, window, geom| {
             let conn = &x11.conn;
             let attrs = conn.get_window_attributes(window)?.reply()?;
             if window_state(conn, window, attrs.map_state)? == NativeWindowState::Minimized {
@@ -681,7 +690,7 @@ impl X11Display {
         &self,
         handle: WindowHandle<'_>,
     ) -> Option<NativeWindowPlacementSnapshot> {
-        self.with_window(handle, |x11, window, geom| {
+        self.with_window(handle, |x11, _, window, geom| {
             let conn = &x11.conn;
             let attrs = conn.get_window_attributes(window)?.reply()?;
             let state = window_state(conn, window, attrs.map_state)?;
@@ -702,7 +711,7 @@ impl X11Display {
     /// Returns a window's client origin in this X screen's root coordinates.
     #[must_use]
     pub fn window_client_origin(&self, handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
-        self.with_window(handle, |x11, window, geom| {
+        self.with_window(handle, |x11, _, window, geom| {
             client_origin(&x11.conn, window, geom.root)
         })
         .flatten()
@@ -715,24 +724,58 @@ impl X11Display {
         outer_origin: PhysicalPoint,
         outer_size: Option<PhysicalSize>,
     ) -> bool {
-        self.with_window(handle, |x11, window, geom| {
+        self.with_window(handle, |x11, _, window, geom| {
             position_window(&x11.conn, window, geom, outer_origin, outer_size, false)
         })
         .unwrap_or(false)
     }
 
+    pub(crate) fn preview_generation(&self) -> u64 {
+        // Establish a cold connection before taking the generation used for the delta.
+        self.with_connection(|_, _| Ok(self.connection_generation()))
+            .unwrap_or_else(|| self.connection_generation())
+    }
+
+    pub(crate) fn prepare_preview(&self, handle: WindowHandle<'_>) -> bool {
+        self.with_window(handle, |x11, shapes, window, _| {
+            if !set_input_passthrough(x11, shapes, window, true)? {
+                return Ok(false);
+            }
+            x11.conn
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn show_preview(&self, handle: WindowHandle<'_>, generation: u64) -> bool {
+        self.with_window(handle, |x11, _, window, _| {
+            // Check under the connection lock so a concurrent reset cannot race the map.
+            if self.connection_generation() != generation {
+                return Ok(false);
+            }
+            map_window(&x11.conn, window, true)?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+
     /// Toggles passthrough on this X screen, restoring the previous input shape on disable.
-    /// Requires SHAPE 1.1 or later.
+    /// Requires SHAPE 1.1 or later. Returns false if a reconnect lost the original shape.
     pub fn set_hit_test_passthrough(&self, handle: WindowHandle<'_>, passthrough: bool) -> bool {
-        self.with_window(handle, |x11, window, _| {
-            set_input_passthrough(x11, window, passthrough)
+        self.with_window(handle, |x11, shapes, window, _| {
+            set_input_passthrough(x11, shapes, window, passthrough)
         })
         .unwrap_or(false)
     }
 
     /// Maps or unmaps a window on this X screen.
     pub fn set_window_visible(&self, handle: WindowHandle<'_>, visible: bool) -> bool {
-        self.with_window(handle, |x11, window, _| {
+        self.with_window(handle, |x11, _, window, _| {
             map_window(&x11.conn, window, visible)
         })
         .is_some()
@@ -740,7 +783,7 @@ impl X11Display {
 
     /// Requests a presentation state on this X screen without rewriting the WM's state properties.
     pub fn set_window_state(&self, handle: WindowHandle<'_>, state: NativeWindowState) -> bool {
-        self.with_window(handle, |x11, window, geom| {
+        self.with_window(handle, |x11, _, window, geom| {
             let conn = &x11.conn;
             let attrs = conn.get_window_attributes(window)?.reply()?;
             if attrs.override_redirect && state != NativeWindowState::Normal {
@@ -783,8 +826,8 @@ impl X11Display {
         outer_size: PhysicalSize,
         visible: bool,
     ) -> bool {
-        self.with_window(handle, |x11, window, geom| {
-            if !set_input_passthrough(x11, window, true)?
+        self.with_window(handle, |x11, shapes, window, geom| {
+            if !set_input_passthrough(x11, shapes, window, true)?
                 || !position_window(
                     &x11.conn,
                     window,
@@ -916,7 +959,7 @@ impl X11Display {
         point: PhysicalPoint,
         exclude: &[NativeWindowKey],
     ) -> Option<NativeWindowKey> {
-        self.with_connection(|x11| {
+        self.with_connection(|x11, _| {
             let shape_support = x11.shape_support()?;
             let conn = &x11.conn;
             let root = x11.root();
@@ -1188,7 +1231,7 @@ impl X11Display {
     /// Returns an empty list if the display configuration changes during enumeration.
     #[must_use]
     pub fn native_monitors(&self) -> Vec<NativeMonitor> {
-        self.with_connection(|x11| {
+        self.with_connection(|x11, _| {
             let conn = &x11.conn;
             let root = x11.root();
             let bounds = root_rect(&conn.get_geometry(root)?.reply()?);

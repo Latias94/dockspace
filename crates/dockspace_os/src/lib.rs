@@ -35,6 +35,18 @@ use raw_window_handle::WindowHandle;
 #[cfg(any(target_os = "macos", all(unix, feature = "x11"), test))]
 mod coords;
 
+mod desktop_sampler;
+pub use desktop_sampler::{DesktopProbeBackend, DesktopSampler, SystemDesktopProbe, WindowProbe};
+
+mod provisional;
+pub use provisional::{
+    ApplyStatus, ProvisionalApplyReport, ProvisionalBackend, ProvisionalWindowDesired,
+    ProvisionalWindowState, apply_provisional_delta, apply_provisional_delta_with,
+};
+
+mod monitor_cache;
+pub use monitor_cache::{MonitorCache, MonitorProbeResult};
+
 #[cfg(target_os = "windows")]
 mod win32;
 
@@ -49,6 +61,16 @@ mod x11_input;
 
 #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
 pub use x11::X11Display;
+
+/// Generation of the default X11 connection, or zero on other backends.
+/// A change invalidates cached passthrough and placement assumptions.
+#[must_use]
+pub fn x11_connection_generation() -> u64 {
+    #[cfg(all(unix, not(target_os = "macos"), feature = "x11"))]
+    return x11::DEFAULT_DISPLAY.connection_generation();
+    #[cfg(not(all(unix, not(target_os = "macos"), feature = "x11")))]
+    0
+}
 
 /// Opaque copyable identity for a native OS window handle (HWND / `NSWindow` number / X11 XID).
 ///
@@ -372,7 +394,9 @@ pub fn move_window(
 ///
 /// On Win32, call on the window's event-loop thread after releasing framework window borrows.
 /// Disabling restores the window's passthrough-related extended style bits from before enabling.
-/// On X11, disabling restores the window's previous input shape.
+/// On X11, disabling restores the window's previous input shape. If a connection reset
+/// invalidated that shape, disabling returns false. Retire the preview rather than
+/// assuming it is safe to reuse it as an interactive window.
 pub fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -441,20 +465,6 @@ pub fn set_window_dark_mode(handle: WindowHandle<'_>, dark: bool) -> bool {
         let _ = (handle, dark);
         false
     }
-}
-
-#[cfg(test)]
-#[test]
-#[allow(unsafe_code)]
-fn window_probes_and_dark_mode_reject_an_unsupported_handle() {
-    use raw_window_handle::{RawWindowHandle, WebWindowHandle};
-
-    // SAFETY: A WebWindowHandle contains only an integer ID, not a borrowed pointer.
-    let handle = unsafe { WindowHandle::borrow_raw(RawWindowHandle::Web(WebWindowHandle::new(1))) };
-    assert!(window_geometry(handle).is_none());
-    assert!(window_placement(handle).is_none());
-    assert!(!set_window_dark_mode(handle, true));
-    assert!(!set_window_dark_mode(handle, false));
 }
 
 /// Requests a normal, minimized, or maximized presentation for an existing native window.

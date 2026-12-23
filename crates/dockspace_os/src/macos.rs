@@ -169,6 +169,26 @@ pub(crate) fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bo
     true
 }
 
+pub(crate) fn prepare_preview(handle: WindowHandle<'_>) -> bool {
+    let Some(window) = MainThreadMarker::new().and_then(|mtm| extract_ns_window(handle, mtm))
+    else {
+        return false;
+    };
+    apply_preview_style(&window);
+    true
+}
+
+fn apply_preview_style(window: &NSWindow) {
+    window.setIgnoresMouseEvents(true);
+    // Keep the drag preview floating above sibling pop-out windows and across Spaces/fullscreen.
+    window.setLevel(NSPopUpMenuWindowLevel);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Transient,
+    );
+}
+
 pub(crate) fn set_window_visible(handle: WindowHandle<'_>, visible: bool) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
@@ -240,14 +260,7 @@ pub(crate) fn configure_provisional_window(
     let Some(primary_height) = primary_screen_height(&NSScreen::screens(mtm)) else {
         return false;
     };
-    window.setIgnoresMouseEvents(true);
-    // Keep the drag preview floating above sibling pop-out windows and across Spaces/fullscreen.
-    window.setLevel(NSPopUpMenuWindowLevel);
-    window.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Transient,
-    );
+    apply_preview_style(&window);
     let (x, y, width, height) = top_left_to_appkit_rect(
         outer_origin,
         (outer_size.width().max(1.0), outer_size.height().max(1.0)),
@@ -359,6 +372,8 @@ mod tests {
         }
         assert!(!move_window(handle, origin, None));
         assert!(!move_window(handle, origin, Some(size)));
+        assert!(crate::window_geometry(handle).is_none());
+        assert!(crate::window_placement(handle).is_none());
         assert!(window_outer_bounds(handle).is_none());
         assert!(window_client_origin(handle).is_none());
         assert!(window_placement_snapshot(handle).is_none());

@@ -448,20 +448,33 @@ fn with_passthrough_style(
 }
 
 pub(crate) fn set_hit_test_passthrough(handle: WindowHandle<'_>, passthrough: bool) -> bool {
+    set_input_style(handle, passthrough, false)
+}
+
+pub(crate) fn prepare_preview(handle: WindowHandle<'_>) -> bool {
+    set_input_style(handle, true, true)
+}
+
+fn set_input_style(handle: WindowHandle<'_>, passthrough: bool, preview: bool) -> bool {
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
     };
-    with_passthrough_style(hwnd, passthrough, 0, || {
-        // SAFETY: Win32 validates the window and ignores the insert-after value with `SWP_NOZORDER`.
+    let (style, after, z_order) = if preview {
+        (WS_EX_TOOLWINDOW, HWND_TOPMOST, 0)
+    } else {
+        (0, null_mut(), SWP_NOZORDER)
+    };
+    with_passthrough_style(hwnd, passthrough, style, || {
+        // SAFETY: Win32 validates the window and accepts HWND_TOPMOST or null with `SWP_NOZORDER`.
         unsafe {
             SetWindowPos(
                 hwnd,
-                null_mut(),
+                after,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | z_order | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             ) != 0
         }
     })
@@ -658,7 +671,7 @@ unsafe extern "system" fn enum_monitor_cb(
     // SAFETY: `info.cbSize` is initialized to `size_of::<MONITORINFO>()`.
     let ok = unsafe { GetMonitorInfoW(hmonitor, &raw mut info) };
     if ok == 0 {
-        return TRUE;
+        return FALSE;
     }
 
     let mut dpi_x: u32 = 96;
@@ -693,13 +706,17 @@ unsafe extern "system" fn enum_monitor_cb(
 pub(crate) fn native_monitors() -> Vec<NativeMonitor> {
     let mut out = Vec::new();
     // SAFETY: `EnumDisplayMonitors` invokes `enum_monitor_cb` synchronously while `out` lives on stack.
-    unsafe {
-        let _ = EnumDisplayMonitors(
+    let complete = unsafe {
+        EnumDisplayMonitors(
             null_mut(),
             null_mut(),
             Some(enum_monitor_cb),
             (&raw mut out) as LPARAM,
-        );
+        )
+    };
+    if complete == 0 {
+        // Never publish a partial topology after enumeration fails.
+        out.clear();
     }
     out
 }
@@ -783,6 +800,48 @@ mod tests {
                 )
             };
             assert_ne!(ok, 0);
+        }
+    }
+
+    #[test]
+    fn window_probes_and_dark_mode_reject_an_unsupported_handle() {
+        use raw_window_handle::{RawWindowHandle, WebWindowHandle};
+
+        // SAFETY: A WebWindowHandle contains only an integer ID, not a borrowed pointer.
+        let handle =
+            unsafe { WindowHandle::borrow_raw(RawWindowHandle::Web(WebWindowHandle::new(1))) };
+        assert!(crate::window_geometry(handle).is_none());
+        assert!(crate::window_placement(handle).is_none());
+        assert!(!crate::set_window_dark_mode(handle, true));
+        assert!(!crate::set_window_dark_mode(handle, false));
+    }
+
+    #[test]
+    fn provisional_delta_installs_native_style_and_restores_input_on_hide() {
+        use crate::{ProvisionalWindowDesired, ProvisionalWindowState, apply_provisional_delta};
+        let Some(popup) = TestWindow::new(0, 50, 50) else {
+            return;
+        };
+        let mut state = ProvisionalWindowState::default();
+        let frame = PhysicalRect::new(120.0, 90.0, 240.0, 160.0).unwrap();
+        for visible in [true, false] {
+            let desired = ProvisionalWindowDesired {
+                placement: Some(frame),
+                visible: Some(visible),
+                passthrough: Some(visible),
+            };
+            let report = apply_provisional_delta(popup.handle(), &mut state, desired);
+            assert!(report.all_ok(), "{report:?}");
+            assert_eq!(state.native_configured, visible);
+            // SAFETY: The popup owns the live HWND throughout the query.
+            assert_eq!(unsafe { IsWindowVisible(popup.0) != 0 }, visible);
+            let style = extended_style(popup.0).unwrap();
+            assert_eq!(
+                style & PASSTHROUGH_STYLE,
+                if visible { PASSTHROUGH_STYLE } else { 0 }
+            );
+            let preview = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            assert_eq!(style & preview, preview);
         }
     }
 
