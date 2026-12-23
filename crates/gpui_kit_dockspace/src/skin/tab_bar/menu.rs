@@ -67,6 +67,10 @@ impl MenuHostPolicy for WorkspaceMenuPolicy<'_> {
         self.ws.can_zoom_target_in_chrome(surface, target, self.cx)
     }
 
+    fn can_dock_pop_out_back(&self, core: &Dockspace, surface: SurfaceId) -> bool {
+        self.ws.has_live_primary_window() && core.can_dock_back(surface).is_ok()
+    }
+
     fn has_panel_custom_actions(&self, item: ItemId) -> bool {
         self.ws.panel(item).is_some()
     }
@@ -196,6 +200,7 @@ impl TabActions {
                 disabled_policy: DisabledPolicy::OmitDisabled,
                 drawer_style: DrawerMenuStyle::ModeFirst,
                 include_pin_action: true,
+                floating_includes_zoom: true,
             };
             build_menu(ws.dockspace(), layout, target, options, &policy)
         };

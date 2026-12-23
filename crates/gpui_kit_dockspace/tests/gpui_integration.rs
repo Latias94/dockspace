@@ -4871,6 +4871,29 @@ fn closing_main_window_first_cleans_registry_while_popout_remains_interactive(
     let pop_handle = cx
         .update(|cx| workspace.read(cx).surface_window_handle(pop_surface))
         .expect("pop-out window registered");
+    let pop_node_before_close = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .dockspace()
+            .item_location(pop_a)
+            .expect("pop_a")
+            .node
+    });
+    pop_handle
+        .update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(
+                test_support::find(
+                    window,
+                    &[],
+                    &("dockspace-surface-dockback", pop_node_before_close.get()).into()
+                )
+                .is_some(),
+                "pop-out MUST offer Dock Back while the primary window is alive"
+            );
+        })
+        .expect("inspect pop-out before primary closes");
 
     // Close the MAIN window first while the pop-out window remains open!
     let _ = main_window.update(cx, |_, window, _| {
@@ -4899,12 +4922,20 @@ fn closing_main_window_first_cleans_registry_while_popout_remains_interactive(
 
     // Drive a REAL mouse tab-reorder drag inside the surviving pop-out window!
     let mut pop_vcx = VisualTestContext::from_window(pop_handle, cx);
-    let _ = pop_vcx.refresh();
-    pop_vcx.run_until_parked();
+    redraw(&mut pop_vcx);
 
-    let (pop_tabs_node, b_a, b_b) = pop_vcx.update(|_, cx| {
+    let (pop_tabs_node, b_a, b_b) = pop_vcx.update(|window, cx| {
         let ws = workspace.read(cx);
         let node = ws.dockspace().item_location(pop_a).expect("pop_a").node;
+        assert!(
+            test_support::find(
+                window,
+                &[],
+                &("dockspace-surface-dockback", node.get()).into()
+            )
+            .is_none(),
+            "Dock Back button MUST be hidden once the primary window closes"
+        );
         let ba = ws
             .measured_tab_bounds(pop_surface, node, TabKey::Item(pop_a))
             .expect("pop_a bounds");
@@ -4912,6 +4943,33 @@ fn closing_main_window_first_cleans_registry_while_popout_remains_interactive(
             .measured_tab_bounds(pop_surface, node, TabKey::Item(pop_b))
             .expect("pop_b bounds");
         (node, ba, bb)
+    });
+
+    // Opening the panel actions menu in the surviving pop-out MUST omit Dock Back to Main Window,
+    // and calling `dock_surface_back_to_primary` programmatically MUST fail cleanly instead of
+    // stranding panels in the closed primary surface.
+    let more = control_bounds(&mut pop_vcx, ("dockspace-more", pop_tabs_node.get())).center();
+    pop_vcx.simulate_click(more, Modifiers::none());
+    redraw(&mut pop_vcx);
+    pop_vcx.update(|window, _| {
+        assert!(
+            popup_item(window, "Dock Back to Main Window").is_none(),
+            "DockPopOutBack MUST be disabled/omitted after primary window closes"
+        );
+    });
+    pop_vcx.simulate_keystrokes("escape");
+    redraw(&mut pop_vcx);
+    pop_vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            assert!(matches!(
+                ws.dock_surface_back_to_primary(pop_surface, cx),
+                Err(dockspace::DockError::PolicyRejected(_))
+            ));
+            assert_eq!(
+                ws.dockspace().item_location(pop_a).map(|l| l.surface),
+                Some(pop_surface)
+            );
+        });
     });
 
     let start_pt = point(b_a.origin.x + px(8.0), b_a.center().y);
@@ -9376,7 +9434,7 @@ mod sessions {
 mod wave6 {
     use super::*;
     use dockspace::{EdgeDockSpec, FloatingSpec, SurfaceHitOwner};
-    use dockspace_chrome::a11y::{A11yIdentity, A11yRole, A11yTree};
+    use gpui_kit_dockspace::a11y::{A11yIdentity, A11yRole, A11yTree};
 
     fn popup_menu_labels_in_visual_order(window: &Window) -> Vec<String> {
         let Some(menu) = test_support::find(window, &[], &"popup-menu".into()) else {
@@ -9452,6 +9510,44 @@ mod wave6 {
                 test_support::find(window, &[], &("dockspace-tab-close", pinned_uid).into())
                     .is_none(),
                 "pinned tab must suppress its close button even when selected"
+            );
+        });
+
+        // 1b. Tab-list dropdown marks pinned rows with a visible pin badge while keeping
+        //     unpinned rows unmarked and clickable.
+        let list_btn = control_bounds(&mut ui, ("dockspace-tab-list", node.get())).center();
+        ui.simulate_click(list_btn, Modifiers::none());
+        redraw(&mut ui);
+        let unpinned_uid = (node.get() << 16) ^ 1;
+        let alpha_row = ui.update(|window, _| {
+            assert!(popup_item(window, "Gamma").is_some());
+            let alpha = popup_item(window, "Alpha").expect("Alpha row in tab-list dropdown");
+            assert!(
+                test_support::find(
+                    window,
+                    &[],
+                    &("dockspace-tab-list-pinned", pinned_uid).into()
+                )
+                .is_some_and(|el| el.visible()),
+                "pinned row in tab-list dropdown must show a visible pin icon"
+            );
+            assert!(
+                test_support::find(
+                    window,
+                    &[],
+                    &("dockspace-tab-list-pinned", unpinned_uid).into()
+                )
+                .is_none(),
+                "unpinned rows in tab-list dropdown must not render a pin icon"
+            );
+            alpha.center()
+        });
+        ui.simulate_click(alpha_row, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            assert_eq!(
+                workspace.read(cx).dockspace().selected_tab(node),
+                Some(a.into())
             );
         });
 
@@ -9810,5 +9906,275 @@ mod wave6 {
                 .a11y_tree_into(SurfaceId::const_new::<999>(), &mut tree)
         }));
         assert!(tree.is_empty());
+    }
+
+    struct KeyContextPanel {
+        title: SharedString,
+        key_context: &'static str,
+        focus_handle: FocusHandle,
+    }
+
+    impl KeyContextPanel {
+        fn new(title: &'static str, key_context: &'static str, cx: &mut Context<Self>) -> Self {
+            Self {
+                title: title.into(),
+                key_context,
+                focus_handle: cx.focus_handle(),
+            }
+        }
+    }
+
+    impl Render for KeyContextPanel {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id(self.title.clone())
+                .key_context(self.key_context)
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .child(self.title.clone())
+        }
+    }
+
+    impl DockPanel for KeyContextPanel {
+        fn title_text(&self, _cx: &App) -> SharedString {
+            self.title.clone()
+        }
+
+        fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+            Some(self.focus_handle.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn f6_leaves_focused_input_in_docked_panel_while_blocked_in_dialog_and_popup_menu(
+        cx: &mut TestAppContext,
+    ) {
+        let [input_item, sibling_item, drawer_item, dialog_item] =
+            [401, 402, 403, 404].map(|n| ItemId::try_new(n).unwrap());
+        let drawer_root = RootId::const_new::<61>();
+        let (workspace, input_fh, dialog_fh) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut surface = DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(
+                    MAIN_ROOT,
+                    DockNode::central_tabs([input_item, sibling_item, dialog_item]),
+                ),
+            );
+            surface.edge_docks.push(EdgeDockSpec::new(
+                DockSide::Left,
+                DockRoot::new(drawer_root, DockNode::tabs([drawer_item])),
+                180.0,
+            ));
+            let ws = DockWorkspace::new(
+                DockLayout::new([surface]).unwrap(),
+                DockPolicy::default(),
+                cx,
+            )
+            .unwrap();
+            let input_panel = cx.new(|cx| KeyContextPanel::new("EditorInput", "Input", cx));
+            let sibling_panel = cx.new(|cx| DemoPanel::new("Sibling", "sibling", cx));
+            let drawer_panel = cx.new(|cx| DemoPanel::new("Explorer", "explorer", cx));
+            let dialog_panel = cx.new(|cx| KeyContextPanel::new("ModalDialog", "Dialog", cx));
+            let input_fh = input_panel.read(cx).focus_handle.clone();
+            let dialog_fh = dialog_panel.read(cx).focus_handle.clone();
+            ws.update(cx, |ws, cx| {
+                ws.register_panel(input_item, input_panel, cx);
+                ws.register_panel(sibling_item, sibling_panel, cx);
+                ws.register_panel(drawer_item, drawer_panel, cx);
+                ws.register_panel(dialog_item, dialog_panel, cx);
+            });
+            (ws, input_fh, dialog_fh)
+        });
+
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+        redraw(&mut ui);
+
+        let (main_node, drawer_node) = ui.update(|_, cx| {
+            let ds = workspace.read(cx).dockspace();
+            (
+                ds.item_location(input_item).unwrap().node,
+                ds.item_location(drawer_item).unwrap().node,
+            )
+        });
+
+        // 1. Focus the docked `"Input"` widget: `Ctrl+Tab` stays blocked, while `F6` cycles out
+        //    to the drawer region and `Shift+F6` cycles back.
+        ui.update(|window, cx| window.focus(&input_fh, cx));
+        redraw(&mut ui);
+        assert_eq!(
+            ui.update(|window, cx| workspace.read(cx).focused_node(MAIN_SURFACE, window, cx)),
+            Some(main_node)
+        );
+
+        ui.simulate_keystrokes("ctrl-tab");
+        redraw(&mut ui);
+        assert_eq!(
+            ui.update(|_, cx| workspace.read(cx).dockspace().selected_tab(main_node)),
+            Some(input_item.into()),
+            "Ctrl+Tab must stay blocked inside an Input context"
+        );
+
+        ui.simulate_keystrokes("f6");
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            assert_eq!(
+                workspace.read(cx).focused_node(MAIN_SURFACE, window, cx),
+                Some(drawer_node),
+                "F6 must cycle landmark regions out of a focused Input widget"
+            );
+            assert_ne!(
+                window.focused(cx),
+                Some(input_fh.clone()),
+                "F6 must move GPUI focus out of the Input widget"
+            );
+        });
+
+        ui.simulate_keystrokes("shift-f6");
+        redraw(&mut ui);
+        assert_eq!(
+            ui.update(|window, cx| workspace.read(cx).focused_node(MAIN_SURFACE, window, cx)),
+            Some(main_node)
+        );
+
+        // 2. While a `PopupMenu` is open, `F6` must remain blocked.
+        let more = control_bounds(&mut ui, ("dockspace-more", main_node.get())).center();
+        ui.simulate_click(more, Modifiers::none());
+        redraw(&mut ui);
+        ui.simulate_keystrokes("f6");
+        redraw(&mut ui);
+        assert_eq!(
+            ui.update(|window, cx| workspace.read(cx).focused_node(MAIN_SURFACE, window, cx)),
+            Some(main_node),
+            "F6 must remain blocked while a PopupMenu is open"
+        );
+        ui.simulate_keystrokes("escape");
+        redraw(&mut ui);
+
+        // 3. While focus sits inside a `"Dialog"` key context, `F6` must remain blocked.
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_tab(main_node, dialog_item.into(), window, cx)
+                    .unwrap();
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| window.focus(&dialog_fh, cx));
+        redraw(&mut ui);
+        ui.simulate_keystrokes("f6");
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            assert_eq!(
+                workspace.read(cx).focused_node(MAIN_SURFACE, window, cx),
+                Some(main_node),
+                "F6 must remain blocked inside a Dialog context"
+            );
+            assert_eq!(window.focused(cx), Some(dialog_fh.clone()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn floating_menu_emits_layout_pin_and_zoom_for_hidden_header_single_tab_float(
+        cx: &mut TestAppContext,
+    ) {
+        let [main_item, fl_item] = [501, 502].map(|n| ItemId::try_new(n).unwrap());
+        let fl_id = FloatingId::const_new::<71>();
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut surface = DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+            );
+            surface.floating.push(FloatingSpec::new(
+                fl_id,
+                DockRoot::new(RootId::const_new::<72>(), DockNode::tabs([fl_item])),
+                LogicalRect::new(260.0, 60.0, 320.0, 220.0).unwrap(),
+            ));
+            let ws = DockWorkspace::new(
+                DockLayout::new([surface]).unwrap(),
+                DockPolicy::default(),
+                cx,
+            )
+            .unwrap();
+            let p_main = cx.new(|cx| DemoPanel::new("Main", "main", cx));
+            let p_fl = cx.new(|cx| DemoPanel::new("Inspector", "inspector", cx));
+            ws.update(cx, |ws, cx| {
+                ws.register_panel(main_item, p_main, cx);
+                ws.register_panel(fl_item, p_fl, cx);
+            });
+            ws
+        });
+
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+        redraw(&mut ui);
+
+        let fl_tabs = ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let node = ws.dockspace().item_location(fl_item).unwrap().node;
+            assert!(
+                ws.last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .tabs(node)
+                    .unwrap()
+                    .header_bounds
+                    .is_none(),
+                "single-tab floating container should hide its tab header by default"
+            );
+            node
+        });
+
+        // 1. Floating `⋯` menu emits Layout (`Pin Tab`, `Maximize Panel`) -> Window -> Close.
+        let more = control_bounds(&mut ui, ("dockspace-float-more", fl_id.get())).center();
+        ui.simulate_click(more, Modifiers::none());
+        redraw(&mut ui);
+        let pin_click = ui.update(|window, _| {
+            let labels = popup_menu_labels_in_visual_order(window);
+            assert_eq!(
+                labels,
+                vec![
+                    "Pin Tab",
+                    "Maximize Panel",
+                    "Pop Out to OS Window",
+                    "Dock into Layout (or Alt+Drag)",
+                    "Close Floating Window",
+                ]
+            );
+            popup_item(window, "Pin Tab").unwrap().center()
+        });
+        ui.simulate_click(pin_click, Modifiers::none());
+        redraw(&mut ui);
+        assert!(ui.update(|_, cx| workspace.read(cx).is_tab_pinned(fl_tabs, fl_item.into())));
+
+        // 2. Re-opening switches `Pin Tab` to `Unpin Tab`.
+        let more = control_bounds(&mut ui, ("dockspace-float-more", fl_id.get())).center();
+        ui.simulate_click(more, Modifiers::none());
+        redraw(&mut ui);
+        let unpin_click = ui.update(|window, _| {
+            assert!(popup_item(window, "Pin Tab").is_none());
+            popup_item(window, "Unpin Tab").unwrap().center()
+        });
+        ui.simulate_click(unpin_click, Modifiers::none());
+        redraw(&mut ui);
+        assert!(!ui.update(|_, cx| workspace.read(cx).is_tab_pinned(fl_tabs, fl_item.into())));
+
+        // 3. `Maximize Panel` from `MenuSection::Layout` zooms the floating container cleanly.
+        let more = control_bounds(&mut ui, ("dockspace-float-more", fl_id.get())).center();
+        ui.simulate_click(more, Modifiers::none());
+        redraw(&mut ui);
+        let zoom_click =
+            ui.update(|window, _| popup_item(window, "Maximize Panel").unwrap().center());
+        ui.simulate_click(zoom_click, Modifiers::none());
+        redraw(&mut ui);
+        assert!(ui.update(|_, cx| workspace.read(cx).dockspace().can_unzoom(MAIN_SURFACE)));
     }
 }

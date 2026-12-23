@@ -370,8 +370,7 @@ fn resolve_window_placement_for_displays(
     primary_display: Option<DisplayId>,
     origin_display: Option<DisplayId>,
 ) -> (WindowBounds, Option<DisplayId>) {
-    let effective_logical = desktop_logical || monitors.is_empty();
-    let target_space = if effective_logical {
+    let target_space = if desktop_logical || monitors.is_empty() {
         ViewportCoordinateSpace::Logical
     } else {
         ViewportCoordinateSpace::Physical
@@ -433,7 +432,7 @@ fn resolve_window_placement_for_displays(
         &desktop_monitors,
         &toolkit_displays,
         origin_display,
-        effective_logical,
+        desktop_logical,
     )
     .ok();
 
@@ -504,9 +503,20 @@ fn native_monitors() -> Vec<NativeMonitor> {
     Vec::new()
 }
 
+fn desktop_coordinates_are_logical() -> bool {
+    #[cfg(feature = "native-multiview")]
+    {
+        dockspace_os::capabilities().desktop_coordinates_are_logical
+    }
+    #[cfg(not(feature = "native-multiview"))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
+
 pub(crate) fn desktop_viewport_placement(bounds: PhysicalRect) -> ViewportPlacement {
     let work_areas: Vec<_> = native_monitors().into_iter().map(|m| m.work_area).collect();
-    ViewportPlacement::from_desktop_rect(bounds, &work_areas, cfg!(target_os = "macos"))
+    ViewportPlacement::from_desktop_rect(bounds, &work_areas, desktop_coordinates_are_logical())
 }
 
 fn desktop_placement_to_window_bounds(
@@ -528,7 +538,7 @@ fn desktop_placement_to_window_bounds(
     resolve_window_placement_for_displays(
         placement,
         minimum,
-        cfg!(target_os = "macos"),
+        desktop_coordinates_are_logical(),
         &native_monitors(),
         &displays,
         primary_display,
@@ -1136,5 +1146,34 @@ mod tests {
         assert_eq!(f32::from(bounds2.origin.y), 80.0);
         assert_eq!(f32::from(bounds2.size.width), 600.0);
         assert_eq!(f32::from(bounds2.size.height), 400.0);
+    }
+
+    #[test]
+    fn windows_secondary_display_without_native_monitors_preserves_global_origin() {
+        let displays = [
+            display(primary_id(), 0.0, 0.0, 1920.0, 1080.0),
+            display(secondary_id(), 1920.0, 0.0, 1920.0, 1080.0),
+        ];
+        let saved = ViewportPlacement::new(
+            PhysicalRect::new(2060.0, 120.0, 560.0, 420.0).unwrap(),
+            ViewportCoordinateSpace::Logical,
+            1.0,
+            ViewportWindowState::Normal,
+        )
+        .unwrap();
+        let (wb, display_id) = resolve_window_placement_for_displays(
+            saved,
+            size(px(320.0), px(220.0)),
+            false,
+            &[],
+            &displays,
+            Some(primary_id()),
+            None,
+        );
+        assert_eq!(display_id, Some(secondary_id()));
+        assert_eq!(
+            wb,
+            WindowBounds::Windowed(display(secondary_id(), 2060.0, 120.0, 560.0, 420.0).bounds)
+        );
     }
 }
