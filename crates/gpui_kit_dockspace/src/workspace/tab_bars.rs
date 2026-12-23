@@ -10,14 +10,12 @@ use crate::multiview_bridge::logical_to_bounds;
 
 use super::{DockWorkspace, SurfaceInstance};
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MeasuredLocalTab {
-    pub(crate) key: TabKey,
-    pub(crate) ordinal: usize,
-    pub(crate) selected: bool,
-    pub(crate) bounds: LogicalRect,
-    pub(crate) visible_bounds: LogicalRect,
-}
+use dockspace_chrome::{
+    AutoScrollConfig, AutoScrollStep, NativeTabSlot, NativeTabStrip, NativeTabStripInput,
+    TabStripDropHit,
+};
+use dockspace_host::timing::FrameDemand;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MeasuredTabBar {
@@ -25,149 +23,146 @@ pub(crate) struct MeasuredTabBar {
     pub(crate) selected: Option<TabKey>,
     pub(crate) owner: SurfaceHitOwner,
     pub(crate) header_local: LogicalRect,
-    pub(crate) suffix_local: Option<LogicalRect>,
-    pub(crate) tabs: Vec<MeasuredLocalTab>,
-    pub(crate) member_count: usize,
-    pub(crate) visible_ordinals: Vec<usize>,
+    pub(crate) tabs: Vec<NativeTabSlot>,
     pub(crate) direction: LayoutDirection,
-    pub(crate) rendered_rtl: Option<bool>,
+    viewport: LogicalRect,
+    strip: NativeTabStrip,
+    needs_slot_resample: bool,
+    estimated: Option<(f64, Vec<usize>, usize)>,
     pub(crate) rtl_leading_children: usize,
 }
 
 pub(super) enum TabSlotHit {
     Gap(TabDropSlot),
+    NeedsResample,
     Blocked,
     Outside,
 }
 
 impl MeasuredTabBar {
-    fn physically_rtl(&self) -> bool {
-        if self.tabs.len() >= 2 {
-            self.tabs[0].bounds.center().x() > self.tabs[self.tabs.len() - 1].bounds.center().x()
-        } else if let Some(rtl) = self.rendered_rtl {
-            rtl
-        } else {
-            self.direction == LayoutDirection::Rtl
-        }
-    }
-
-    fn tab_viewport_x_range(&self) -> (f64, f64) {
-        let mut min_x = self.header_local.x();
-        let mut max_x = self.header_local.max().x();
-        if let Some(suffix) = self.suffix_local {
-            if suffix.center().x() >= self.header_local.center().x() {
-                max_x = max_x.min(suffix.x());
+    pub(crate) fn measured(
+        tabs: &SolvedTabs,
+        owner: SurfaceHitOwner,
+        header: LogicalRect,
+        suffix: Option<LogicalRect>,
+        slots: Vec<NativeTabSlot>,
+        direction: LayoutDirection,
+        order: (Option<bool>, usize),
+    ) -> Self {
+        let mut left = header.x();
+        let mut right = header.max().x();
+        if let Some(suffix) = suffix {
+            if suffix.center().x() >= header.center().x() {
+                right = suffix.x();
             } else {
-                min_x = min_x.max(suffix.max().x());
+                left = suffix.max().x();
             }
         }
-        (min_x, max_x.max(min_x))
+        let viewport = LogicalRect::new(left, header.y(), (right - left).max(0.0), header.height())
+            .unwrap_or(header);
+        let visible_ordinals: Vec<_> = tabs
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.visible.then_some(i))
+            .collect();
+        // Custom skins can opt out of native tab measurement entirely. Their
+        // suffix-only headers keep the public estimated-caret contract.
+        let estimated = (slots.is_empty() && order.0.is_none() && !visible_ordinals.is_empty())
+            .then(|| {
+                let available = viewport.width() * if suffix.is_none() { 0.75 } else { 1.0 };
+                (
+                    (available / visible_ordinals.len() as f64).clamp(48.0, 180.0),
+                    visible_ordinals.clone(),
+                    tabs.members.len(),
+                )
+            });
+        let strip = NativeTabStrip::from_slots(NativeTabStripInput {
+            header,
+            viewport,
+            slots: &slots,
+            visible_ordinals: &visible_ordinals,
+            member_count: tabs.members.len(),
+            direction,
+            rendered_direction: order.0.map(|rtl| {
+                if rtl {
+                    LayoutDirection::Rtl
+                } else {
+                    LayoutDirection::Ltr
+                }
+            }),
+            blocked_regions: suffix.as_slice(),
+        });
+        Self {
+            node: tabs.node,
+            selected: tabs.selected,
+            owner,
+            header_local: header,
+            tabs: slots,
+            direction,
+            viewport,
+            strip,
+            rtl_leading_children: order.1,
+            needs_slot_resample: false,
+            estimated,
+        }
     }
 
-    fn resolve_slot(&self, surface: SurfaceId, local_pos: LogicalPoint) -> TabSlotHit {
-        if !self.header_local.contains(local_pos) {
-            return TabSlotHit::Outside;
-        }
-        if self
-            .suffix_local
-            .is_some_and(|suffix| (suffix.x()..suffix.max().x()).contains(&local_pos.x()))
-        {
-            return TabSlotHit::Blocked;
-        }
+    fn physically_rtl(&self) -> bool {
+        self.strip.direction() == LayoutDirection::Rtl
+    }
 
-        if !self.tabs.is_empty() {
-            let hovered_tab = self
-                .tabs
-                .iter()
-                .find(|t| t.visible_bounds.contains(local_pos))
-                .and_then(|t| (!t.selected).then_some(t.key));
-            let rtl = self.physically_rtl();
-            // Measured bounds are unclipped and sorted by model ordinal. Reflect the
-            // physical axis once so equality advances past the midpoint in either direction.
-            let logical = |x: f64| if rtl { -x } else { x };
-            let mounted_midpoints: Vec<_> = self
-                .tabs
-                .iter()
-                .map(|tab| (tab.ordinal, logical(tab.bounds.center().x())))
-                .collect();
-            let index = dockspace::resolve_tab_gap_index(
-                self.member_count,
-                &self.visible_ordinals,
-                &mounted_midpoints,
-                logical(local_pos.x()),
-            );
+    fn resolve_slot(&self, surface: SurfaceId, local: LogicalPoint) -> TabSlotHit {
+        if self.needs_slot_resample && self.header_local.contains(local) {
+            return TabSlotHit::NeedsResample;
+        }
+        if let Some((width, ordinals, count)) = &self.estimated
+            && self.viewport.contains(local)
+        {
+            let distance = if self.physically_rtl() {
+                self.viewport.max().x() - local.x()
+            } else {
+                local.x() - self.viewport.x()
+            };
+            let index = ordinals
+                .get((distance / width).round() as usize)
+                .copied()
+                .unwrap_or(*count);
             return TabSlotHit::Gap(TabDropSlot {
                 surface,
                 tabs_node: self.node,
                 index,
-                hovered_tab,
+                hovered_tab: None,
             });
         }
-
-        // The fallback estimates a gap in visible screen order, then translates it back to
-        // the model's full member indices. Hidden tabs still occupy their original indices.
-        if self.visible_ordinals.is_empty() {
-            return TabSlotHit::Outside;
+        match self.strip.drop_hit_at(local) {
+            TabStripDropHit::Outside => TabSlotHit::Outside,
+            TabStripDropHit::Blocked => TabSlotHit::Blocked,
+            TabStripDropHit::Gap { index, hovered } => TabSlotHit::Gap(TabDropSlot {
+                surface,
+                tabs_node: self.node,
+                index,
+                hovered_tab: hovered.filter(|key| Some(*key) != self.selected),
+            }),
         }
-        let (min_x, max_x) = self.tab_viewport_x_range();
-        let distance = if self.physically_rtl() {
-            max_x - local_pos.x()
-        } else {
-            local_pos.x() - min_x
-        };
-        let gap = (distance.max(0.0) / self.estimated_tab_width()).round() as usize;
-        let index = self
-            .visible_ordinals
-            .get(gap)
-            .copied()
-            .unwrap_or(self.member_count);
-        TabSlotHit::Gap(TabDropSlot {
-            surface,
-            tabs_node: self.node,
-            index,
-            hovered_tab: None,
-        })
     }
 
-    fn estimated_tab_width(&self) -> f64 {
-        let (left, right) = self.tab_viewport_x_range();
-        let width = (right - left)
-            * if self.suffix_local.is_none() {
-                0.75
+    pub(crate) fn gap_x(&self, index: usize) -> Option<Pixels> {
+        let x = if let Some((width, ordinals, _)) = &self.estimated {
+            let d = width * ordinals.partition_point(|&ordinal| ordinal < index) as f64;
+            if self.physically_rtl() {
+                self.viewport.max().x() - d
             } else {
-                1.0
-            };
-        (width / self.visible_ordinals.len().max(1) as f64).clamp(48.0, 180.0)
-    }
-
-    pub(crate) fn gap_x(&self, index: usize) -> Pixels {
-        let (left, right) = self.tab_viewport_x_range();
-        let rtl = self.physically_rtl();
-        let x = if let Some(next) = self.tabs.iter().find(|t| t.ordinal >= index) {
-            if rtl {
-                next.bounds.max().x()
-            } else {
-                next.bounds.x()
-            }
-        } else if let Some(last) = self.tabs.last() {
-            if rtl {
-                last.bounds.x()
-            } else {
-                last.bounds.max().x()
+                self.viewport.x() + d
             }
         } else {
-            let count = self
-                .visible_ordinals
-                .partition_point(|&ordinal| ordinal < index);
-            let distance = count as f64 * self.estimated_tab_width();
-            if rtl {
-                right - distance
-            } else {
-                left + distance
-            }
+            self.strip.gap_x(index)?
         };
-        let inset = ((right - left) * 0.5).min(3.0);
-        px(x.clamp(left + inset, (right - inset).max(left + inset)) as f32)
+        let inset = (self.viewport.width() * 0.5).min(3.0);
+        Some(px(x.clamp(
+            self.viewport.x() + inset,
+            (self.viewport.max().x() - inset).max(self.viewport.x() + inset),
+        ) as f32))
     }
 }
 
@@ -338,54 +333,76 @@ impl DockWorkspace {
         window: &Window,
         drop_hitboxes: Vec<Hitbox>,
         bars: Vec<MeasuredTabBar>,
+        cx: &mut Context<Self>,
     ) {
         if self.matches_window(instance, window)
-            && let Some(record) = self.windows.windows.get_mut(&instance)
+            && let Some(record) = self.window_record_mut(instance)
         {
             record.drop_hitboxes = drop_hitboxes;
-            self.measured_tab_bars.insert(instance.surface, bars);
-            self.validate_tab_targets(instance);
+            self.measured_tab_bars.insert(instance.surface(), bars);
+            self.validate_tab_targets(instance, cx);
         }
     }
 
     pub(super) fn auto_scroll_tab_bar_at(
-        &self,
+        &mut self,
         surface: SurfaceId,
         node: NodeId,
         local: LogicalPoint,
-    ) {
+        now: Duration,
+    ) -> bool {
         let Some(handle) = self.tab_scroll_handles.get(&node) else {
-            return;
+            return false;
         };
-        let max_scroll = handle.max_offset().x;
-        if max_scroll <= px(0.5) {
-            return;
-        }
         let Some(bar) = self
             .measured_tab_bars
-            .get(&surface)
-            .and_then(|bars| bars.iter().find(|b| b.node == node))
+            .get_mut(&surface)
+            .and_then(|bars| bars.iter_mut().find(|bar| bar.node == node))
         else {
-            return;
+            return false;
         };
-        let (min_x, max_x) = bar.tab_viewport_x_range();
-        let edge_zone = 28.0_f64.min((max_x - min_x) * 0.25);
-        if edge_zone <= 2.0 {
-            return;
-        }
+        let config = AutoScrollConfig {
+            edge_extent: 28.0,
+            points_per_second: 1000.0,
+            ..AutoScrollConfig::default()
+        };
+        let dt = self.scroll_sample.filter(|(n, _)| *n == node).map_or(
+            config.wake_interval,
+            |(_, time)| {
+                let elapsed = now.saturating_sub(time);
+                if elapsed.is_zero() {
+                    config.wake_interval
+                } else {
+                    elapsed.min(config.wake_interval * 3)
+                }
+            },
+        );
         let cur = handle.offset();
-        let step = px(16.0);
-        if local.x() < min_x + edge_zone {
-            let next_x = (cur.x + step).min(px(0.0));
-            if next_x != cur.x {
-                handle.set_offset(point(next_x, cur.y));
-            }
-        } else if local.x() > max_x - edge_zone {
-            let next_x = (cur.x - step).max(-max_scroll);
-            if next_x != cur.x {
-                handle.set_offset(point(next_x, cur.y));
-            }
+        // GPUI offsets are physical distances from the left, even for reversed children.
+        let step: AutoScrollStep = config.step(
+            bar.viewport,
+            local,
+            LayoutDirection::Ltr,
+            -f64::from(cur.x),
+            f64::from(handle.max_offset().x),
+            dt,
+        );
+        self.scroll_sample = step.next_wake.map(|_| (node, now));
+        let next = px(-step.next_offset as f32);
+        let changed = step.needs_slot_resample && next != cur.x;
+        self.scroll_demand = FrameDemand {
+            animate: false,
+            next_deadline: step
+                .next_wake
+                .or(changed.then_some(config.wake_interval))
+                .map(|dt| now.saturating_add(dt)),
+            resample_pointer: changed,
+        };
+        if changed {
+            handle.set_offset(point(next, cur.y));
+            bar.needs_slot_resample = true;
         }
+        changed
     }
 
     pub(super) fn tab_slot_at(

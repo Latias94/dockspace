@@ -11,10 +11,10 @@ use dockspace::DesktopDragInput;
 use dockspace::ViewportPlacement;
 use dockspace::{
     ActiveResizeTarget, ChromeInsets, ClosePlan, ContainerChromeQuery, DockError, DockEvent,
-    DockLayout, DockPolicy, Dockspace, DragModifiers, DragSource, ExternalDropTarget,
-    FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabDropSlot, TabKey, WorkspaceInstanceId,
+    DockLayout, DockPolicy, Dockspace, DragModifiers, ExternalDropTarget, FloatingChromeQuery,
+    FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics, LogicalRect, MAIN_SURFACE,
+    NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot,
+    TabKey,
 };
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
@@ -23,9 +23,12 @@ use gpui::{
     FocusHandle, HitboxId, Pixels, Point, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 
-use crate::multiview_bridge::SurfaceWindowRegistry;
 use crate::panel::DockPanelHandle;
 use crate::skin::{DockChromeSkin, GpuiKitDockSkin};
+use dockspace_host::close::{
+    CloseConflictPolicy, CloseCoordinator, ExplicitMainRootClosePolicy, PopOutCloseBehavior,
+};
+use dockspace_host::session::{CoreBinding, HostSession};
 
 mod close;
 mod drag_targets;
@@ -39,6 +42,7 @@ mod tab_bars;
 mod tab_context_menu;
 mod tab_press;
 
+use dockspace_host::press::PressTracker;
 use drag_targets::clip_unreachable_guides;
 pub(crate) use focus::FocusOwner;
 use focus::{SurfaceFocus, has_focus_area};
@@ -46,23 +50,15 @@ use primary_close::PrimaryClose;
 pub use surface_windows::PopOutWindowCustomizer;
 pub(crate) use surface_windows::SurfaceInstance;
 use surface_windows::{LivePreviewMount, SurfaceWindowState};
-pub(crate) use tab_bars::{MeasuredLocalTab, MeasuredTabBar};
+pub(crate) use tab_bars::MeasuredTabBar;
 use tab_context_menu::TabContextMenu;
-use tab_press::TabPress;
+use tab_press::PressTarget;
 pub(crate) use tab_press::TabPressPart;
 
 struct ResizeHover {
     instance: SurfaceInstance,
     target: ActiveResizeTarget,
     timer: Option<Task<()>>,
-}
-
-#[derive(Clone)]
-struct PendingDrag {
-    surface: SurfaceId,
-    source: DragSource,
-    start_pos: Point<Pixels>,
-    title: SharedString,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -121,15 +117,18 @@ type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
 /// Shared GPUI entity owning a `dockspace` workspace, registered [`DockPanel`](crate::DockPanel) views,
 /// chrome skin, active gestures, and all open OS windows (main + pop-outs).
 pub struct DockWorkspace {
-    bound_core: (WorkspaceInstanceId, u64),
-    host_session: u64,
+    bound_core: CoreBinding,
+    primary: SurfaceId,
+    host_session: HostSession,
     dockspace: Dockspace,
-    panels: BTreeMap<ItemId, DockPanelHandle>,
+    panels: Rc<BTreeMap<ItemId, DockPanelHandle>>,
     skin: Arc<dyn DockChromeSkin>,
     direction: LayoutDirection,
     docking_with_shift: bool,
     desktop_drag_enabled: bool,
     epoch: Instant,
+    scroll_demand: dockspace_host::timing::FrameDemand,
+    scroll_sample: Option<(NodeId, Duration)>,
     hover_timer: Option<(Duration, Task<()>)>,
     #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
     desktop_drag_sampler: Option<DesktopDragSampler>,
@@ -137,21 +136,18 @@ pub struct DockWorkspace {
     motion_settings: MotionSettings,
     #[cfg(feature = "motion")]
     motion_preference_override: Option<MotionPreference>,
-    windows: SurfaceWindowRegistry,
     surface_windows: BTreeMap<SurfaceId, SurfaceWindowState>,
     next_surface_instance: u64,
-    shutting_down: bool,
+    close: CloseCoordinator,
     live_preview_mount: Option<LivePreviewMount>,
-    last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
+    last_layouts: BTreeMap<SurfaceId, Rc<SurfaceLayout>>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
     focused_nodes: BTreeMap<SurfaceId, SurfaceFocus>,
     hovered_tab: Option<(NodeId, TabKey)>,
     tab_scroll_handles: BTreeMap<NodeId, ScrollHandle>,
     rtl_initial_reveal: BTreeMap<NodeId, TabKey>,
-    pending_drag: Option<PendingDrag>,
-    tab_press: Option<TabPress>,
-    last_tab_click: Option<TabPress>,
+    presses: PressTracker<PressTarget>,
     tab_context_menu: Option<TabContextMenu>,
     active_gesture_surface: Option<SurfaceInstance>,
     gesture_capture: Option<(SurfaceInstance, AnyWindowHandle, HitboxId)>,
@@ -216,8 +212,7 @@ impl DockWorkspace {
                 let (belongs_to_workspace, has_any_gesture, is_active_drag_or_resize) = {
                     let read = ws.read(cx);
                     (
-                        read.windows
-                            .instance_for_window(window_id)
+                        read.instance_for_window(window_id)
                             .is_some_and(|instance| read.matches_window(instance, window)),
                         read.has_active_gesture(),
                         read.dockspace.is_dragging() || read.dockspace.is_resizing(),
@@ -233,10 +228,10 @@ impl DockWorkspace {
                 } else if ev.keystroke.is_modifier_key() {
                     // GPUI synthesizes a standalone modifier keystroke on Shift/Alt release; update
                     // live drag modifiers immediately and let `on_modifiers_changed` continue.
-                    if let Some(instance) = ws.read(cx).windows.instance_for_window(window_id) {
+                    if let Some(instance) = ws.read(cx).instance_for_window(window_id) {
                         let mods = window.modifiers();
                         ws.update(cx, |ws, cx| {
-                            ws.handle_modifiers_changed(instance.surface, mods, window, cx);
+                            ws.handle_modifiers_changed(instance.surface(), mods, window, cx);
                         });
                     }
                 } else if is_active_drag_or_resize {
@@ -245,15 +240,18 @@ impl DockWorkspace {
             });
 
             Self {
-                bound_core: (dockspace.instance_id(), dockspace.reset_generation()),
-                host_session: 0,
+                bound_core: CoreBinding::capture(&dockspace),
+                primary: dockspace.primary_surface(),
+                host_session: HostSession::default(),
                 dockspace,
-                panels: BTreeMap::new(),
+                panels: Rc::new(BTreeMap::new()),
                 skin: Arc::new(GpuiKitDockSkin::default()),
                 direction: component_direction(cx),
                 docking_with_shift: false,
                 desktop_drag_enabled: true,
                 epoch: cx.background_executor().now(),
+                scroll_demand: dockspace_host::timing::FrameDemand::default(),
+                scroll_sample: None,
                 hover_timer: None,
                 #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
                 desktop_drag_sampler: None,
@@ -261,10 +259,13 @@ impl DockWorkspace {
                 motion_settings: MotionSettings::default(),
                 #[cfg(feature = "motion")]
                 motion_preference_override: None,
-                windows: SurfaceWindowRegistry::default(),
                 surface_windows: BTreeMap::new(),
                 next_surface_instance: 1,
-                shutting_down: false,
+                close: CloseCoordinator::new(
+                    PopOutCloseBehavior::CloseWithMain,
+                    CloseConflictPolicy::BlockAll,
+                    ExplicitMainRootClosePolicy::Allow,
+                ),
                 live_preview_mount: None,
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
@@ -273,9 +274,7 @@ impl DockWorkspace {
                 hovered_tab: None,
                 tab_scroll_handles: BTreeMap::new(),
                 rtl_initial_reveal: BTreeMap::new(),
-                pending_drag: None,
-                tab_press: None,
-                last_tab_click: None,
+                presses: tab_press::tracker(),
                 tab_context_menu: None,
                 active_gesture_surface: None,
                 gesture_capture: None,
@@ -306,6 +305,10 @@ impl DockWorkspace {
             });
         }
         Ok(entity)
+    }
+
+    pub(crate) fn panel_snapshot(&self) -> Rc<BTreeMap<ItemId, DockPanelHandle>> {
+        Rc::clone(&self.panels)
     }
 
     /// Replaces the chrome skin used across all surfaces of this workspace.
@@ -341,7 +344,6 @@ impl DockWorkspace {
             return false;
         }
         self.direction = direction;
-        self.last_tab_click = None;
         self.cancel_gestures()
     }
 
@@ -468,11 +470,7 @@ impl DockWorkspace {
     #[must_use]
     pub fn provisional_surface_id(&self) -> Option<SurfaceId> {
         let (handle, _, _) = self.ghost_window_state()?;
-        Some(
-            self.windows
-                .instance_for_window(handle.window_id())?
-                .surface,
-        )
+        Some(self.instance_for_window(handle.window_id())?.surface())
     }
 
     /// Returns the most recent programmatic placement applied to the current window instance.
@@ -523,10 +521,15 @@ impl DockWorkspace {
         dockspace: Dockspace,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
-        if dockspace.primary_surface() != self.dockspace.primary_surface() {
+        if dockspace.primary_surface() != self.primary {
             return Err(DockError::InvalidLayout(
                 "primary surface id does not match workspace main surface",
             ));
+        }
+        // The caller can take the bound controller with mem::replace and then
+        // reinstall it. Cancel the batch on its owner, never on the placeholder.
+        if self.dockspace.instance_id() == self.bound_core.workspace {
+            self.cancel_primary_close();
         }
         self.dockspace = dockspace;
         self.begin_host_session(cx);
@@ -538,15 +541,11 @@ impl DockWorkspace {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn host_session(&self) -> u64 {
-        self.host_session
+        self.host_session.generation()
     }
 
     fn core_is_current(&self) -> bool {
-        self.bound_core
-            == (
-                self.dockspace.instance_id(),
-                self.dockspace.reset_generation(),
-            )
+        self.bound_core == CoreBinding::capture(&self.dockspace)
     }
 
     pub(crate) fn ensure_bound_core(&mut self, cx: &mut Context<Self>) {
@@ -561,7 +560,7 @@ impl DockWorkspace {
         if !self.core_is_current() {
             return None;
         }
-        self.last_layouts.get(&surface)
+        self.last_layouts.get(&surface).map(Rc::as_ref)
     }
 
     /// Returns the latest window-local origin of the [`crate::DockspaceElement`] hosting `surface`.
@@ -588,8 +587,8 @@ impl DockWorkspace {
         focus_scope: Option<&FocusHandle>,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Result<SurfaceLayout, DockError> {
-        let surface = instance.surface;
+    ) -> Result<Rc<SurfaceLayout>, DockError> {
+        let surface = instance.surface();
         let record = self
             .register_from_window(instance, window)
             .ok_or(DockError::UnknownSurface(surface))?;
@@ -631,21 +630,14 @@ impl DockWorkspace {
             solved.overlay = Some(overlay);
         }
 
-        self.last_layouts.insert(surface, solved.clone());
+        let solved = Rc::new(solved);
+        self.last_layouts.insert(surface, Rc::clone(&solved));
         self.prune_focus_for_layout(surface, &solved);
         self.resume_pending_focus(instance, cx);
         // Keep scroll handle map pruned to live tab containers across surfaces.
         if self.tab_scroll_handles.len() > 64 {
-            let live_tabs: std::collections::BTreeSet<NodeId> = self
-                .last_layouts
-                .values()
-                .flat_map(SurfaceLayout::all_tabs)
-                .map(|t| t.node)
-                .collect();
-            self.tab_scroll_handles
-                .retain(|node, _| live_tabs.contains(node));
-            self.rtl_initial_reveal
-                .retain(|node, _| live_tabs.contains(node));
+            dockspace_host::windows::prune_node_map(&self.dockspace, &mut self.tab_scroll_handles);
+            dockspace_host::windows::prune_node_map(&self.dockspace, &mut self.rtl_initial_reveal);
         }
         if let Some(handler) = &self.layout_solved_handler {
             handler(surface, &solved, element_bounds);
@@ -736,15 +728,10 @@ impl DockWorkspace {
     }
 
     fn begin_host_session(&mut self, cx: &mut Context<Self>) {
-        self.host_session = self
-            .host_session
-            .checked_add(1)
-            .expect("host session exhausted");
-        self.bound_core = (
-            self.dockspace.instance_id(),
-            self.dockspace.reset_generation(),
-        );
-        self.primary_close = None;
+        self.primary = self.dockspace.primary_surface();
+        self.host_session.advance();
+        self.bound_core = CoreBinding::capture(&self.dockspace);
+        self.cancel_primary_close();
         self.reset_interaction_state();
         self.sync_gesture_capture(cx);
         self.rebind_surface_windows(cx);
@@ -771,16 +758,13 @@ impl DockWorkspace {
         }
         cx.notify();
 
-        if self.windows.windows.len() > 1 {
+        if self.surface_windows.len() > 1 {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 if let Some(ws) = weak.upgrade() {
                     let handles: Vec<_> = ws
                         .read(cx)
-                        .windows
-                        .windows
-                        .iter()
-                        .filter(|(instance, _)| ws.read(cx).live_surface_instance(**instance))
+                        .window_records()
                         .map(|(_, record)| record.handle)
                         .collect();
                     for handle in handles {

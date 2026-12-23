@@ -69,7 +69,7 @@ impl TabBinding {
                 .items_in_node(self.node)
                 .first()
                 .and_then(|&item| core.item_location(item))
-                .is_some_and(|location| location.surface == self.instance.surface)
+                .is_some_and(|location| location.surface == self.instance.surface())
     }
 }
 
@@ -99,7 +99,7 @@ impl TabActions {
         });
         self.workspace.update(cx, |ws, cx| {
             ws.open_tab_context_menu(
-                self.binding.instance.surface,
+                self.binding.instance.surface(),
                 (self.binding.node, key),
                 position,
                 menu,
@@ -141,7 +141,7 @@ impl TabActions {
             button_variant: _,
         } = self;
         let binding = *binding;
-        let (surface, node) = (binding.instance.surface, binding.node);
+        let (surface, node) = (binding.instance.surface(), binding.node);
         let mut menu = menu.scrollable(true);
         let ws = workspace.read(cx);
         let dockspace = ws.dockspace();
@@ -154,13 +154,15 @@ impl TabActions {
         let can_pop_out = dockspace.can_pop_out(source).is_ok();
         let can_restore = dockspace.can_unzoom(surface);
         let can_zoom = can_restore || ws.can_zoom_tab_key(surface, node, key, cx);
-        let can_close = ws.can_close_scope_in_chrome(key.close_scope(), cx);
+        let can_close = dockspace.can_close_tab(node, key)
+            && ws.can_close_scope_in_chrome(key.close_scope(), cx);
         let can_close_all = ws.can_close_tab_batch(node, TabSelection::All, cx);
         let can_close_other = ws.can_close_tab_batch(node, TabSelection::Others(key), cx);
         let can_close_right = ws.can_close_tab_batch(node, TabSelection::RightOf(key), cx);
         let panel = key.item().and_then(|item| ws.panel(item));
-        let dock_back =
-            *dock_back && !dockspace.policy().locked && dockspace.policy().allow_docking;
+        let dock_back = *dock_back
+            && dockspace_host::actions::DockAction::DockPopOutBack(surface)
+                .eligible(dockspace, None);
 
         if let Some((side, mode)) = *edge_mode
             && dockspace.can_change_edge_dock_mode(surface, side)
@@ -254,7 +256,7 @@ impl TabActions {
                     .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
                             if binding.matches(ws, key, window) {
-                                ws.request_close_tab_key(key, window, cx);
+                                let _ = ws.request_interactive_close(key.close_scope(), window, cx);
                             }
                         });
                     }),

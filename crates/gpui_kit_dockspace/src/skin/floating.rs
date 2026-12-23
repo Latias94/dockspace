@@ -275,23 +275,28 @@ impl FloatingActions {
         cx.stop_propagation();
         self.workspace.update(cx, |ws, cx| {
             if !ws.matches_window(self.instance, window)
-                || ws
-                    .dockspace()
-                    .items_in_root(self.root)
-                    .first()
-                    .and_then(|&item| ws.dockspace().item_location(item))
-                    .is_none_or(|location| location.surface != self.surface)
+                || ws.dockspace().floating_root(self.surface, self.id) != Some(self.root)
             {
                 return;
             }
             match action {
                 FloatingAction::DockBack => {
-                    let _ = ws.dock_floating_back(self.surface, self.id, window, cx);
+                    if dockspace_host::actions::DockAction::DockFloatingBack(self.surface, self.id)
+                        .eligible(ws.dockspace(), None)
+                    {
+                        let _ = ws.dock_floating_back(self.surface, self.id, window, cx);
+                    }
                 }
                 FloatingAction::PopOut => {
                     let _ = ws.pop_out_floating(self.id, window, cx);
                 }
-                FloatingAction::Close => ws.request_close_root(self.root, window, cx),
+                FloatingAction::Close => {
+                    let _ = ws.request_interactive_close(
+                        dockspace::CloseScope::Root(self.root),
+                        window,
+                        cx,
+                    );
+                }
             }
         });
     }

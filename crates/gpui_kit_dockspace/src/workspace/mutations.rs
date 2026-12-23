@@ -39,7 +39,7 @@ impl DockWorkspace {
             .get(&item)
             .is_some_and(|old| old.view().entity_id() != handle.view().entity_id())
             && self.dockspace.renew_item_instance(item);
-        self.panels.insert(item, handle);
+        std::rc::Rc::make_mut(&mut self.panels).insert(item, handle);
         if renewed && self.cancel_stale_primary_close() {
             self.sync_and_notify(cx);
         } else {
@@ -49,7 +49,7 @@ impl DockWorkspace {
 
     /// Removes a panel registration, revoking pending close approvals tied to the previous panel.
     pub fn unregister_panel(&mut self, item: ItemId) -> Option<DockPanelHandle> {
-        let panel = self.panels.remove(&item)?;
+        let panel = std::rc::Rc::make_mut(&mut self.panels).remove(&item)?;
         self.dockspace.renew_item_instance(item);
         self.cancel_stale_primary_close();
         Some(panel)
@@ -417,7 +417,7 @@ impl DockWorkspace {
         self.hovered_tab = None;
         self.measured_tab_bars.remove(&surface);
         if let Some(instance) = self.current_surface_instance(surface)
-            && let Some(record) = self.windows.windows.get_mut(&instance)
+            && let Some(record) = self.window_record_mut(instance)
         {
             record.drop_hitboxes.clear();
         }

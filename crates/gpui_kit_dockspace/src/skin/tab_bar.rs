@@ -343,11 +343,11 @@ pub(super) fn render(
                 });
             })
             .when(*can_close, |tab| {
-                tab.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                tab.on_mouse_down(MouseButton::Middle, move |event, window, cx| {
                     cx.stop_propagation();
                     ws_middle.update(cx, |ws, cx| {
                         if binding.matches(ws, key, window) {
-                            ws.request_close_tab_key(key, window, cx);
+                            ws.middle_tab(surface, node_id, key, event, window, cx);
                         }
                     });
                 })

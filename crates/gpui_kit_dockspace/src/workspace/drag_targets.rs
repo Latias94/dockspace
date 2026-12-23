@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-#[cfg(feature = "native-multiview")]
-use dockspace::SurfaceKind;
 use dockspace::{
-    DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,
-    DragUpdate, ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope,
-    LogicalPoint, SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabGapIndicator, TabKey,
-    TabMemberInfo,
+    DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragUpdate,
+    ExternalDragPreview, ExternalDropTarget, FloatingId, GuideClusterScope, LogicalPoint,
+    SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey,
+};
+use dockspace_host::{
+    drop_guard::{DropFrame, PendingDropGuard},
+    timing::FrameDemand,
 };
 use gpui::{App, Bounds, Context, Modifiers, Pixels, Point, SharedString, Window, point, px};
 
@@ -20,75 +21,7 @@ use crate::skin::OverlayRenderContext;
 use super::tab_bars::TabSlotHit;
 use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance, WorkspaceMetrics};
 
-// GPUI records layout and tab geometry relative to the mounted element, even when
-// the host reports work areas in window-local coordinates.
-#[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
-fn normalize_desktop_sample(
-    mut sample: DesktopDragInput,
-    mounted_size: impl Fn(SurfaceId) -> Option<dockspace::LogicalSize>,
-) -> DesktopDragInput {
-    for viewport in &mut sample.viewports {
-        let bounds = viewport.logical_bounds;
-        if sample.hovered_surface == Some(viewport.surface)
-            && let Some(pos) = sample.hovered_local_pos
-        {
-            if !bounds.contains(pos) {
-                if !sample.over_foreign_window {
-                    sample.over_own_chrome = true;
-                }
-                sample.hovered_surface = None;
-                sample.hovered_local_pos = None;
-            } else if bounds.min() != LogicalPoint::ZERO {
-                sample.hovered_local_pos =
-                    LogicalPoint::new(pos.x() - bounds.x(), pos.y() - bounds.y()).ok();
-            }
-        }
-        let size = mounted_size(viewport.surface)
-            .filter(|mounted| {
-                (mounted.width() - bounds.width()).abs() <= 1e-3
-                    && (mounted.height() - bounds.height()).abs() <= 1e-3
-            })
-            .unwrap_or_else(|| bounds.size());
-        viewport.logical_bounds = dockspace::LogicalRect::from_min_size(LogicalPoint::ZERO, size)
-            .expect("validated viewport size");
-    }
-    sample
-}
-
-#[derive(PartialEq)]
-struct TabGapContext {
-    gap: TabGapIndicator,
-    visible_tab_keys: Vec<TabKey>,
-    before: Option<TabKey>,
-    after: Option<TabKey>,
-}
-
-impl TabGapContext {
-    fn at(layout: &SurfaceLayout, target: ExternalDropTarget) -> Option<Self> {
-        let index = target.tab_index?;
-        let tabs = layout.tabs(target.node?)?;
-        let gap = TabGapIndicator {
-            tabs_node: tabs.node,
-            index,
-            header_bounds: tabs.header_bounds?,
-        };
-        Self::new(gap, &tabs.members)
-    }
-
-    fn new(gap: TabGapIndicator, members: &[TabMemberInfo]) -> Option<Self> {
-        let (before, after) = members.split_at_checked(gap.index)?;
-        Some(Self {
-            gap,
-            visible_tab_keys: members
-                .iter()
-                .filter(|member| member.visible)
-                .map(|member| member.key)
-                .collect(),
-            before: before.last().map(|member| member.key),
-            after: after.first().map(|member| member.key),
-        })
-    }
-}
+type DropSample = (DropFrame<(gpui::WindowId, gpui::Size<Pixels>)>, DragUpdate);
 
 impl DockWorkspace {
     /// Updates an external data drag (e.g., dragging a file from a sidebar tree) over `surface`.
@@ -139,14 +72,22 @@ impl DockWorkspace {
         cx: &App,
     ) -> Result<ExternalDragPreview, DockError> {
         self.external_drop_allowed = false;
-        let surface = pointer.instance.surface;
+        let surface = pointer.instance.surface();
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(pointer.position, origin);
-        let slot_hit = if hit {
+        let mut slot_hit = if hit {
             self.tab_slot_at(surface, local, None)
         } else {
             TabSlotHit::Blocked
         };
+        if self.external_drag_pointer.is_some() {
+            self.scroll_demand = FrameDemand::default();
+            if let TabSlotHit::Gap(slot) = &slot_hit
+                && self.auto_scroll_tab_bar_at(surface, slot.tabs_node, local, self.now(cx))
+            {
+                slot_hit = TabSlotHit::Blocked;
+            }
+        }
         let slot = match slot_hit {
             TabSlotHit::Gap(slot) => Some(slot),
             TabSlotHit::Outside => pointer.tab_slot.filter(|slot| {
@@ -169,11 +110,11 @@ impl DockWorkspace {
                     && slot.surface == surface
                     && slot.index <= tabs.members.len()
                     && layout.topmost_hit_owner(local) == Some(owner)
-                    && tabs
-                        .header_bounds
+                    && layout
+                        .visible_header_bounds(tabs.node)
                         .is_some_and(|header| header.contains(local))
             }),
-            TabSlotHit::Blocked => {
+            TabSlotHit::Blocked | TabSlotHit::NeedsResample => {
                 self.dockspace.clear_external_drag();
                 return Ok(ExternalDragPreview {
                     target: None,
@@ -214,13 +155,15 @@ impl DockWorkspace {
     ) -> Option<ExternalDropTarget> {
         self.ensure_bound_core(cx);
         let pointer = self.external_drag_pointer.take();
-        let mut accepted_overlay = None;
+        self.scroll_sample = None;
+        self.scroll_demand = FrameDemand::default();
+        let mut accepted = None;
         if commit {
             if let Some(pointer) = pointer {
                 let hit = self.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
                     == Some(true);
                 match self.refresh_external_drag(pointer, hit, cx) {
-                    Ok(preview) => accepted_overlay = Some(preview.overlay),
+                    Ok(preview) => accepted = Some(preview),
                     Err(_) => {
                         self.dockspace.clear_external_drag();
                     }
@@ -231,41 +174,35 @@ impl DockWorkspace {
         }
         let target = self.dockspace.clear_external_drag();
         if commit
-            && let Some(overlay) = accepted_overlay
+            && let Some(preview) = accepted
             && let (Some(pointer), Some(target), Some(handler)) =
                 (pointer, target, self.external_drop_handler.clone())
+            && let Some((frame, update)) = self.drop_sample(pointer, window, cx)
+            && let Some(guard) =
+                PendingDropGuard::external(&self.dockspace, frame, &update, &preview)
         {
-            let viewport_size = window.viewport_size();
-            let scale_factor = window.scale_factor().to_bits();
-            let direction = self.direction;
-            let accepted_gap = self
-                .last_layout(target.surface)
-                .and_then(|frame| TabGapContext::at(frame, target));
             let weak = cx.weak_entity();
             window.defer(cx, move |window, cx| {
-                let Some(ws) = weak.upgrade() else {
+                let Some(workspace) = weak.upgrade() else {
                     return;
                 };
-                // Cross-window hit testing needs mutable App access. Drop both entity
-                // borrows before handing control to a possibly reentrant application.
-                let hit = ws.update(cx, |ws, cx| {
-                    window.viewport_size() == viewport_size
-                        && window.scale_factor().to_bits() == scale_factor
-                        && ws.direction == direction
-                        && ws.live_surface_instance(pointer.instance)
-                        && ws.last_layout(pointer.instance.surface).is_some()
-                        && ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
-                            == Some(true)
-                });
-                if hit
-                    && ws.read(cx).external_drop_matches(
-                        pointer,
-                        target,
-                        accepted_gap.as_ref(),
-                        &overlay,
-                        cx,
-                    )
-                {
+                if !workspace.update(cx, |ws, cx| {
+                    ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
+                        == Some(true)
+                }) {
+                    return;
+                }
+                let ws = workspace.read(cx);
+                let Some((frame, update)) = ws.drop_sample(pointer, window, cx) else {
+                    return;
+                };
+                let metrics = WorkspaceMetrics {
+                    panels: &ws.panels,
+                    skin: &ws.skin,
+                    cx,
+                    detached: ws.live_preview_mount.as_ref(),
+                };
+                if guard.verify_external(&ws.dockspace, &frame, &update, &metrics) == Some(target) {
                     handler(target, window, cx);
                 }
             });
@@ -274,59 +211,38 @@ impl DockWorkspace {
         target
     }
 
-    fn external_drop_matches(
+    fn drop_sample(
         &self,
         pointer: ExternalDragPointer,
-        target: ExternalDropTarget,
-        accepted_gap: Option<&TabGapContext>,
-        accepted_overlay: &SolvedOverlay,
+        window: &Window,
         cx: &App,
-    ) -> bool {
-        let surface = pointer.instance.surface;
-        if !self.live_surface_instance(pointer.instance) || target.surface != surface {
-            return false;
+    ) -> Option<DropSample> {
+        let instance = pointer.instance;
+        let surface = instance.surface();
+        if !self.matches_window(instance, window) {
+            return None;
         }
+        self.last_layout(surface)?;
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(pointer.position, origin);
         let mut update = DragUpdate::local(surface, local, bounds, self.direction, self.now(cx));
-        update.tab_slot = match self.tab_slot_at(surface, local, None) {
+        let hit = self.tab_slot_at(surface, local, None);
+        update.tab_slot = match hit {
             TabSlotHit::Gap(slot) => Some(slot),
-            TabSlotHit::Outside => None,
-            TabSlotHit::Blocked => return false,
+            TabSlotHit::Outside | TabSlotHit::Blocked | TabSlotHit::NeedsResample => None,
         };
-        let metrics = WorkspaceMetrics {
-            panels: &self.panels,
-            skin: &self.skin,
-            cx,
-            detached: self.live_preview_mount.as_ref(),
-        };
-        let Ok(preview) = self.dockspace.resolve_external_drop(&update, &metrics) else {
-            return false;
-        };
-        if preview.target != Some(target) {
-            return false;
-        }
-        if target.tab_index.is_none() {
-            return preview.overlay.target_owner == accepted_overlay.target_owner
-                && preview.overlay.drop_preview == accepted_overlay.drop_preview;
-        }
-        // A same-tick edit may precede prepaint. The resolver supplies fresh header
-        // geometry, while the live members reveal changes on either side of the gap.
-        let Some(gap) = preview.overlay.tab_gap else {
-            return false;
-        };
-        accepted_gap.is_some()
-            && self
-                .last_layout(surface)
-                .and_then(|frame| TabGapContext::at(frame, target))
-                .as_ref()
-                == accepted_gap
-            && self
-                .dockspace
-                .tabs_members(gap.tabs_node)
-                .and_then(|members| TabGapContext::new(gap, &members))
-                .as_ref()
-                == accepted_gap
+        Some((
+            DropFrame {
+                stamp: instance.stamp,
+                viewport: (window.window_handle().window_id(), window.viewport_size()),
+                origin: point_to_logical(origin, Point::default()),
+                size: bounds.size(),
+                scale: f64::from(window.scale_factor()),
+                blocked: matches!(hit, TabSlotHit::Blocked),
+                needs_slot_resample: matches!(hit, TabSlotHit::NeedsResample),
+            },
+            update,
+        ))
     }
 
     pub(crate) fn overlay_context<'a>(
@@ -345,7 +261,7 @@ impl DockWorkspace {
                 drag_title: SharedString::default(),
                 pointer_pos: self
                     .external_drag_pointer
-                    .filter(|pointer| pointer.instance.surface == surface)
+                    .filter(|pointer| pointer.instance.surface() == surface)
                     .map(|pointer| pointer.position - surface_bounds.origin),
                 drag_modifiers: DragModifiers::default(),
                 docking_with_shift: self.docking_with_shift,
@@ -424,14 +340,8 @@ impl DockWorkspace {
         let target = desktop_target
             .filter(|_| !desktop_occluded)
             .or(local_target);
-        let drag_modifiers = DragModifiers {
-            suppress_docking: if self.docking_with_shift {
-                !modifiers.shift
-            } else {
-                modifiers.shift
-            },
-            preserve_group_as_layout_tab: modifiers.alt,
-        };
+        let drag_modifiers =
+            DragModifiers::from_keys(modifiers.shift, modifiers.alt, self.docking_with_shift);
         self.active_drag_modifiers = drag_modifiers;
         let slot_hit = target.map_or(TabSlotHit::Outside, |(surface, pos)| {
             self.tab_slot_at(surface, pos, self.dockspace.active_drag_source())
@@ -450,7 +360,7 @@ impl DockWorkspace {
             now: self.now(cx),
             over_own_chrome: local_occluded
                 || desktop_occluded
-                || matches!(slot_hit, TabSlotHit::Blocked),
+                || matches!(slot_hit, TabSlotHit::Blocked | TabSlotHit::NeedsResample),
             desktop,
         };
         let metrics = WorkspaceMetrics {
@@ -460,13 +370,20 @@ impl DockWorkspace {
             detached: self.live_preview_mount.as_ref(),
         };
         let result = self.dockspace.update_drag(&update, &metrics);
-        if let Ok(status) = &result
-            && let Some(DragTarget::TabGap {
-                surface, tabs_node, ..
+        // This verdict belongs to the frame under the pointer. Once the scroll
+        // handle moves, the strip blocks subsequent hits until native prepaint.
+        self.scroll_demand = FrameDemand::default();
+        if self.last_pointer_state.is_some()
+            && let Ok(status) = &result
+            && let Some(dockspace::DragTarget::TabGap {
+                surface: target_surface,
+                tabs_node,
+                ..
             }) = status.target
-            && let Some((_, pos)) = target.filter(|(target_surface, _)| *target_surface == surface)
+            && let Some((sid, pos)) = target
+            && sid == target_surface
         {
-            self.auto_scroll_tab_bar_at(surface, tabs_node, pos);
+            self.auto_scroll_tab_bar_at(sid, tabs_node, pos, self.now(cx));
         }
         self.drag_pointer = match result.as_ref().map(|status| status.hover_state) {
             Err(_) | Ok(DragHoverState::OwnChrome) => None,
@@ -491,7 +408,7 @@ impl DockWorkspace {
         if let Some(sampler) = &mut self.desktop_drag_sampler {
             let sample = sampler();
             return sample.map(|sample| {
-                normalize_desktop_sample(sample, |sid| {
+                sample.normalize_surface_local(|sid| {
                     let (bounds, _) = self.surface_logical_bounds(sid);
                     Some(bounds.size())
                 })
@@ -499,17 +416,8 @@ impl DockWorkspace {
         }
         #[cfg(feature = "native-multiview")]
         {
-            let snapshots = self.windows.snapshot_for_drag(|instance| {
-                self.live_surface_instance(instance).then(|| {
-                    self.dockspace.surface_kind(instance.surface) == Some(SurfaceKind::Provisional)
-                })
-            });
-            sample_desktop_drag(&snapshots, window, cx).map(|sample| {
-                normalize_desktop_sample(sample, |sid| {
-                    let (bounds, _) = self.surface_logical_bounds(sid);
-                    Some(bounds.size())
-                })
-            })
+            let snapshots = self.snapshot_for_drag();
+            sample_desktop_drag(&snapshots, window, cx)
         }
         #[cfg(not(feature = "native-multiview"))]
         {
@@ -546,7 +454,7 @@ impl DockWorkspace {
         if !self.live_surface_instance(instance) {
             return Some(false);
         }
-        let record = self.windows.windows.get(&instance)?;
+        let record = self.window_record(instance.surface())?;
         let hit = |window: &Window| {
             record
                 .drop_hitboxes
@@ -565,7 +473,13 @@ impl DockWorkspace {
     }
 
     pub(super) fn schedule_hover_timer(&mut self, cx: &Context<Self>) {
-        let deadline = self.dockspace.next_timer_deadline();
+        let deadline = self
+            .scroll_demand
+            .merge(FrameDemand {
+                next_deadline: self.dockspace.next_timer_deadline(),
+                ..FrameDemand::default()
+            })
+            .next_deadline;
         if self.hover_timer.as_ref().map(|(deadline, _)| *deadline) == deadline {
             return;
         }
@@ -581,6 +495,7 @@ impl DockWorkspace {
                         return;
                     }
                     ws.hover_timer = None;
+                    ws.scroll_demand = FrameDemand::default();
                     ws.resample_dwell_targets(cx);
                     ws.dockspace.poll_timers(ws.now(cx));
                     ws.sync_and_notify(cx);
@@ -595,7 +510,7 @@ impl DockWorkspace {
             && let Some((instance, position)) = self.last_pointer_state
         {
             let handle = self
-                .window_record(instance.surface)
+                .window_record(instance.surface())
                 .map(|record| record.handle);
             let sampled = self.live_surface_instance(instance)
                 && handle.is_some_and(|handle| {
@@ -608,7 +523,7 @@ impl DockWorkspace {
                             let hit = self.surface_hit_at(instance, position, Some(window), cx)
                                 == Some(true);
                             let _ = self.dispatch_drag_update(
-                                instance.surface,
+                                instance.surface(),
                                 position,
                                 window.modifiers(),
                                 hit,

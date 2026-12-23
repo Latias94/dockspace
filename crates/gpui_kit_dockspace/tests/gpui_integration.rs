@@ -441,6 +441,45 @@ mod themed_chrome {
     }
 
     #[gpui_kit::test]
+    fn native_scroll_refuses_a_drop_until_slots_are_measured_again(cx: &mut TestAppContext) {
+        let items: Vec<_> = (1..=40).map(|i| ItemId::try_new(i).unwrap()).collect();
+        let handle = Rc::new(RefCell::new(None));
+        let (ws, mut ui) = mount(
+            cx,
+            DockNode::central_tabs(items),
+            ObserveStrip {
+                handle: handle.clone(),
+                skin: GpuiKitDockSkin::default(),
+            },
+        );
+        ui.simulate_resize(gpui::size(px(640.), px(400.)));
+        redraw(&mut ui);
+        let scroll = handle.borrow().clone().unwrap();
+        let edge = point(scroll.bounds().right() - px(4.), scroll.bounds().center().y);
+        let before = scroll.offset();
+        ui.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, edge, None, window, cx)
+                    .unwrap();
+                assert_ne!(scroll.offset(), before);
+                assert!(!preview.overlay.drop_allowed);
+                assert_eq!(ws.finish_external_drag(true, window, cx), None);
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let preview = ws
+                    .update_external_drag(MAIN_SURFACE, scroll.bounds().center(), None, window, cx)
+                    .unwrap();
+                assert!(preview.overlay.tab_gap.is_some());
+                assert_eq!(ws.finish_external_drag(true, window, cx), preview.target);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
     fn active_tab_paint_tracks_native_scrolled_child_in_both_directions(cx: &mut TestAppContext) {
         let items = [1, 2, 3, 4, 5, 6, 7, 8].map(|id| ItemId::try_new(id).unwrap());
         let (workspace, mut ui) = mount(
@@ -5442,6 +5481,54 @@ fn fake_desktop_cross_window_drag_covers_provisional_foreign_occlusion_cross_dro
 }
 
 #[gpui_kit::test]
+fn contained_dock_back_button_tracks_floating_drag_policy(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let [keep, moved] = [ItemId::const_new::<1>(), ItemId::const_new::<2>()];
+    let workspace = cx.update(|cx| {
+        DockWorkspace::new(
+            DockLayout::single(DockNode::central_tabs([keep, moved])),
+            DockPolicy::default(),
+            cx,
+        )
+        .unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+        Root::new(view, window, cx)
+    });
+    let mut ui = VisualTestContext::from_window(host.into(), cx);
+    ui.run_until_parked();
+    let floating = ui.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let node = ws.dockspace().item_location(moved).unwrap().node;
+            ws.float_tab(MAIN_SURFACE, node, moved.into(), window, cx)
+                .unwrap()
+        })
+    });
+    for draggable in [true, false, true] {
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                *ws.dockspace_mut().policy_mut() = DockPolicy::default()
+                    .with_item_rule(moved, ItemPolicyRule::default().with_draggable(draggable));
+                ws.flush_effects(cx);
+            });
+        });
+        ui.run_until_parked();
+        ui.update(|window, cx| {
+            let core = workspace.read(cx).dockspace();
+            assert!(core.policy().allow_docking && !core.policy().locked);
+            let allowed = core.can_dock_floating_back(MAIN_SURFACE, floating).is_ok();
+            assert_eq!(allowed, draggable);
+            let id = ("dockspace-float-dockback", floating.get()).into();
+            assert_eq!(
+                test_support::find(window, &[], &id).is_some_and(|button| button.visible()),
+                allowed
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn dock_floating_back_button_restores_float_to_main_and_close_other_tabs_respects_pinned(
     cx: &mut TestAppContext,
 ) {
@@ -6641,23 +6728,34 @@ fn close_all_recovers_queued_open_and_shutdown_preserves_layout(cx: &mut TestApp
 #[cfg(feature = "test-support")]
 #[gpui_kit::test]
 fn provisional_ghost_renders_custom_preview_alongside_source_window(cx: &mut TestAppContext) {
-    check_provisional_panel_mount(cx, true, false);
+    check_provisional_panel_mount(cx, true, false, false);
 }
 
 #[cfg(feature = "test-support")]
 #[gpui_kit::test]
 fn provisional_ghost_mounts_live_panel_exclusively_until_closed(cx: &mut TestAppContext) {
-    check_provisional_panel_mount(cx, false, false);
+    check_provisional_panel_mount(cx, false, false, false);
 }
 
 #[cfg(feature = "test-support")]
 #[gpui_kit::test]
 fn provisional_ghost_replaced_by_durable_window_with_same_id(cx: &mut TestAppContext) {
-    check_provisional_panel_mount(cx, false, true);
+    check_provisional_panel_mount(cx, false, true, false);
 }
 
 #[cfg(feature = "test-support")]
-fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool, replace: bool) {
+#[gpui_kit::test]
+fn hidden_group_member_does_not_prevent_a_live_preview(cx: &mut TestAppContext) {
+    check_provisional_panel_mount(cx, false, false, true);
+}
+
+#[cfg(feature = "test-support")]
+fn check_provisional_panel_mount(
+    cx: &mut TestAppContext,
+    custom_preview: bool,
+    replace: bool,
+    group: bool,
+) {
     use dockspace::{DesktopDragInput, MonitorWorkArea, PhysicalPoint, PhysicalRect, ScaleFactor};
     use gpui_kit::WindowId;
     use std::collections::BTreeSet;
@@ -6695,12 +6793,13 @@ fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool, 
     let preview_paints = Rc::new(Cell::new(0));
     let desktop = PhysicalRect::new(0.0, 0.0, 2560.0, 1440.0).unwrap();
     let (workspace, panel) = cx.update(|cx| {
-        let workspace = DockWorkspace::new(
-            DockLayout::single(DockNode::tabs([item, other])),
-            DockPolicy::default(),
-            cx,
-        )
-        .unwrap();
+        let layout = DockLayout::single(DockNode::tabs([item, other]));
+        let layout = if group {
+            layout.with_hidden_items([other])
+        } else {
+            layout
+        };
+        let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
         let panel = cx.new(|_| TrackingPanel {
             rendered_in: rendered_in.clone(),
             custom_preview,
@@ -6732,15 +6831,24 @@ fn check_provisional_panel_mount(cx: &mut TestAppContext, custom_preview: bool, 
     vcx.run_until_parked();
     assert_eq!(*rendered_in.borrow(), BTreeSet::from([main.window_id()]));
 
-    let start = vcx.update(|_, cx| {
+    let start = vcx.update(|window, cx| {
         let ws = workspace.read(cx);
         let node = ws.dockspace().item_location(item).unwrap().node;
+        if group {
+            let start = point(px(100.), px(100.));
+            workspace.update(cx, |ws, cx| {
+                ws.arm_tabs_group_drag(MAIN_SURFACE, node, start, "Group".into(), window, cx);
+            });
+            return start;
+        }
         let bounds = ws
             .measured_tab_bounds(MAIN_SURFACE, node, TabKey::Item(item))
             .unwrap();
         point(bounds.origin.x + px(8.0), bounds.center().y)
     });
-    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    if !group {
+        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    }
     vcx.simulate_mouse_move(
         point(start.x + px(25.0), start.y),
         MouseButton::Left,
@@ -8712,6 +8820,42 @@ mod sessions {
             .unwrap();
         cx.run_until_parked();
         assert!(cx.update(|cx| ws.read(cx).dockspace().is_item_open(A)));
+    }
+
+    #[gpui_kit::test]
+    fn reinstall_cancels_the_original_primary_batch(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let layout = DockLayout::single(DockNode::central_tabs([A]));
+        let ws = cx.update(|cx| {
+            DockWorkspace::new(
+                layout.clone(),
+                DockPolicy::default().with_close(ClosePolicy::Confirm),
+                cx,
+            )
+            .unwrap()
+        });
+        let main = cx.add_window(|_, cx| DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        main.update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert!(!ws.request_primary_window_close(window, cx));
+                let token = ws.pending_close_plans()[0].pending_items[0].token;
+                let original = std::mem::replace(ws.dockspace_mut(), core(layout));
+                ws.replace_dockspace(original, cx).unwrap();
+                assert_eq!(
+                    ws.dockspace().pending_close_plans(),
+                    [] as [dockspace::ClosePlan; 0]
+                );
+                assert_eq!(
+                    ws.resolve_close(token, CloseDecision::Approve, cx),
+                    CloseResolution::Stale
+                );
+                assert!(ws.dockspace().is_item_open(A));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().contains(&main.into()));
     }
 
     #[gpui_kit::test]
