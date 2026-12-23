@@ -7186,3 +7186,331 @@ fn regression_sync_close_leaves_only_deferred_tokens_and_honors_veto_and_revocat
         }
     }
 }
+
+#[test]
+fn tab_pinning_via_api_and_context_menu_suppresses_close_and_renders_pin_indicators() {
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs([a, b, c])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut viewer = TestViewer::new(&[(a, "Alpha"), (b, "Beta"), (c, "Gamma")]);
+    let mut h = HeadlessHarness::new(720.0, 480.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+
+    // 1. Pin `c` via workspace API -> moves to leading prefix and suppresses close slot.
+    assert!(!ws.is_tab_pinned(node, c.into()));
+    ws.pin_tab(node, c.into()).unwrap();
+    assert!(ws.is_tab_pinned(node, c.into()));
+    let frame = h.step_idle(&mut ws, &mut viewer);
+    let strip = ws.last_tab_strip(MAIN_SURFACE, node).unwrap();
+    assert_eq!(strip.tabs[0].key, TabKey::Item(c));
+    assert!(strip.tabs[0].pinned);
+    assert!(!strip.tabs[0].closable);
+    assert!(strip.tabs[0].close_slot().is_none());
+    let pin_leading = strip.tabs[0]
+        .leading_slot_bounds()
+        .expect("pinned tab must reserve leading pin icon slot");
+    let pin_center = rect_center(pin_leading);
+    assert!(
+        frame.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::LineSegment { points, .. }
+                if points[0].lerp(points[1], 0.5).distance(pin_center) < 6.0)
+        }),
+        "pinned tab must paint vector pin glyph in its leading slot"
+    );
+
+    // 2. Pinned tab survives middle-click and Ctrl+W.
+    let c_pos = tab_body_center(&ws, MAIN_SURFACE, node, c.into());
+    h.middle_click(&mut ws, &mut viewer, c_pos);
+    h.click(&mut ws, &mut viewer, c_pos);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::W, Modifiers::CTRL)],
+        Modifiers::CTRL,
+        0.016,
+    );
+    assert!(ws.dockspace().is_item_open(c));
+
+    // 3. Right-click `b` -> "Pin Tab" pins it via context menu; "Close All Tabs" remains last.
+    let b_pos = tab_body_center(&ws, MAIN_SURFACE, node, b.into());
+    h.right_click(&mut ws, &mut viewer, b_pos);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    let pin_pos = text_center(&menu, "Pin Tab").expect("Pin Tab entry");
+    let close_all_pos = text_center(&menu, "Close All Tabs").expect("Close All Tabs entry");
+    assert!(
+        pin_pos.y < close_all_pos.y,
+        "Pin Tab must appear above Close All Tabs"
+    );
+    h.click(&mut ws, &mut viewer, pin_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(ws.is_tab_pinned(node, b.into()));
+
+    // 4. Right-click pinned `b` -> shows "Unpin Tab"; clicking "Close All Tabs" closes only unpinned `a`.
+    let b_pos = tab_body_center(&ws, MAIN_SURFACE, node, b.into());
+    h.right_click(&mut ws, &mut viewer, b_pos);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    assert!(text_center(&menu, "Unpin Tab").is_some());
+    assert!(text_center(&menu, "Close").is_none());
+    let close_all = text_center(&menu, "Close All Tabs").expect("Close All Tabs");
+    h.click(&mut ws, &mut viewer, close_all);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(!ws.dockspace().is_item_open(a));
+    assert!(ws.dockspace().is_item_open(b));
+    assert!(ws.dockspace().is_item_open(c));
+
+    // 5. Unpin `b` via context menu -> close button returns and `b` can be closed.
+    let b_pos = tab_body_center(&ws, MAIN_SURFACE, node, b.into());
+    h.right_click(&mut ws, &mut viewer, b_pos);
+    let menu = h.step_idle(&mut ws, &mut viewer);
+    let unpin_pos = text_center(&menu, "Unpin Tab").expect("Unpin Tab");
+    h.click(&mut ws, &mut viewer, unpin_pos);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(!ws.is_tab_pinned(node, b.into()));
+    ws.set_tab_pinned(node, c.into(), false).unwrap();
+    assert!(!ws.is_tab_pinned(node, c.into()));
+    ws.unpin_tab(node, c.into()).unwrap();
+
+    // 6. Narrow strip overflow menu shows pin icon without close button for pinned rows.
+    let many: Vec<_> = (10..=22).map(|n| ItemId::try_new(n).unwrap()).collect();
+    let mut ws = EguiDockWorkspace::new(
+        DockLayout::single(DockNode::central_tabs(many.iter().copied())),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let labels: Vec<_> = many
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, format!("Panel {i}")))
+        .collect();
+    let refs: Vec<_> = labels.iter().map(|(id, s)| (*id, s.as_str())).collect();
+    let mut viewer = TestViewer::new(&refs);
+    let mut h = HeadlessHarness::new(360.0, 320.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    ws.pin_tab(node, many[0].into()).unwrap();
+    h.step_idle(&mut ws, &mut viewer);
+    let overflow_btn = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, node)
+            .unwrap()
+            .overflow_menu
+            .expect("overflow menu button"),
+    );
+    h.click(&mut ws, &mut viewer, overflow_btn);
+    let popup_frame = h.step_idle(&mut ws, &mut viewer);
+    let mut a11y = egui_dockspace::dockspace_host::a11y::A11yTree::new();
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut a11y));
+    let pinned_row = a11y
+        .find(egui_dockspace::dockspace_host::a11y::A11yIdentity::PopupRow(node, many[0].into()))
+        .expect("pinned overflow row in a11y tree");
+    assert!(a11y.get(pinned_row).unwrap().state.pinned);
+    assert!(
+        a11y.find(
+            egui_dockspace::dockspace_host::a11y::A11yIdentity::PopupRowClose(node, many[0].into())
+        )
+        .is_none(),
+        "pinned overflow row must not expose a close button"
+    );
+    assert!(
+        a11y.find(
+            egui_dockspace::dockspace_host::a11y::A11yIdentity::PopupRowClose(node, many[1].into())
+        )
+        .is_some(),
+        "unpinned overflow row must retain its close button"
+    );
+    let pinned_row_rect = docked_rect(a11y.get(pinned_row).unwrap().bounds, Pos2::ZERO);
+    assert!(
+        popup_frame.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::LineSegment { points, .. }
+                if pinned_row_rect.contains(points[0]) && points[0].x > pinned_row_rect.center().x)
+        }),
+        "pinned overflow row must render pin icon in its trailing slot"
+    );
+}
+
+#[test]
+fn region_focus_cycling_and_visual_tab_focus_commands_respect_widgets_and_rtl() {
+    use egui_dockspace::dockspace_host::focus::FocusCommand;
+
+    let main_a = ItemId::const_new::<1>();
+    let main_b = ItemId::const_new::<2>();
+    let main_c = ItemId::const_new::<3>();
+    let drawer_item = ItemId::const_new::<4>();
+    let float_item = ItemId::const_new::<5>();
+
+    let main_root = DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_a, main_b, main_c]));
+    let edge = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([drawer_item])),
+        180.0,
+    )
+    .with_open(true);
+    let float_id = FloatingId::const_new::<1>();
+    let float = FloatingSpec::new(
+        float_id,
+        DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([float_item])),
+        LogicalRect::new(420.0, 120.0, 260.0, 180.0).unwrap(),
+    );
+    let surface = DockSurface::new(MAIN_SURFACE, main_root)
+        .with_edge_dock(edge)
+        .with_floating(float);
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (main_a, "One"),
+        (main_b, "Two"),
+        (main_c, "Three"),
+        (drawer_item, "Drawer"),
+        (float_item, "Float"),
+    ]);
+    let mut h = HeadlessHarness::new(820.0, 540.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let main_node = ws.dockspace().item_location(main_a).unwrap().node;
+    let drawer_node = ws.dockspace().item_location(drawer_item).unwrap().node;
+    let float_node = ws.dockspace().item_location(float_item).unwrap().node;
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(main_node));
+
+    // F6 cycles Main -> EdgeDock -> Floating -> Main; Shift+F6 cycles backward.
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::F6, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(drawer_node));
+
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::F6, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(float_node));
+
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::F6, Modifiers::SHIFT)],
+        Modifiers::SHIFT,
+        0.016,
+    );
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(drawer_node));
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusPrevRegion, &mut viewer));
+    assert_eq!(ws.focused_node(MAIN_SURFACE), Some(main_node));
+
+    // Visual tab navigation via FocusCommand in LTR & RTL.
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusTabRight, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(main_node), Some(main_b.into()));
+    h.step_idle(&mut ws, &mut viewer);
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusLastTab, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(main_node), Some(main_c.into()));
+    h.step_idle(&mut ws, &mut viewer);
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusFirstTab, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(main_node), Some(main_a.into()));
+    h.step_idle(&mut ws, &mut viewer);
+
+    // In RTL, FocusTabLeft advances to the next logical tab (main_b).
+    ws.set_direction(LayoutDirection::Rtl);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::FocusTabLeft, &mut viewer));
+    assert_eq!(ws.dockspace().selected_tab(main_node), Some(main_b.into()));
+    h.step_idle(&mut ws, &mut viewer);
+
+    // F6 must NOT steal focus when an egui text editor wants keyboard input.
+    viewer.text_editor = Some((main_b, "editing".to_owned()));
+    h.step_idle(&mut ws, &mut viewer);
+    h.ctx
+        .memory_mut(|memory| memory.request_focus(viewer.text_editor_id.unwrap()));
+    assert!(h.ctx.egui_wants_keyboard_input());
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::F6, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(
+        ws.focused_node(MAIN_SURFACE),
+        Some(main_node),
+        "F6 must respect egui_wants_keyboard_input()"
+    );
+}
+
+#[test]
+fn a11y_tree_into_projects_surface_pinned_tabs_and_reuses_arena_capacity() {
+    use egui_dockspace::dockspace_host::a11y::{A11yIdentity, A11yRole, A11yTree};
+
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let c = ItemId::const_new::<3>();
+    let split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::central_tabs([a, b]), DockNode::tabs([c])],
+    )
+    .unwrap();
+    let mut ws = EguiDockWorkspace::new(DockLayout::single(split), DockPolicy::default()).unwrap();
+    let mut tree = A11yTree::new();
+
+    // Before the first solve, a11y_tree_into returns false and keeps tree empty.
+    assert!(!ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    assert!(tree.is_empty());
+
+    let left_node = ws.dockspace().item_location(a).unwrap().node;
+    ws.pin_tab(left_node, a.into()).unwrap();
+
+    let mut viewer = TestViewer::new(&[(a, "Pinned"), (b, "Closable"), (c, "Right")]);
+    let mut h = HeadlessHarness::new(800.0, 500.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    assert_eq!(tree.root, Some(0));
+    assert_eq!(tree.get(0).unwrap().id, A11yIdentity::Surface(MAIN_SURFACE));
+    assert_eq!(tree.get(0).unwrap().role, A11yRole::Surface);
+
+    let pinned_idx = tree
+        .find(A11yIdentity::Tab(left_node, a.into()))
+        .expect("pinned tab node");
+    let pinned_node = tree.get(pinned_idx).unwrap();
+    assert!(pinned_node.state.pinned);
+    assert!(pinned_node.state.selected);
+    assert!(
+        tree.find(A11yIdentity::TabCloseButton(left_node, a.into()))
+            .is_none(),
+        "pinned tab must have no TabCloseButton in a11y tree"
+    );
+
+    let closable_idx = tree
+        .find(A11yIdentity::Tab(left_node, b.into()))
+        .expect("closable tab node");
+    assert!(!tree.get(closable_idx).unwrap().state.pinned);
+    assert!(
+        tree.find(A11yIdentity::TabCloseButton(left_node, b.into()))
+            .is_some(),
+        "unpinned closable tab must project a TabCloseButton"
+    );
+    assert!(tree.find(A11yIdentity::Pane(a)).is_some());
+    assert!(tree.find(A11yIdentity::Pane(c)).is_some());
+    assert!(tree.nodes.iter().any(|n| n.role == A11yRole::Splitter));
+
+    // Steady-state re-projection reuses existing Vec capacity without reallocation.
+    let ptr = tree.nodes.as_ptr();
+    let cap = tree.nodes.capacity();
+    assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+    assert_eq!(tree.nodes.as_ptr(), ptr);
+    assert_eq!(tree.nodes.capacity(), cap);
+
+    // Unknown surface clears output and returns false.
+    assert!(!ws.a11y_tree_into(SurfaceId::const_new::<99>(), &mut tree));
+    assert!(tree.is_empty());
+}

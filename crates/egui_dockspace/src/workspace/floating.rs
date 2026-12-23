@@ -275,8 +275,8 @@ impl EguiDockWorkspace {
                 && drag_rect.contains(pos)
                 && ui.ctx().layer_id_at(pos) == Some(layer_id)
             {
-                let mut menu = TabContextMenuState::new(surface, node, key, pos, Align2::LEFT_TOP);
-                menu.floating_root = Some(fl.id);
+                let menu =
+                    TabContextMenuState::floating(surface, fl.id, node, key, pos, Align2::LEFT_TOP);
                 self.open_context_menu(menu, ui.ctx());
             }
             let drag_resp = fl_ui

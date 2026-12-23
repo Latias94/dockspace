@@ -267,7 +267,7 @@ impl EguiDockWorkspace {
         let pointer_pos = PointerSample::read(&ctx).pos;
         self.update_focus(&solved, any_press, presented_press, ui);
         let shortcut_version = self.dockspace.version();
-        self.handle_tab_shortcuts(&solved, any_press, ui, viewer);
+        let shortcut_handled = self.handle_tab_shortcuts(&solved, any_press, ui, viewer);
         if self.dockspace.version() != shortcut_version {
             ctx.request_repaint();
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
@@ -277,6 +277,9 @@ impl EguiDockWorkspace {
             tab_bars = self.prepare_surface(&current, ui, &style, viewer);
             solved = current;
             self.update_focus(&solved, None, None, ui);
+        } else if shortcut_handled {
+            ctx.request_repaint();
+            tab_bars = self.prepare_surface(&solved, ui, &style, viewer);
         }
         let interaction_pos = any_press
             .or_else(|| ctx.input(|input| input.pointer.press_origin()))
@@ -671,6 +674,14 @@ impl EguiDockWorkspace {
             .retain(|&(sid, node), _| sid != surface || bars.contains_key(&node));
         self.revealed_closes
             .retain(|&(sid, node), _| sid != surface || bars.contains_key(&node));
+        {
+            let chrome = self.chrome_states.entry(surface).or_default();
+            chrome.prune_nodes(|node| self.dockspace.has_tabs(node));
+            chrome.retain_presented_strips(|node| bars.contains_key(&node));
+            for (&node, bar) in &bars {
+                chrome.set_strip(surface, node, bar.strip.clone());
+            }
+        }
         bars
     }
 

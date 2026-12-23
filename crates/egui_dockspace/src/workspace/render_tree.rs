@@ -251,11 +251,9 @@ impl EguiDockWorkspace {
                     background,
                 );
             }
-            if self
-                .provisional
-                .as_ref()
-                .is_some_and(|prov| prov.visible && self.preview.omit_source() == Some(pane.item))
-            {
+            if self.provisional.as_ref().is_some_and(|prov| {
+                prov.desired_visible() && self.preview.omit_source() == Some(pane.item)
+            }) {
                 ui.painter_at(clip_rect).text(
                     clip_rect.center(),
                     Align2::CENTER_CENTER,

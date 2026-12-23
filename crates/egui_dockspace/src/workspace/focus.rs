@@ -1,9 +1,16 @@
 //! Focus targets, viewport keyboard ownership, and tab shortcuts.
 
 use super::EguiDockWorkspace;
-use super::surface::PresentedPress;
+use super::surface::{PresentedPress, ViewerMetrics};
 use crate::pane::PaneViewer;
-use dockspace::{ItemId, LogicalPoint, NodeId, SolvedTree, SurfaceId, SurfaceLayout, TabKey};
+use crate::style::EguiDockMetrics;
+use dockspace::{
+    ItemId, LogicalPoint, NodeId, SolvedTree, SurfaceId, SurfaceLayout, TabKey, ZoomTarget,
+};
+use dockspace_host::{
+    actions::DockAction,
+    focus::{FocusCommand, FocusIntent, FocusNavigator},
+};
 use egui::{Context, Event, Id, Key, LayerId, Painter, Pos2, Rect, Shape, Ui, ViewportId};
 
 #[derive(Clone, Copy)]
@@ -270,13 +277,146 @@ impl EguiDockWorkspace {
         self.pending_tab_reveals.insert((surface, node), key);
     }
 
+    pub(super) fn execute_focus_intent(
+        &mut self,
+        solved: &SurfaceLayout,
+        intent: FocusIntent,
+        viewer: &mut impl PaneViewer,
+        ctx: Option<&Context>,
+    ) -> bool {
+        let surface = solved.surface;
+        match intent {
+            FocusIntent::Cycle(node, delta) => {
+                if let Some(ctx) = ctx {
+                    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                }
+                if let Ok(Some(key)) = self.dockspace.cycle_tab(node, delta) {
+                    self.drain_core_outputs();
+                    self.focus_tab(surface, node, key);
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                    return true;
+                }
+                false
+            }
+            FocusIntent::FocusRegion {
+                owner: _,
+                node,
+                raise_floating,
+            } => {
+                if let Some(ctx) = ctx {
+                    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                }
+                if let Some(fid) = raise_floating {
+                    let _ = self.dockspace.bring_floating_to_front(surface, fid);
+                    self.drain_core_outputs();
+                }
+                if let Some(tabs) = solved.tabs(node) {
+                    if let Some(selected) = tabs.selected {
+                        self.focus_tab(surface, node, selected);
+                    } else {
+                        self.focused_nodes.insert(surface, node);
+                        self.focused_bare_panes.remove(&surface);
+                    }
+                } else {
+                    self.focused_nodes.insert(surface, node);
+                    self.focused_bare_panes.insert(surface, node);
+                }
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+                true
+            }
+            FocusIntent::Action(action) => match action {
+                DockAction::SelectTab(node, key) => {
+                    if let Some(ctx) = ctx {
+                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    }
+                    if self.dockspace.select_tab(node, key).is_ok() {
+                        self.drain_core_outputs();
+                        self.focus_tab(surface, node, key);
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                DockAction::CloseTab(_, key) => self
+                    .request_interactive_close(key.close_scope(), viewer)
+                    .is_ok(),
+                DockAction::Close(scope) => self.request_interactive_close(scope, viewer).is_ok(),
+                DockAction::Zoom(surf, target) => {
+                    let allowed = match target {
+                        ZoomTarget::Item(item) => viewer.zoomable(item),
+                        ZoomTarget::Node(node) => self
+                            .dockspace
+                            .selected_tab(node)
+                            .and_then(TabKey::item)
+                            .is_none_or(|item| viewer.zoomable(item)),
+                        ZoomTarget::Root(_) => true,
+                    };
+                    if allowed && self.dockspace.zoom(surf, target).is_ok() {
+                        self.drain_core_outputs();
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                DockAction::Unzoom(surf) => {
+                    let changed = self.dockspace.unzoom(surf).unwrap_or(false);
+                    self.drain_core_outputs();
+                    if changed && let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                    changed
+                }
+                _ => false,
+            },
+            FocusIntent::Cancel => self.cancel_active_gestures(),
+            FocusIntent::Adjust(splitter, adjustment) => {
+                let metrics_storage = self
+                    .surface_metrics
+                    .get(&surface)
+                    .map_or_else(EguiDockMetrics::default, |resolved| resolved.0.clone());
+                let metrics = ViewerMetrics {
+                    viewer,
+                    metrics: &metrics_storage,
+                };
+                let ok = self
+                    .dockspace
+                    .adjust_splitter(
+                        surface,
+                        splitter,
+                        adjustment,
+                        solved.bounds,
+                        solved.direction,
+                        &metrics,
+                    )
+                    .is_ok();
+                if ok {
+                    self.drain_core_outputs();
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                ok
+            }
+        }
+    }
+
     pub(super) fn handle_tab_shortcuts(
         &mut self,
         solved: &SurfaceLayout,
         press: Option<Pos2>,
         ui: &Ui,
         viewer: &mut impl PaneViewer,
-    ) {
+    ) -> bool {
         let surface = solved.surface;
         let ctx = ui.ctx();
         if !allows_workspace_interaction(ui)
@@ -293,15 +433,18 @@ impl EguiDockWorkspace {
                 .is_some_and(|menu| menu.surface == surface)
             || !ctx.input(|input| input.focused && input.viewport().focused != Some(false))
         {
-            return;
+            return false;
         }
         let Some(&focused) = self.focused_nodes.get(&surface) else {
-            return;
+            return false;
         };
-        let tabs = solved.tabs(focused);
         let wants_keyboard = ctx.egui_wants_keyboard_input();
-        let shortcut = ctx.input_mut(|input| {
-            let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
+        let navigator = FocusNavigator {
+            core: &self.dockspace,
+            layout: solved,
+        };
+        let intent = ctx.input_mut(|input| {
+            let (index, intent) = input.events.iter().enumerate().find_map(|(index, event)| {
                 let Event::Key {
                     key,
                     modifiers,
@@ -317,33 +460,43 @@ impl EguiDockWorkspace {
                 let ctrl = modifiers.ctrl && !modifiers.mac_cmd;
                 let close_modifier =
                     ctrl || (cfg!(target_os = "macos") && (modifiers.mac_cmd || modifiers.command));
-                let node = match key {
-                    Key::Tab if ctrl => self.dockspace.cyclable_tabs_node(solved, focused)?,
-                    Key::W if close_modifier && !modifiers.shift && !wants_keyboard => tabs?.node,
+                let no_cmd = !modifiers.ctrl && !modifiers.mac_cmd && !modifiers.command;
+                let command = match key {
+                    Key::Tab if ctrl => {
+                        if modifiers.shift {
+                            FocusCommand::FocusPrevTab
+                        } else {
+                            FocusCommand::FocusNextTab
+                        }
+                    }
+                    Key::F6 if no_cmd && !wants_keyboard => {
+                        if modifiers.shift {
+                            FocusCommand::FocusPrevRegion
+                        } else {
+                            FocusCommand::FocusNextRegion
+                        }
+                    }
+                    Key::W
+                        if close_modifier
+                            && !modifiers.shift
+                            && !wants_keyboard
+                            && (solved.tabs(focused).is_some()
+                                || matches!(solved.zoomed, Some(ZoomTarget::Item(_)))) =>
+                    {
+                        FocusCommand::CloseFocused
+                    }
                     _ => return None,
                 };
-                Some((index, (*key, node, modifiers.shift)))
+                let intent = navigator.resolve(Some(focused), command)?;
+                Some((index, intent))
             })?;
             input.events.remove(index);
-            Some(action)
+            Some(intent)
         });
-        match shortcut {
-            Some((Key::Tab, node, reverse)) => {
-                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-                if let Ok(Some(key)) = self.dockspace.cycle_tab(node, if reverse { -1 } else { 1 })
-                {
-                    self.drain_core_outputs();
-                    self.focus_tab(surface, node, key);
-                    ctx.request_repaint();
-                }
-            }
-            Some((Key::W, _, _)) => {
-                if let Some(key) = tabs.and_then(|tabs| tabs.selected) {
-                    let _ = self.request_interactive_close(key.close_scope(), viewer);
-                }
-            }
-            _ => {}
-        }
+        let Some(intent) = intent else {
+            return false;
+        };
+        self.execute_focus_intent(solved, intent, viewer, Some(ctx))
     }
 }
 

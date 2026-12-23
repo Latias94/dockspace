@@ -14,14 +14,17 @@ use dockspace::{
 };
 use dockspace_chrome::{
     ChromeSurfaceState, MeasuredTabStrip, OverflowPopup, PopupMenuConfig, PopupMenuRequest,
-    PopupNavigation, SolvedPopupMenu, SolvedTabStrip, SurfaceHit, SurfaceHitKind as Hit,
-    SurfaceHitOptions, TabDropHit, TabMeasurement, TabStripConfig, TabStripHit, TabStripRequest,
+    PopupNavigation, PopupRowMeasurement, SolvedPopupMenu, SolvedTabStrip, SurfaceHit,
+    SurfaceHitKind as Hit, SurfaceHitOptions, TabDropHit, TabMeasurement, TabStripConfig,
+    TabStripHit, TabStripRequest,
 };
 use dockspace_host::{
+    actions::DockAction,
     chrome_input::{
         ChromeEvent, ChromeInputConfig, ChromeInputStateMachine, ChromeIntent,
         ChromePressTarget as Target, PopupKey,
     },
+    focus::FocusNavigator,
     press::{Button, PointerSample, PressPolicy, SlopMetric},
     session::{CoreBinding, HostSession, SessionStamp, SurfaceInstance},
 };
@@ -40,6 +43,8 @@ use std::cell::OnceCell;
 pub const CELL_WIDTH: f64 = 20.0;
 /// Logical height allocated per terminal row.
 pub const CELL_HEIGHT: f64 = 20.0;
+/// Single-cell BMP glyph rendered in the leading slot of pinned tabs and overflow rows.
+pub const PIN_GLYPH: &str = "★";
 
 /// Demo pane content descriptors rendered inside docked slots.
 #[derive(Debug, Clone)]
@@ -95,6 +100,7 @@ pub fn terminal_tab_strip_config() -> TabStripConfig {
         overflow_button_extent: CELL_WIDTH,
         spacing: CELL_WIDTH,
         action_spacing: 0.0,
+        leading_slot_spacing: CELL_WIDTH,
         ..TabStripConfig::default()
     }
 }
@@ -168,6 +174,7 @@ pub struct RatatuiDockApp {
     modal_open: bool,
     status_note: String,
     focused_splitter: Option<dockspace::SplitterId>,
+    focused_tabs: Option<NodeId>,
 }
 
 impl RatatuiDockApp {
@@ -276,9 +283,11 @@ impl RatatuiDockApp {
             redraw_requested: true,
             modal_open: false,
             focused_splitter: None,
+            focused_tabs: None,
 
             status_note:
-                "Click/drag tabs & splitters | [b] bottom dock [m] modal [r] reset [q] quit".into(),
+                "Click/drag tabs & splitters | [p] pin [b] bottom dock [m] modal [r] reset [q] quit"
+                    .into(),
         })
     }
 
@@ -318,6 +327,7 @@ impl RatatuiDockApp {
             self.binding = binding;
             self.session.advance();
             self.focused_splitter = None;
+            self.focused_tabs = None;
             self.last_layout = None;
             self.last_strips.take();
             self.chrome = ChromeSurfaceState::default();
@@ -356,6 +366,56 @@ impl RatatuiDockApp {
             .toggle_edge_dock(self.dockspace.primary_surface(), DockSide::Bottom);
         self.redraw_requested = true;
         self.drain_sync();
+    }
+
+    /// Toggles the pinned state of the active tab in the currently focused tab container
+    /// via [`DockAction::PinTab`] / [`DockAction::UnpinTab`].
+    ///
+    /// Returns `Ok(true)` if the tab's pinned state changed.
+    pub fn toggle_pin_active_tab(&mut self) -> Result<bool, DockError> {
+        self.sync_session();
+        let node = self
+            .focused_tabs
+            .filter(|&node| self.dockspace.selected_tab(node).is_some())
+            .or_else(|| {
+                self.last_layout.as_ref().and_then(|layout| {
+                    let target = (FocusNavigator {
+                        core: &self.dockspace,
+                        layout,
+                    })
+                    .target(self.focused_tabs)?;
+                    self.dockspace.selected_tab(target).map(|_| target)
+                })
+            })
+            .or_else(|| {
+                self.dockspace
+                    .focusable_tabs_nodes(self.dockspace.primary_surface())
+                    .into_iter()
+                    .find(|&node| self.dockspace.selected_tab(node).is_some())
+            });
+        let Some(node) = node else {
+            return Ok(false);
+        };
+        let Some(key) = self.dockspace.selected_tab(node) else {
+            return Ok(false);
+        };
+        let action = if self.dockspace.is_tab_pinned(node, key) {
+            DockAction::UnpinTab(node, key)
+        } else {
+            DockAction::PinTab(node, key)
+        };
+        if !action.eligible(&self.dockspace, self.last_layout.as_ref()) {
+            return Ok(false);
+        }
+        match action {
+            DockAction::PinTab(tabs, tab) => self.dockspace.pin_tab(tabs, tab)?,
+            DockAction::UnpinTab(tabs, tab) => self.dockspace.unpin_tab(tabs, tab)?,
+            _ => unreachable!(),
+        }
+        self.focused_tabs = Some(node);
+        self.redraw_requested = true;
+        self.drain_sync();
+        Ok(true)
     }
 
     /// Computes the centered modal rectangle when open.
@@ -424,12 +484,11 @@ impl RatatuiDockApp {
                         TabMeasurement::new(
                             label_width(&self.member_title(member)) as f64 * CELL_WIDTH,
                         )
+                        .with_leading(if member.pinned { CELL_WIDTH } else { 0.0 })
                         .with_closable(
-                            !self.dockspace.policy().locked
-                                && self
-                                    .dockspace
-                                    .can_close_scope(member.key.close_scope())
-                                    .is_ok(),
+                            !member.pinned
+                                && !self.dockspace.policy().locked
+                                && self.dockspace.can_close_tab(tabs.node, member.key),
                         )
                     });
                 self.chrome.set_measured(tabs.node, measured);
@@ -513,6 +572,9 @@ impl RatatuiDockApp {
                         ));
                         self.drain_sync();
                     }
+                }
+                KeyCode::Char('p' | 'P') if !self.modal_open && !self.has_active_gesture() => {
+                    let _ = self.toggle_pin_active_tab();
                 }
                 KeyCode::Char('m' | 'M') => self.toggle_modal(),
                 KeyCode::Char('b' | 'B') => self.toggle_bottom_dock(),
@@ -710,6 +772,17 @@ impl RatatuiDockApp {
             } else {
                 None
             };
+            match hit.kind {
+                Hit::TabStrip(node, _) => self.focused_tabs = Some(node),
+                Hit::Pane(item) => {
+                    if let Some(loc) = self.dockspace.item_location(item)
+                        && loc.tab_index.is_some()
+                    {
+                        self.focused_tabs = Some(loc.node);
+                    }
+                }
+                _ => {}
+            }
             Some(hit.kind)
         } else {
             None
@@ -732,6 +805,7 @@ impl RatatuiDockApp {
                     let _ = self.dockspace.bring_floating_to_front(surface, id);
                 }
                 I::Select(node, key) => {
+                    self.focused_tabs = Some(node);
                     if self.dockspace.select_tab(node, key).is_ok()
                         && popup
                         && let Some(strip) = self.chrome.strip(node)
@@ -845,6 +919,8 @@ impl RatatuiDockApp {
             .tabs(tabs_node)
             .filter(|tabs| tabs.header_bounds.is_some())?;
         let anchor = self.chrome.strip(tabs_node)?.overflow_menu?;
+        let any_pinned = tabs.visible_members().any(|m| m.pinned);
+        let leading_columns = if any_pinned { 2.0 } else { 0.0 };
         let label_columns = tabs
             .visible_members()
             .map(|m| label_width(&self.member_title(m)))
@@ -853,7 +929,7 @@ impl RatatuiDockApp {
             .direction(layout.direction)
             .config(PopupMenuConfig {
                 row_height: CELL_HEIGHT,
-                width: (label_columns as f64 + 4.0) * CELL_WIDTH,
+                width: (label_columns as f64 + leading_columns + 4.0) * CELL_WIDTH,
                 max_height: CELL_HEIGHT * 10.0,
                 padding: CELL_HEIGHT,
                 row_horizontal_padding: if layout.bounds.width() <= 12.0 * CELL_WIDTH {
@@ -861,18 +937,23 @@ impl RatatuiDockApp {
                 } else {
                     CELL_WIDTH
                 },
+                leading_slot_spacing: CELL_WIDTH,
                 ..PopupMenuConfig::default()
             });
+        let measure_row = |m: &TabMemberInfo| PopupRowMeasurement {
+            leading_extent: if m.pinned { CELL_WIDTH } else { 0.0 },
+            ..Default::default()
+        };
         let mut menu = request
             .scroll_offset(scroll_offset.unwrap_or_default())
-            .solve();
+            .solve_with(measure_row);
         // Reveal only on open so redraws preserve manual scrolling.
         if scroll_offset.is_none()
             && let Some(key) = tabs.selected
         {
             let offset = menu.ensure_row_visible(key);
             if offset != menu.scroll_offset {
-                menu = request.scroll_offset(offset).solve();
+                menu = request.scroll_offset(offset).solve_with(measure_row);
             }
         }
         Some(menu)
@@ -1078,6 +1159,15 @@ impl RatatuiDockApp {
                     Style::default().bg(Color::Black).fg(Color::White)
                 };
                 fill_rect(frame, rect, ' ', style);
+                if row.pinned
+                    && let Some(pin_rect) = row
+                        .slots
+                        .leading
+                        .and_then(|slot| slot.visible_bounds)
+                        .and_then(|bounds| logical_to_rect(bounds, rect))
+                {
+                    write_clipped(frame, pin_rect, PIN_GLYPH, style);
+                }
                 write_label(
                     frame,
                     row.slots.text.layout_bounds,
@@ -1201,6 +1291,13 @@ impl RatatuiDockApp {
                 Style::default().bg(Color::Black).fg(Color::Gray)
             };
             fill_rect(frame, rect, ' ', style);
+            if tab.pinned
+                && let Some(pin) = tab
+                    .leading_slot_bounds()
+                    .and_then(|bounds| logical_to_rect(bounds, rect))
+            {
+                write_clipped(frame, pin, PIN_GLYPH, style);
+            }
             if let Some(label_clip) = logical_to_rect(tab.text_bounds(), rect) {
                 write_label(
                     frame,
@@ -1210,9 +1307,10 @@ impl RatatuiDockApp {
                     style,
                 );
             }
-            if let Some(close) = tab
-                .close_bounds()
-                .and_then(|bounds| logical_to_rect(bounds, rect))
+            if !tab.pinned
+                && let Some(close) = tab
+                    .close_bounds()
+                    .and_then(|bounds| logical_to_rect(bounds, rect))
             {
                 write_clipped(frame, close, "×", style);
             }

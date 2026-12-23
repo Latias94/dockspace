@@ -229,7 +229,10 @@ impl EguiDockWorkspace {
             };
             let supports_tear_off = self.native_tear_off_available
                 || self.desktop_drag_sampler.is_some()
-                || self.provisional.as_ref().is_some_and(|p| p.visible);
+                || self
+                    .provisional
+                    .as_ref()
+                    .is_some_and(super::viewports::ProvisionalViewportState::desired_visible);
             let descriptor = resolve_drag_pill(
                 &self.dockspace,
                 &status,

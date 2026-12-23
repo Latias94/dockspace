@@ -1495,3 +1495,117 @@ fn arrow_keys_adjust_only_the_selected_splitter_axis() {
     let after = app.solve(area).unwrap().main.unwrap().splitters[0];
     assert!((after.draw_bounds.x() - split.draw_bounds.x() - CELL_WIDTH).abs() < 1e-6);
 }
+
+#[test]
+fn pinned_tabs_stay_leading_survive_interactive_close_and_render_in_strip_and_overflow() {
+    use dockspace_ratatui_demo::PIN_GLYPH;
+    use ratatui::buffer::CellWidth;
+
+    assert_eq!(
+        PIN_GLYPH.cell_width(),
+        1,
+        "pin glyph must be exact cell-width 1"
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
+    let mut app = RatatuiDockApp::demo().expect("demo");
+    let editor = ItemId::const_new::<1>();
+    let manifest = ItemId::const_new::<2>();
+    render(&mut terminal, &mut app);
+    let left = app.dockspace().item_location(editor).unwrap().node;
+    assert_eq!(tab_items(&app, left), [editor, manifest]);
+
+    // Select second tab (`Cargo.toml`) and press `p` to pin it -> moves to leading prefix.
+    let manifest_pt = tab_point(&app, manifest);
+    click(&mut app, manifest_pt);
+    render(&mut terminal, &mut app);
+    app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(app.dockspace().is_tab_pinned(left, manifest.into()));
+    assert_eq!(tab_items(&app, left), [manifest, editor]);
+
+    // Render strip: pinned tab shows PIN_GLYPH and NO close button (`×`), while unpinned tab keeps `×`.
+    let screen = render(&mut terminal, &mut app);
+    let strip = &app.last_strips()[&left];
+    assert_eq!(strip.tabs[0].key, TabKey::Item(manifest));
+    assert!(strip.tabs[0].pinned);
+    assert!(!strip.tabs[0].closable);
+    assert!(strip.tabs[0].close_bounds().is_none());
+    assert!(strip.tabs[1].closable);
+    assert!(strip.tabs[1].close_bounds().is_some());
+    assert!(screen.contains(PIN_GLYPH));
+    let pinned_row = screen.lines().next().unwrap();
+    assert!(
+        pinned_row.contains(&format!("{PIN_GLYPH} Cargo.toml")),
+        "expected leading pin glyph in tab strip row: {pinned_row:?}"
+    );
+    assert!(
+        !pinned_row.contains("Cargo.toml ×"),
+        "pinned tab must not render close glyph: {pinned_row:?}"
+    );
+
+    // Pinned tab survives middle-click close while unpinned tab closes cleanly.
+    let manifest_pt = tab_point(&app, manifest);
+    send(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Middle),
+        manifest_pt,
+    );
+    send(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Middle),
+        manifest_pt,
+    );
+    assert!(app.dockspace().is_item_open(manifest));
+    assert!(app.dockspace().is_tab_pinned(left, manifest.into()));
+
+    let editor_pt = tab_point(&app, editor);
+    send(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Middle),
+        editor_pt,
+    );
+    send(&mut app, MouseEventKind::Up(MouseButton::Middle), editor_pt);
+    assert!(!app.dockspace().is_item_open(editor));
+    assert!(app.dockspace().is_item_open(manifest));
+
+    // Pressing `p` while modal is open is ignored.
+    app.toggle_modal();
+    app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(app.dockspace().is_tab_pinned(left, manifest.into()));
+    app.toggle_modal();
+
+    // Pressing `p` again unpins the active tab via DockAction::UnpinTab and restores `×`.
+    app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(!app.dockspace().is_tab_pinned(left, manifest.into()));
+    render(&mut terminal, &mut app);
+    assert!(app.last_strips()[&left].tabs[0].closable);
+    assert!(app.last_strips()[&left].tabs[0].close_bounds().is_some());
+
+    // Overflow menu also renders PIN_GLYPH cleanly on pinned rows and ignores `p` while open.
+    let ids: Vec<_> = (1..=14).map(|id| ItemId::try_from(id).unwrap()).collect();
+    let mut overflow_app = RatatuiDockApp::from_layout(
+        DockLayout::single(DockNode::central_tabs(ids.iter().copied())),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(34, 16)).unwrap();
+    render(&mut narrow, &mut overflow_app);
+    let node = overflow_app.dockspace().item_location(ids[0]).unwrap().node;
+    overflow_app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(overflow_app.dockspace().is_tab_pinned(node, ids[0].into()));
+    render(&mut narrow, &mut overflow_app);
+    let menu_btn = overflow_app.last_strips()[&node]
+        .overflow_menu
+        .unwrap()
+        .center();
+    click(&mut overflow_app, menu_btn);
+    let popup_screen = render(&mut narrow, &mut overflow_app);
+    assert!(overflow_app.overflow_popup().is_some());
+    assert!(
+        popup_screen.contains(&format!("{PIN_GLYPH} Tab 1")),
+        "expected pin glyph in overflow popup:\n{popup_screen}"
+    );
+    // `p` is ignored while popup is open.
+    overflow_app.handle_event(key(KeyCode::Char('p'))).unwrap();
+    assert!(overflow_app.dockspace().is_tab_pinned(node, ids[0].into()));
+}

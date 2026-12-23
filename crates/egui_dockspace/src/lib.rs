@@ -62,6 +62,7 @@ pub mod workspace;
 
 pub use dockspace;
 pub use dockspace_chrome;
+pub use dockspace_host;
 pub use egui;
 
 #[cfg(all(
