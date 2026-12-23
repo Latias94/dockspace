@@ -564,3 +564,83 @@ fn floating_drag_grab_offset_respects_tall_floating_title_height(cx: &mut TestAp
         "expected grab offset near 50px (top ~{expected_top}), got preview={preview:?}"
     );
 }
+
+#[gpui::test]
+fn floating_title_insets_the_border_without_cutting_off_the_bottom_row(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A])).with_floating(
+        FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(B)),
+            rect(100., 80., 300., 160.),
+        ),
+    )])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    work.panel(B, "Status");
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| core.config_mut().floating_border_width = 3.0);
+        let mut style = DockStyle::dark();
+        style.metrics.floating_radius = 11.0;
+        ws.set_style(style, cx);
+    });
+    work.frame();
+    let floating = work.layout().contained.remove(0);
+    let bottom = point(
+        center(floating.content_bounds).x,
+        px(floating.content_bounds.max().y() as f32 - 1.0),
+    );
+    work.ui.update(|window, cx| {
+        let theme = work.ws.read(cx).theme();
+        let quads = window.painted_quads();
+        // GPUI emits a square interior and separate rounded edge strips.
+        assert!(quads.iter().any(|q| {
+            q.background == theme.floating.title_bg_frontmost.into()
+                && q.bounds
+                    .contains(&center(floating.title_bounds).scale(window.scale_factor()))
+                && q.corner_radii.top_left == px(8.0).scale(window.scale_factor())
+        }));
+        let at = bottom.scale(window.scale_factor());
+        assert!(
+            quads
+                .iter()
+                .any(|q| q.background == theme.surfaces.pane.into()
+                    && q.bounds.contains(&at)
+                    && q.content_mask.bounds.contains(&at)),
+            "the pane's last row must be painted"
+        );
+    });
+}
+
+#[gpui::test]
+fn tab_list_uses_only_a_check_for_selection_and_insets_keyboard_highlight(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| {
+        let mut style = DockStyle::dark();
+        style.metrics.popup_radius = 12.0;
+        style.theme.popups.item_selected_bg = gpui::rgb(0xff_00_ff).into();
+        style.theme.popups.item_hover_bg = gpui::rgb(0x00_99_ff).into();
+        ws.set_style(style, cx);
+        ws.set_skin(probe.clone(), cx);
+    });
+    work.frame();
+    work.click(probe.control(DockIcon::ChevronsUpDown));
+    work.frame();
+    work.ui.simulate_keystrokes("down");
+    work.frame();
+    work.ui.update(|window, cx| {
+        let colors = &work.ws.read(cx).theme().popups;
+        let quads = window.painted_quads();
+        assert!(
+            !quads
+                .iter()
+                .any(|q| q.background == colors.item_selected_bg.into())
+        );
+        assert!(
+            quads
+                .iter()
+                .any(|q| q.background == colors.item_hover_bg.into()
+                    && q.corner_radii.top_left == px(7.0).scale(window.scale_factor()))
+        );
+    });
+}

@@ -1,4 +1,4 @@
-use dockspace::{ItemId, PaneSizing};
+use dockspace::{DefaultMetrics, DockError, DropZone, ItemId, MAIN_SURFACE, PaneSizing};
 use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -8,7 +8,7 @@ use gpui_dockspace::{DockIcon, DockPalette, DockPanel, DockWorkspace, PanelMenuI
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::{EDITOR, RUNBOOK};
+use crate::{EDITOR, RUNBOOK, demo_button};
 
 #[derive(Clone, Copy)]
 pub(crate) enum PanelKind {
@@ -72,28 +72,57 @@ impl Panel {
         theme: DockPalette,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
-        div()
-            .id(id)
+        demo_button(id, theme)
+            .debug_selector(|| id.to_owned())
             .flex()
             .items_center()
             .gap_2()
-            .cursor_pointer()
             .px_2()
             .py_1()
             .rounded_sm()
-            .hover(move |el| el.bg(theme.hover))
             .text_size(px(12.0))
             .child(title)
             .on_click(move |_, _, cx| {
-                activate_file(&workspace, item, cx);
+                open_or_activate_file(&workspace, item, cx);
             })
     }
 }
 
-fn activate_file(workspace: &WeakEntity<DockWorkspace>, item: ItemId, cx: &mut App) {
+fn open_or_activate_file(workspace: &WeakEntity<DockWorkspace>, item: ItemId, cx: &mut App) {
     let workspace = workspace.clone();
     cx.defer(move |cx| {
-        let _ = workspace.update(cx, |ws, cx| ws.activate_item(item, cx));
+        let _ = workspace.update(cx, |ws, cx| {
+            let frame = ws
+                .last_layout(MAIN_SURFACE)
+                .map(|layout| (layout.bounds, layout.direction));
+            let result = ws.edit(cx, |core| {
+                if core.is_item_open(item) {
+                    return core.activate_item(item);
+                }
+                if core.item_location(item).is_some() {
+                    core.set_item_visibility(item, true)?;
+                } else {
+                    // Zoom can hide the central group. Resolve the current tree after restoring it.
+                    let (bounds, direction) =
+                        frame.ok_or(DockError::InvalidLayout("missing workbench frame"))?;
+                    if core.can_unzoom(MAIN_SURFACE) {
+                        core.unzoom(MAIN_SURFACE)?;
+                    }
+                    let layout = core.solve(MAIN_SURFACE, bounds, direction, &DefaultMetrics)?;
+                    let tabs = layout
+                        .main
+                        .iter()
+                        .flat_map(|tree| &tree.tabs)
+                        .find(|tabs| tabs.is_central)
+                        .ok_or(DockError::InvalidLayout("missing central tabs"))?;
+                    core.add_item(item, tabs.node, DropZone::Center, None)?;
+                }
+                core.activate_item(item)
+            });
+            if let Err(error) = result {
+                eprintln!("Could not open file: {error}");
+            }
+        });
     });
 }
 
@@ -137,21 +166,19 @@ impl DockPanel for Panel {
         let workspace = self.workspace.clone();
         let theme = self.palette.get();
         vec![
-            div()
-                .id(("companion-file", item.get()))
+            demo_button(("companion-file", item.get()), theme)
+                .aria_label(label)
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_sm()
-                .cursor_pointer()
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.accent)
-                .hover(move |style| style.bg(theme.hover))
                 .child(shortcut)
                 .tooltip(move |_, cx| cx.new(|_| FileShortcutTip { label, theme }).into())
-                .on_click(move |_, _, cx| activate_file(&workspace, item, cx))
+                .on_click(move |_, _, cx| open_or_activate_file(&workspace, item, cx))
                 .into_any_element(),
         ]
     }
@@ -162,7 +189,7 @@ impl DockPanel for Panel {
         };
         let workspace = self.workspace.clone();
         vec![PanelMenuItem::new(label, None, move |_, cx| {
-            activate_file(&workspace, item, cx);
+            open_or_activate_file(&workspace, item, cx);
         })]
     }
 
@@ -290,16 +317,6 @@ impl Render for Panel {
                     .gap_1()
                     .child(self.open_file("palette-relay", "Open relay.rs", EDITOR, theme))
                     .child(self.open_file("palette-runbook", "Open runbook.md", RUNBOOK, theme))
-                    .child(
-                        div()
-                            .px_2()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .text_color(theme.muted)
-                            .text_size(px(11.0))
-                            .child("Alt + drag the title bar to redock"),
-                    )
                     .into_any_element(),
                 PanelKind::Baseline => {
                     configuration(theme, "Baseline", "DEPLOYED · REV 23", "256", "12")

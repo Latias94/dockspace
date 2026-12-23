@@ -93,7 +93,12 @@ impl Painter<'_> {
                         .rev()
                         .find(|tabs| {
                             tabs.selected.is_some()
-                                && ws.core.items_in_node(tabs.node).contains(&pane.item)
+                                && ws
+                                    .core
+                                    .any_in_scope(CloseScope::Node(tabs.node), |item| {
+                                        item == pane.item
+                                    })
+                                    .unwrap_or(false)
                         })
                         .map(|tabs| tabs.node)
                 })
@@ -373,6 +378,7 @@ impl Painter<'_> {
             plane,
         );
         let ws = self.workspace.read(self.cx);
+        let border_width = px(ws.core.config().floating_border_width.max(0.0) as f32);
         let source = DragSource::Floating(floating.id);
         let title = floating.title.as_ref().map_or_else(
             || ws.source_title(source, self.cx),
@@ -417,13 +423,18 @@ impl Painter<'_> {
                 solved = solve_title(header, self.direction, &buttons, dirty, min_grip);
             }
             let grip = solved.content_bounds;
+            let mut title_style = (*self.style).clone();
+            title_style.metrics.floating_radius = ResolvedMetrics::inner(
+                ResolvedMetrics::radius(self.style.metrics.floating_radius, floating.outer_bounds),
+                f32::from(border_width),
+            );
             self.draw(
                 self.skin.render_title_bar(
                     title,
                     floating.is_frontmost,
                     self.direction,
                     px((header.width() - grip.width()) as f32),
-                    &self.style,
+                    &title_style,
                 ),
                 header,
                 header,
@@ -457,33 +468,15 @@ impl Painter<'_> {
                 &format!("floating-{}", floating.id.get()),
             );
         }
-        let radius =
-            ResolvedMetrics::radius(self.style.metrics.floating_radius, floating.outer_bounds);
-        let rim = floating.outer_bounds.max().y() - floating.content_bounds.max().y();
-        let inset = ResolvedMetrics::inner(radius, rim as f32);
-        let bottom = floating.content_bounds.max().y()
-            - f64::from(inset).min(floating.content_bounds.height() * 0.5);
-        let body_clip = LogicalRect::new(
-            clip.x(),
-            clip.y(),
-            clip.width(),
-            (clip.max().y().min(bottom) - clip.y()).max(0.0),
-        )
-        .unwrap_or(clip);
-        self.tree(
-            &floating.tree,
-            body_clip,
-            SurfaceHitOwner::Floating(floating.id),
-            None,
-            overlay,
-        );
-        let border_width = px(self
-            .workspace
-            .read(self.cx)
-            .core
-            .config()
-            .floating_border_width
-            .max(0.0) as f32);
+        if let Some(body_clip) = clip.intersect(floating.content_bounds) {
+            self.tree(
+                &floating.tree,
+                body_clip,
+                SurfaceHitOwner::Floating(floating.id),
+                None,
+                overlay,
+            );
+        }
         if let Some(border) = self
             .skin
             .render_floating_border(floating, border_width, &self.style)

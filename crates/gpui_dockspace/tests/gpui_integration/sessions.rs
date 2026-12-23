@@ -326,9 +326,101 @@ fn application_exit_keeps_independent_children_retired_on_reset(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn approved_primary_close_does_not_authorize_a_replacement(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(A));
+    let primary = get_handle(&mut work, MAIN_SURFACE);
+    let (_, panel) = work.panel(B, "New draft");
+    let next = work.update(|ws, window, cx| {
+        assert!(!ws.request_primary_window_close(window, cx));
+        let token = ws.pending_close_plans()[0].pending_items[0].token;
+        assert!(matches!(
+            ws.resolve_close(token, CloseDecision::Approve, cx),
+            CloseResolution::Completed { .. }
+        ));
+        let replacement = Dockspace::from_layout(tabs_layout(), confirm_policy(B)).unwrap();
+        ws.replace_dockspace(replacement, cx).unwrap();
+        panel.pinned.set(true);
+        assert!(!ws.request_primary_window_close(window, cx));
+        assert_eq!(ws.pending_close_plans(), []);
+        panel.pinned.set(false);
+        assert!(!ws.request_primary_window_close(window, cx));
+        let next = ws.pending_close_plans()[0].pending_items[0].token;
+        assert_ne!(next, token);
+        next
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows(), [primary]);
+    assert_eq!(panel.close_requests.take(), [next]);
+    assert!(work.read(|ws| ws.dockspace().is_item_open(B)));
+}
+
+#[gpui::test]
+fn locking_after_approval_blocks_deferred_primary_removal(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(A));
+    let primary = get_handle(&mut work, MAIN_SURFACE);
+    work.update(|ws, window, cx| {
+        assert!(!ws.request_primary_window_close(window, cx));
+        let token = ws.pending_close_plans()[0].pending_items[0].token;
+        assert!(matches!(
+            ws.resolve_close(token, CloseDecision::Approve, cx),
+            CloseResolution::Completed { .. }
+        ));
+        ws.edit(cx, |core| core.policy_mut().locked = true);
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows(), [primary]);
+    assert!(!work.update(DockWorkspace::request_primary_window_close));
+}
+
+#[gpui::test]
+fn reinstall_after_placeholder_flush_cancels_the_whole_primary_batch(cx: &mut TestAppContext) {
+    let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+    let mut work = Fixture::new(cx, detached(A, B), policy);
+    work.update(|ws, window, cx| {
+        assert!(!ws.request_primary_window_close(window, cx));
+        let plans = ws.pending_close_plans();
+        assert_eq!(plans.len(), 2);
+        let first = plans[0].pending_items[0].token;
+        assert!(matches!(
+            ws.resolve_close(first, CloseDecision::Approve, cx),
+            CloseResolution::Waiting { .. }
+        ));
+        let original = ws.edit(cx, |core| std::mem::replace(core, new_core(tabs_layout())));
+        ws.flush_effects(cx);
+        assert_eq!(ws.pending_close_plans(), []);
+        ws.replace_dockspace(original, cx).unwrap();
+        assert_eq!(ws.dockspace().pending_close_plans(), []);
+        for plan in plans {
+            let token = plan.pending_items[0].token;
+            assert_eq!(
+                ws.resolve_close(token, CloseDecision::Approve, cx),
+                CloseResolution::Stale
+            );
+        }
+        assert!(!ws.request_primary_window_close(window, cx));
+        assert_eq!(ws.pending_close_plans().len(), 2);
+    });
+}
+
+#[gpui::test]
 fn independent_pop_out_survives_async_primary_close(cx: &mut TestAppContext) {
+    #[derive(Clone, Default)]
+    struct DockBackProbe(Rc<Cell<Option<bool>>>);
+    impl DockChromeSkin for DockBackProbe {
+        fn render_control(&self, icon: DockIcon, enabled: bool, style: &DockStyle) -> AnyElement {
+            if icon == DockIcon::DockBack {
+                self.0.set(Some(enabled));
+            }
+            DefaultGpuiDockSkin.render_control(icon, enabled, style)
+        }
+    }
     let mut work = independent_workspace(cx);
+    let probe = DockBackProbe::default();
+    work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
     let child = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(child, cx);
+    frame(&mut pop);
+    assert_eq!(probe.0.take(), Some(true));
     let (_, panel) = work.panel(A, "Draft");
     assert!(!work.update(DockWorkspace::request_primary_window_close));
     work.ui.run_until_parked();
@@ -345,7 +437,14 @@ fn independent_pop_out_survives_async_primary_close(cx: &mut TestAppContext) {
     });
     work.ui.run_until_parked();
     assert_eq!(cx.windows(), [child]);
-    assert!(cx.read(|cx| work.ws.read(cx).dockspace().is_item_open(B)));
+    frame(&mut pop);
+    assert_eq!(probe.0.take(), Some(false));
+    work.ws.update(cx, |ws, cx| {
+        assert!(ws.dock_surface_back_to_primary(POP_OUT, cx).is_err());
+        assert_eq!(ws.dockspace().item_location(B).unwrap().surface, POP_OUT);
+        assert!(ws.dockspace().is_item_open(B));
+    });
+    assert_eq!(cx.windows(), [child]);
 }
 
 #[gpui::test]

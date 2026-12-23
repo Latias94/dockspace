@@ -507,6 +507,7 @@ impl DockWorkspace {
             TabPressPart::Close(_) => None,
             TabPressPart::PopupClose(_) => {
                 self.capture(target.stamp, Some(target), None, event.position, false, cx);
+                cx.notify();
                 return;
             }
         };

@@ -47,9 +47,6 @@ impl DockWorkspace {
         }
 
         let allowed = self.shutdown_allowed(cx);
-        if !allowed {
-            return false;
-        }
         match self.close.primary(
             &mut self.core,
             CloseContext::<()> {
@@ -63,7 +60,7 @@ impl DockWorkspace {
                 self.flush_effects(cx);
                 true
             }
-            Ok(PrimaryCommand::CancelAndWake(new_plans)) => {
+            Ok(PrimaryCommand::CancelAndWake(new_plans)) if allowed => {
                 self.windows.primary_close = Some((stamp, window.window_handle()));
                 self.flush_effects(cx);
                 for plan in new_plans {
@@ -152,7 +149,9 @@ impl DockWorkspace {
                 ws.panel(approval.item)
             };
             match panel.and_then(|panel| panel.on_close_request(approval.token, window, cx)) {
-                Some(CloseDecision::Approve) => approved.push(approval.token),
+                Some(CloseDecision::Approve) => {
+                    approved.push((approval.token, CloseDecision::Approve));
+                }
                 Some(CloseDecision::Veto) => {
                     workspace.update(cx, |ws, cx| {
                         ws.resolve_close(approval.token, CloseDecision::Veto, cx);
@@ -164,11 +163,19 @@ impl DockWorkspace {
         }
         if !approved.is_empty() {
             workspace.update(cx, |ws, cx| {
-                let allowed = ws.approval_allowed(plan.scope, cx);
-                for token in approved {
-                    if ws.is_close_token_pending(token) {
-                        ws.resolve_checked(token, CloseDecision::Approve, allowed, cx);
+                approved.retain(|&(token, _)| ws.is_close_token_pending(token));
+                if approved.is_empty() {
+                    return;
+                }
+                if ws.in_shutdown(plan.scope) {
+                    let allowed = ws.shutdown_allowed(cx);
+                    for (token, decision) in approved {
+                        ws.resolve_checked(token, decision, allowed, cx);
                     }
+                } else {
+                    let allowed = ws.can_close_plan(plan.scope, cx);
+                    ws.close.resolve_batch(&mut ws.core, &approved, allowed);
+                    ws.flush_effects(cx);
                 }
             });
         }
@@ -191,22 +198,6 @@ impl DockWorkspace {
     fn in_shutdown(&self, scope: CloseScope) -> bool {
         self.windows.primary_close.is_some()
             && matches!(scope, CloseScope::Surface(surface) if self.close.primary_surfaces(&self.core).contains(&surface))
-    }
-
-    pub(crate) fn primary_requests(&self) -> Vec<CloseRequestId> {
-        if self.windows.primary_close.is_none() {
-            return Vec::new();
-        }
-        let surfaces = self.close.primary_surfaces(&self.core);
-        // Include fully approved siblings still staged in the atomic batch.
-        self.core
-            .pending_close_plans()
-            .into_iter()
-            .filter_map(|p| match p.scope {
-                CloseScope::Surface(s) if surfaces.contains(&s) => Some(p.request_id),
-                _ => None,
-            })
-            .collect()
     }
 
     fn approval_allowed(&self, scope: CloseScope, cx: &App) -> bool {
@@ -287,29 +278,36 @@ impl DockWorkspace {
         cx.spawn(async move |_, cx| {
             cx.update(move |cx| {
                 cx.defer(move |cx| {
-                    if weak.upgrade().is_some_and(|workspace| {
-                        let ws = workspace.read(cx);
-                        session.current(ws)
-                            && ws
-                                .windows
-                                .get(stamp)
-                                .and_then(|s| s.handle)
-                                .is_some_and(|current| {
-                                    let live = ws.window_session(stamp).identity();
-                                    if ws.close.retiring_children() {
-                                        session
-                                            .identity()
-                                            .may_remove_primary(live, &handle, &current, &ws.core)
-                                    } else {
-                                        session.identity().matches(live, &handle, &current)
-                                            && ws.core.any_in_scope(
-                                                CloseScope::Surface(stamp.surface),
-                                                |_| true,
-                                            ) == Ok(false)
-                                    }
-                                })
-                    }) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    let Some(workspace) = weak.upgrade() else {
+                        return;
+                    };
+                    let ws = workspace.read(cx);
+                    if session.current(ws)
+                        && ws.shutdown_allowed(cx)
+                        && ws
+                            .windows
+                            .get(stamp)
+                            .and_then(|s| s.handle)
+                            .is_some_and(|current| {
+                                let live = ws.window_session(stamp).identity();
+                                if ws.close.retiring_children() {
+                                    session
+                                        .identity()
+                                        .may_remove_primary(live, &handle, &current, &ws.core)
+                                } else {
+                                    session.identity().matches(live, &handle, &current)
+                                        && ws.core.any_in_scope(
+                                            CloseScope::Surface(stamp.surface),
+                                            |_| true,
+                                        ) == Ok(false)
+                                }
+                            })
+                    {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            // GPUI removes the window directly, without a second platform callback.
+                            workspace.update(cx, |ws, _| ws.close.accept_shutdown(&mut ws.core));
+                            window.remove_window();
+                        });
                     }
                 });
             });

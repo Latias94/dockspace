@@ -298,7 +298,7 @@ impl Workbench {
             }
             Command::Save => self
                 .save(cx)
-                .map(|()| format!("Saved {} · Schema v4", file_label(&self.path))),
+                .map(|()| format!("Saved {}", file_label(&self.path))),
             Command::Restore => self
                 .restore(cx)
                 .map(|()| format!("Restored {}", file_label(&self.path))),
@@ -548,15 +548,26 @@ impl Render for Workbench {
     }
 }
 
-fn chrome_button(id: &'static str, theme: DockPalette, highlighted: bool) -> Stateful<Div> {
+// GPUI turns Enter and Space on focused buttons into the same click as a pointer press.
+fn demo_button(id: impl Into<gpui::ElementId>, theme: DockPalette) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .border_1()
+        .border_color(theme.accent.opacity(0.0))
+        .focus_visible(move |style| style.border_color(theme.accent))
+        .hover(move |style| style.bg(theme.hover))
+        .active(move |style| style.bg(theme.accent.opacity(0.32)))
+}
+
+fn chrome_button(id: &'static str, theme: DockPalette, highlighted: bool) -> Stateful<Div> {
+    demo_button(id, theme)
         .px_3()
         .py_1()
         .rounded_md()
-        .cursor_pointer()
-        .border_1()
         .border_color(if highlighted {
             theme.accent.opacity(0.55)
         } else {
@@ -567,7 +578,6 @@ fn chrome_button(id: &'static str, theme: DockPalette, highlighted: bool) -> Sta
         } else {
             theme.chrome
         })
-        .hover(move |el| el.bg(theme.hover))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .flex()
@@ -644,7 +654,6 @@ fn close_banner(
                 .map(|(id, label, decision, focus)| {
                     chrome_button(id, theme, decision == CloseDecision::Veto)
                         .track_focus(focus)
-                        .focus_visible(move |style| style.border_color(theme.accent))
                         .child(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.command(Command::ResolveClose(token, decision), window, cx);
@@ -986,6 +995,79 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui::test]
+    fn explorer_and_palette_reopen_files_in_the_central_group(cx: &mut TestAppContext) {
+        let main = cx.open_window(size(px(1260.0), px(800.0)), |window, cx| {
+            Workbench::new(
+                workbench_core().unwrap(),
+                PathBuf::from("relay-layout.json"),
+                Theme::Dark,
+                None,
+                window,
+                cx,
+            )
+        });
+        let mut ui = VisualTestContext::from_window(main.into(), cx);
+        ui.update(|window, cx| window.draw(cx).clear(cx));
+        let workspace = main
+            .update(cx, |this, _, _| this.workspace.clone())
+            .unwrap();
+        let central = workspace.update(cx, |ws, cx| {
+            let node = ws.dockspace().item_location(EDITOR).unwrap().node;
+            ws.edit(cx, |core| {
+                for item in [EDITOR, RUNBOOK] {
+                    assert!(core.remove_item(item).unwrap());
+                }
+                core.zoom(MAIN_SURFACE, ZoomTarget::Item(FILES)).unwrap();
+            });
+            node
+        });
+        for (selector, item) in [
+            ("files-relay", EDITOR),
+            ("palette-runbook", RUNBOOK),
+            ("palette-relay", EDITOR),
+            ("files-runbook", RUNBOOK),
+        ] {
+            ui.update(|window, cx| window.draw(cx).clear(cx));
+            let at = ui.debug_bounds(selector).unwrap().center();
+            ui.simulate_click(at, Modifiers::none());
+            ui.run_until_parked();
+            workspace.read_with(cx, |ws, _| {
+                let core = ws.dockspace();
+                assert!(core.is_item_open(item), "{selector}");
+                assert_eq!(core.selected_tab(central), Some(item.into()), "{selector}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn demo_buttons_support_tab_enter_and_space(cx: &mut TestAppContext) {
+        struct Buttons(Rc<Cell<usize>>);
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let count = self.0.clone();
+                chrome_button("test", Theme::Dark.colors(), false)
+                    .child("Activate")
+                    .on_click(move |_, _, _| count.set(count.get() + 1))
+            }
+        }
+        let count = Rc::new(Cell::new(0));
+        let handle = cx.open_window(size(px(200.), px(100.)), |_, _| Buttons(count.clone()));
+        let mut ui = VisualTestContext::from_window(handle.into(), cx);
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+        });
+        for (expected, key) in [(1, "enter"), (2, "space")] {
+            ui.simulate_keystrokes(key);
+            ui.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            assert_eq!(count.get(), expected);
+        }
+    }
 
     #[gpui::test]
     fn island_scene_keeps_explorer_above_main_and_below_the_palette(cx: &mut TestAppContext) {
