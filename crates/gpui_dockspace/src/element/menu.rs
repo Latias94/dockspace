@@ -1,23 +1,25 @@
-use dockspace::TabSelection;
 use dockspace::{
-    CloseScope, DragSource, DropZone, FloatingId, LayoutDirection, LogicalPoint, LogicalRect,
-    NodeId, TabKey,
+    CloseScope, Dockspace, DragSource, EdgeDockMode, FloatingId, ItemId, LayoutDirection,
+    LogicalPoint, LogicalRect, NodeId, SurfaceId, TabKey, ZoomTarget,
 };
 use dockspace_chrome::{
     PopupHorizontalAlign, PopupPlacementRequest, reveal_scroll_offset, solve_popup_placement,
 };
 use dockspace_host::actions::DockAction;
+use dockspace_host::menus::{
+    DisabledPolicy, DrawerMenuStyle, MenuHostPolicy, MenuItem, MenuItemRole, MenuOptions,
+    MenuSection, MenuTarget, build_menu,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Entity, FocusHandle, HitboxBehavior, InteractiveElement as _, IntoElement as _,
     Keystroke, Modifiers, ParentElement as _, SharedString, Styled, Window, div, px,
 };
 
-use super::{
-    Action, FrameGeometry, Painter, bounds_at, floating_controls, floating_panel, tab_title,
-};
+use super::{Action, FrameGeometry, Painter, bounds_at, tab_title};
 use crate::multiview_bridge::{Stamp, WindowSession};
-use crate::{DockIcon, DockWorkspace, PanelMenuItem};
+use crate::skin::edge_icon;
+use crate::{DockIcon, DockSkinLabels, DockWorkspace, PanelMenuItem};
 
 const ROW_HEIGHT: f64 = 28.0;
 const RULE_HEIGHT: f64 = 9.0;
@@ -143,200 +145,85 @@ impl Menu {
 
     fn rows(&self, ws: &DockWorkspace, cx: &App) -> Vec<Row> {
         let surface = self.session.stamp.surface;
-        let node = match self.kind {
-            MenuKind::Tabs(node) | MenuKind::Context(node, _) | MenuKind::Actions(node, _) => node,
-            MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => {
-                let Some(floating) = ws
-                    .last_layout(surface)
-                    .and_then(|layout| layout.contained.iter().find(|floating| floating.id == id))
-                else {
-                    return Vec::new();
-                };
-                let [dock_back, pop_out, close] =
-                    floating_controls(ws, surface, floating, ws.labels(), cx);
-                let mut rows = vec![Row::from_control(dock_back), Row::from_control(pop_out)];
-                if let Some((_, key)) = floating_panel(floating) {
-                    rows.extend(panel_rows(ws, key, cx));
-                }
-                rows.push(Row::from_control(close).section_start());
-                return rows;
-            }
-        };
-        let members = ws.core.tabs_members(node);
-        if ws
-            .core
-            .node_location(node)
-            .is_none_or(|(owner, _)| owner != surface)
-        {
-            return Vec::new();
-        }
-        let key = match self.kind {
-            MenuKind::Tabs(_) => {
-                return members
-                    .into_iter()
-                    .flatten()
-                    .filter(|member| member.visible)
-                    .map(|member| {
-                        let scope = member.key.close_scope();
-                        Row {
-                            label: tab_title(ws, &member, ws.labels(), cx),
-                            icon: member.selected.then_some(DockIcon::Check),
-                            enabled: true,
-                            command: Command::Dock(Action::Dock(DockAction::SelectTab(
-                                node, member.key,
-                            ))),
-                            custom: None,
-                            close: ws.can_close_scope(scope, cx).then_some(scope),
-                            section_start: false,
-                            selected: member.selected,
-                        }
-                    })
-                    .collect();
-            }
-            MenuKind::Context(_, key) | MenuKind::Actions(_, key) => key,
-            MenuKind::Floating(_) | MenuKind::FloatingGrip(_) => unreachable!(),
-        };
-        let location = key.item().and_then(|item| ws.core.item_location(item));
-        let source = if let Some(members) = &members {
-            if !members.iter().any(|member| {
-                member.key == key
-                    && member.visible
-                    && (!matches!(self.kind, MenuKind::Actions(..)) || member.selected)
-            }) {
-                return Vec::new();
-            }
-            DragSource::Tab { tabs: node, key }
-        } else if matches!(self.kind, MenuKind::Actions(..))
-            && location.is_some_and(|location| {
-                location.surface == surface
-                    && location.node == node
-                    && location.active
-                    && location.floating.is_some()
-                    && location.tab_index.is_none()
-            })
-        {
-            DragSource::Pane(node)
-        } else {
+        let Some(layout) = ws.last_layout(surface) else {
             return Vec::new();
         };
-        let can_float = ws.require_floatable(source, cx).is_ok();
-        let capabilities = ws.core.tab_capabilities(node, key);
-        let can_split = capabilities.is_some_and(|c| c.can_split);
-        let restore = ws.core.can_unzoom(surface);
-        let layer = ws
-            .last_layout(surface)
-            .and_then(|layout| layout.layer_for_node(node));
-        let float = location
-            .and_then(|location| location.floating)
-            .or_else(|| layer?.floating.map(|floating| floating.id));
-        let labels = ws.labels();
-        let right = if ws.direction == LayoutDirection::Rtl {
-            DropZone::Left
-        } else {
-            DropZone::Right
+        let target = match self.kind {
+            MenuKind::Tabs(tabs) => MenuTarget::TabList { tabs },
+            MenuKind::Context(tabs, key) => MenuTarget::TabContext { tabs, key },
+            MenuKind::Actions(node, key) => MenuTarget::PanelActions { node, key },
+            MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => MenuTarget::Floating { id },
         };
-        let mut rows = Vec::new();
-        if let Some(dock) = layer.and_then(|layer| layer.edge_dock)
-            && ws.core.can_change_edge_dock_mode(surface, dock.side)
-            && let Some(control) = super::drawer_mode_control(ws, surface, dock)
-        {
-            rows.push(Row::from_control(control));
-        }
-        if members.is_some() {
-            rows.extend([Row::command(
-                &labels.split_right,
-                DockIcon::SplitRight,
-                can_split,
-                Action::Dock(DockAction::Split(node, key, right)),
-            )]);
-        }
-        rows.extend([
-            Row::command(
-                &labels.split_down,
-                DockIcon::SplitDown,
-                can_split,
-                Action::Dock(DockAction::Split(node, key, DropZone::Bottom)),
-            ),
-            if restore {
-                Row::command(
-                    &labels.unzoom,
-                    DockIcon::Minimize,
-                    true,
-                    Action::Dock(DockAction::Unzoom(surface)),
-                )
-            } else {
-                Row::command(
-                    &labels.zoom,
-                    DockIcon::Maximize,
-                    ws.can_zoom(surface, node, cx),
-                    Action::ToggleZoom(node),
-                )
-            },
-            Row::command(
-                &labels.float,
-                DockIcon::Float,
-                can_float
-                    && capabilities
-                        .map_or_else(|| ws.core.can_float(source).is_ok(), |c| c.can_float),
-                Action::Dock(DockAction::Float(source)),
-            )
-            .section_start(),
-            Row::command(
-                &labels.pop_out,
-                DockIcon::PopOut,
-                can_float
-                    && capabilities
-                        .map_or_else(|| ws.core.can_pop_out(source).is_ok(), |c| c.can_pop_out),
-                Action::Dock(DockAction::PopOut(source)),
-            ),
-        ]);
-        if float.is_some() || ws.is_pop_out(surface) {
-            let allowed = if let Some(floating) = float {
-                ws.core.can_dock_floating_back(surface, floating).is_ok()
-            } else {
-                ws.can_dock_surface_back(surface)
-            };
-            rows.push(Row::command(
-                &labels.dock_back,
-                DockIcon::DockBack,
-                allowed,
-                Action::Dock(float.map_or(DockAction::DockPopOutBack(surface), |id| {
-                    DockAction::DockFloatingBack(surface, id)
-                })),
-            ));
-        }
-        rows.extend(panel_rows(ws, key, cx));
-        let can_close = |key: TabKey| ws.can_close_scope(key.close_scope(), cx);
-        rows.push(
-            Row::command(
-                &labels.close,
-                DockIcon::Close,
-                can_close(key),
-                Action::Dock(DockAction::Close(key.close_scope())),
-            )
-            .section_start(),
+        let options = MenuOptions {
+            disabled_policy: DisabledPolicy::ShowDisabled,
+            drawer_style: DrawerMenuStyle::ModeFirst,
+            include_pin_action: true,
+        };
+        let sections = build_menu(
+            &ws.core,
+            layout,
+            target,
+            options,
+            &GpuiMenuPolicy { ws, cx },
         );
-        if let Some(members) = members {
-            rows.extend([
-                Row::command(
-                    &labels.close_other_tabs,
-                    DockIcon::Close,
-                    ws.any_closable_tab(node, TabSelection::Others(key), cx),
-                    Action::Dock(DockAction::CloseTabs(node, TabSelection::Others(key))),
-                ),
-                Row::command(
-                    &labels.close_tabs_to_right,
-                    DockIcon::Close,
-                    ws.any_closable_tab(node, TabSelection::RightOf(key), cx),
-                    Action::Dock(DockAction::CloseTabs(node, TabSelection::RightOf(key))),
-                ),
-                Row::command(
-                    &labels.close_all_tabs,
-                    DockIcon::Close,
-                    members.iter().any(|tab| tab.visible && can_close(tab.key)),
-                    Action::Dock(DockAction::CloseTabs(node, TabSelection::All)),
-                ),
-            ]);
+        let labels = ws.labels();
+        let mut rows = Vec::new();
+        let mut need_separator = false;
+        for section in sections {
+            let start = rows.len();
+            match section {
+                MenuSection::TabList(items) => {
+                    let MenuKind::Tabs(node) = self.kind else {
+                        continue;
+                    };
+                    let Some(solved_tabs) = layout.tabs(node) else {
+                        continue;
+                    };
+                    for item in items {
+                        let MenuItemRole::SelectTab {
+                            key,
+                            selected,
+                            closable,
+                            pinned,
+                        } = item.role
+                        else {
+                            continue;
+                        };
+                        let Some(member) = solved_tabs.members.iter().find(|m| m.key == key) else {
+                            continue;
+                        };
+                        rows.push(Row {
+                            label: tab_title(ws, member, labels, cx),
+                            icon: selected.then_some(DockIcon::Check),
+                            enabled: item.enabled,
+                            command: Command::Dock(Action::Dock(item.action)),
+                            custom: None,
+                            close: closable.then(|| key.close_scope()),
+                            section_start: false,
+                            selected,
+                            pinned,
+                        });
+                    }
+                }
+                MenuSection::Layout(items)
+                | MenuSection::Window(items)
+                | MenuSection::Close(items) => {
+                    rows.extend(
+                        items
+                            .into_iter()
+                            .map(|item| row_from_menu_item(item, labels)),
+                    );
+                }
+                MenuSection::PanelCustom(item) => {
+                    rows.extend(panel_rows(ws, item, cx));
+                }
+            }
+            if rows.len() > start {
+                if need_separator {
+                    rows[start].section_start = true;
+                }
+                need_separator = true;
+            }
         }
         rows
     }
@@ -415,16 +302,84 @@ impl Menu {
     }
 }
 
-fn panel_rows(ws: &DockWorkspace, key: TabKey, cx: &App) -> Vec<Row> {
-    let Some(panel) = key.item().and_then(|item| ws.panel(item)) else {
+struct GpuiMenuPolicy<'a> {
+    ws: &'a DockWorkspace,
+    cx: &'a App,
+}
+
+impl MenuHostPolicy for GpuiMenuPolicy<'_> {
+    fn can_close_scope(&self, _core: &Dockspace, scope: CloseScope) -> bool {
+        self.ws.can_close_scope(scope, self.cx)
+    }
+
+    fn can_zoom(&self, _core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
+        self.ws.can_zoom_target(surface, target, self.cx)
+    }
+
+    fn can_float(&self, core: &Dockspace, source: DragSource) -> bool {
+        core.can_float(source).is_ok() && self.ws.require_floatable(source, self.cx).is_ok()
+    }
+
+    fn can_pop_out(&self, core: &Dockspace, _surface: SurfaceId, source: DragSource) -> bool {
+        core.can_pop_out(source).is_ok() && self.ws.require_floatable(source, self.cx).is_ok()
+    }
+
+    fn can_dock_floating_back(
+        &self,
+        core: &Dockspace,
+        surface: SurfaceId,
+        floating: FloatingId,
+    ) -> bool {
+        core.can_dock_floating_back(surface, floating).is_ok()
+    }
+
+    fn can_dock_pop_out_back(&self, _core: &Dockspace, surface: SurfaceId) -> bool {
+        self.ws.can_dock_surface_back(surface)
+    }
+
+    fn has_panel_custom_actions(&self, item: ItemId) -> bool {
+        self.ws.panel(item).is_some()
+    }
+}
+
+fn row_from_menu_item(item: MenuItem, labels: &DockSkinLabels) -> Row {
+    let (label, icon) = match item.role {
+        MenuItemRole::PinTab => (&labels.pin_tab, DockIcon::Pin),
+        MenuItemRole::UnpinTab => (&labels.unpin_tab, DockIcon::Pin),
+        MenuItemRole::SplitRight => (&labels.split_right, DockIcon::SplitRight),
+        MenuItemRole::SplitDown => (&labels.split_down, DockIcon::SplitDown),
+        MenuItemRole::Zoom => (&labels.zoom, DockIcon::Maximize),
+        MenuItemRole::Unzoom => (&labels.unzoom, DockIcon::Minimize),
+        MenuItemRole::CollapseDrawer { physical_side, .. } => {
+            (&labels.collapse_drawer, edge_icon(physical_side, true))
+        }
+        MenuItemRole::SetDrawerMode { target_mode, .. } => match target_mode {
+            EdgeDockMode::Docked => (&labels.dock_drawer, DockIcon::DockBack),
+            EdgeDockMode::Island => (&labels.island_drawer, DockIcon::Float),
+        },
+        MenuItemRole::Float => (&labels.float, DockIcon::Float),
+        MenuItemRole::PopOut => (&labels.pop_out, DockIcon::PopOut),
+        MenuItemRole::DockFloatingBack | MenuItemRole::DockPopOutBack => {
+            (&labels.dock_back, DockIcon::DockBack)
+        }
+        MenuItemRole::Close => (&labels.close, DockIcon::Close),
+        MenuItemRole::CloseOtherTabs => (&labels.close_other_tabs, DockIcon::Close),
+        MenuItemRole::CloseTabsToRight => (&labels.close_tabs_to_right, DockIcon::Close),
+        MenuItemRole::CloseAllTabs => (&labels.close_all_tabs, DockIcon::Close),
+        MenuItemRole::SelectTab { .. } => unreachable!("SelectTab is handled in TabList"),
+    };
+    Row::command(label, icon, item.enabled, Action::Dock(item.action))
+}
+
+fn panel_rows(ws: &DockWorkspace, item: ItemId, cx: &App) -> Vec<Row> {
+    let Some(panel) = ws.panel(item) else {
         return Vec::new();
     };
     let mut counts = std::collections::BTreeMap::new();
     panel
         .context_menu_actions(cx)
         .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
+        .map(|item| {
             let count = counts.entry(item.label.clone()).or_insert(0);
             let command = Command::Panel(item.label.clone(), *count);
             *count += 1;
@@ -435,8 +390,9 @@ fn panel_rows(ws: &DockWorkspace, key: TabKey, cx: &App) -> Vec<Row> {
                 command,
                 custom: Some(item),
                 close: None,
-                section_start: index == 0,
+                section_start: false,
                 selected: false,
+                pinned: false,
             }
         })
         .collect()
@@ -476,13 +432,10 @@ struct Row {
     close: Option<CloseScope>,
     section_start: bool,
     selected: bool,
+    pinned: bool,
 }
 
 impl Row {
-    fn from_control((icon, label, enabled, action): super::Control) -> Self {
-        Self::command(&label, icon, enabled, action)
-    }
-
     fn command(label: &SharedString, icon: DockIcon, enabled: bool, action: Action) -> Self {
         Self {
             label: label.clone(),
@@ -493,12 +446,8 @@ impl Row {
             close: None,
             section_start: false,
             selected: false,
+            pinned: false,
         }
-    }
-
-    const fn section_start(mut self) -> Self {
-        self.section_start = true;
-        self
     }
 
     fn execute(
@@ -747,6 +696,7 @@ impl Painter<'_> {
             };
             let rtl = self.direction == LayoutDirection::Rtl;
             let show_close = row.close.is_some() && inner.width() >= MIN_LABEL + CLOSE_SPACE;
+            let show_pin = row.pinned && !show_close && inner.width() >= MIN_LABEL + CLOSE_SPACE;
             if show_close
                 && let Command::Dock(Action::Dock(DockAction::SelectTab(node, key))) = row.command
             {
@@ -765,7 +715,12 @@ impl Painter<'_> {
                     self.tab_target(node, super::TabPressPart::PopupClose(key), bounds);
                 }
             }
-            let label_space = inner.width() - if show_close { CLOSE_SPACE } else { 0.0 };
+            let label_space = inner.width()
+                - if show_close || show_pin {
+                    CLOSE_SPACE
+                } else {
+                    0.0
+                };
             let padded = label_space >= MIN_LABEL + 2.0 * ROW_PADDING;
             let show_icon = label_space >= MIN_LABEL + 3.0 * ROW_PADDING + ICON_WIDTH;
             let padding = px(ROW_PADDING as f32);
@@ -825,6 +780,18 @@ impl Painter<'_> {
                     .group_hover(group.clone(), |style| style.opacity(1.0))
                     .child(close)
             });
+            let pin = show_pin.then(|| {
+                div()
+                    .debug_selector(|| "dock-pinned-tab-row-badge".into())
+                    .m(px(CLOSE_MARGIN as f32))
+                    .w(px(CLOSE_WIDTH as f32))
+                    .h(px(CLOSE_WIDTH as f32))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(DockIcon::Pin.render(style.theme.tabs.close_ink))
+            });
             let row = div()
                 .group(group)
                 .when(row.selected, |el| {
@@ -842,7 +809,8 @@ impl Painter<'_> {
                 .when(focused, |el| el.bg(hover))
                 .when(row.enabled, |el| el.hover(move |style| style.bg(hover)))
                 .child(div().flex_1().min_w_0().h_full().child(main))
-                .children(close);
+                .children(close)
+                .children(pin);
             self.draw(row.into_any_element(), rect, clip);
         }
     }

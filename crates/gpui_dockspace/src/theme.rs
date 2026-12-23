@@ -1,4 +1,12 @@
-use gpui::{Hsla, SharedString, rgb};
+use dockspace_chrome::{
+    color::{Srgba8, is_dark_hsla},
+    theme::PaletteSeeds,
+};
+use gpui::{Hsla, SharedString, rgba};
+
+fn srgba_to_hsla(color: Srgba8) -> Hsla {
+    rgba(u32::from_be_bytes(color.to_array())).into()
+}
 
 /// Application colors from which the component tokens are derived.
 #[non_exhaustive]
@@ -48,47 +56,37 @@ pub struct DockPalette {
 }
 
 impl DockPalette {
+    fn from_seeds(seeds: PaletteSeeds) -> Self {
+        Self {
+            backdrop: srgba_to_hsla(seeds.backdrop),
+            elevated: srgba_to_hsla(seeds.elevated),
+            surface: srgba_to_hsla(seeds.surface),
+            chrome: srgba_to_hsla(seeds.chrome),
+            selected: srgba_to_hsla(seeds.selected),
+            hover: srgba_to_hsla(seeds.hover),
+            text: srgba_to_hsla(seeds.text),
+            muted: srgba_to_hsla(seeds.muted),
+            border: srgba_to_hsla(seeds.border),
+            accent: srgba_to_hsla(seeds.accent),
+            on_accent: srgba_to_hsla(seeds.on_accent),
+            warning: srgba_to_hsla(seeds.warning),
+            danger: srgba_to_hsla(seeds.danger),
+        }
+    }
+
     /// Dark slate theme with a blue accent.
     pub fn dark() -> Self {
-        Self {
-            backdrop: rgb(0x0008_0c13).into(),
-            elevated: rgb(0x0021_2c3d).into(),
-            surface: rgb(0x0012_1722).into(),
-            chrome: rgb(0x001a_2230).into(),
-            selected: rgb(0x0026_3449).into(),
-            hover: rgb(0x0030_3f54).into(),
-            text: rgb(0x00e6_edf8).into(),
-            muted: rgb(0x009a_acc4).into(),
-            border: rgb(0x0036_465e).into(),
-            accent: rgb(0x0080_c6ff).into(),
-            on_accent: rgb(0x000c_2442).into(),
-            warning: rgb(0x00f2_be73).into(),
-            danger: rgb(0x00ff_9aa2).into(),
-        }
+        Self::from_seeds(PaletteSeeds::dark())
     }
 
     /// Light slate theme with a blue accent.
     pub fn light() -> Self {
-        Self {
-            backdrop: rgb(0x00cf_daea).into(),
-            elevated: rgb(0x00ff_ffff).into(),
-            surface: rgb(0x00f8_faff).into(),
-            chrome: rgb(0x00ea_f0f8).into(),
-            selected: rgb(0x00d8_e7f9).into(),
-            hover: rgb(0x00c9_dbf1).into(),
-            text: rgb(0x0018_2741).into(),
-            muted: rgb(0x004e_617c).into(),
-            border: rgb(0x00b5_c4d9).into(),
-            accent: rgb(0x0020_5bad).into(),
-            on_accent: rgb(0x00f8_faff).into(),
-            warning: rgb(0x0094_5b12).into(),
-            danger: rgb(0x00b2_3145).into(),
-        }
+        Self::from_seeds(PaletteSeeds::light())
     }
 
     /// Whether the surface uses a dark background.
     pub fn is_dark(self) -> bool {
-        self.surface.l < 0.5
+        is_dark_hsla(self.surface.l)
     }
 }
 
@@ -103,6 +101,7 @@ pub use metrics::*;
 
 #[cfg(feature = "serde")]
 mod color {
+    use dockspace_chrome::color::parse_css_hex;
     use gpui::Hsla;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -110,14 +109,18 @@ mod color {
     #[serde(untagged)]
     enum Color {
         Channels([f32; 4]),
+        Hex(String),
         Css(Hsla),
     }
 
     impl Color {
-        fn resolve(self) -> Hsla {
+        fn resolve<E: serde::de::Error>(self) -> Result<Hsla, E> {
             match self {
-                Self::Channels([h, s, l, a]) => Hsla { h, s, l, a },
-                Self::Css(value) => value,
+                Self::Channels([h, s, l, a]) => Ok(Hsla { h, s, l, a }),
+                Self::Hex(raw) => parse_css_hex(&raw)
+                    .map(super::srgba_to_hsla)
+                    .map_err(E::custom),
+                Self::Css(value) => Ok(value),
             }
         }
     }
@@ -130,7 +133,7 @@ mod color {
         channels(*value).serialize(serializer)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hsla, D::Error> {
-        Color::deserialize(deserializer).map(Color::resolve)
+        Color::deserialize(deserializer)?.resolve()
     }
     #[allow(
         clippy::ref_option,
@@ -145,7 +148,9 @@ mod color {
     pub fn deserialize_option<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Hsla>, D::Error> {
-        Option::<Color>::deserialize(deserializer).map(|value| value.map(Color::resolve))
+        Option::<Color>::deserialize(deserializer)?
+            .map(Color::resolve)
+            .transpose()
     }
 }
 
@@ -555,7 +560,7 @@ impl DockTheme {
     }
     /// Whether pane backgrounds are dark.
     pub fn is_dark(&self) -> bool {
-        self.surfaces.pane.l < 0.5
+        is_dark_hsla(self.surfaces.pane.l)
     }
     /// Edits the final semantic tokens.
     #[must_use]
@@ -627,6 +632,10 @@ macro_rules! labels {
 }
 
 labels! {
+    /// Pin this tab to the leading edge of its tab bar.
+    pin_tab: "Pin Tab",
+    /// Unpin this pinned tab.
+    unpin_tab: "Unpin Tab",
     /// Close one panel, frame, or surface.
     close: "Close",
     /// Close the other members of a tab container.

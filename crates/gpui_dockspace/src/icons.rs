@@ -12,6 +12,8 @@ const MARK_STROKE: f32 = 1.5;
 pub enum DockIcon {
     /// Close a tab or window.
     Close,
+    /// Pin or unpin a tab at the leading edge of its tab bar.
+    Pin,
     /// Expand a pane to fill its container.
     Maximize,
     /// Restore an expanded pane to its previous size.
@@ -119,6 +121,13 @@ impl DockIcon {
             Self::Close => icon.stroke(MARK_STROKE, |path| {
                 polyline(path, &[(4.5, 4.5), (11.5, 11.5)]);
                 polyline(path, &[(11.5, 4.5), (4.5, 11.5)]);
+            }),
+            Self::Pin => icon.stroke(FRAME_STROKE, |path| {
+                polyline(path, &[(9.5, 2.5), (13.5, 6.5)]);
+                polyline(path, &[(10.5, 3.5), (6.25, 7.75)]);
+                polyline(path, &[(12.5, 5.5), (8.25, 9.75)]);
+                polyline(path, &[(5.0, 6.5), (9.5, 11.0)]);
+                polyline(path, &[(7.25, 8.75), (3.0, 13.0)]);
             }),
             Self::Maximize => icon.stroke(FRAME_STROKE, |path| zoom_corners(path, 2.5, 6.5)),
             Self::Minimize => icon.stroke(FRAME_STROKE, |path| zoom_corners(path, 6.5, 2.5)),
@@ -436,6 +445,7 @@ mod tests {
             (DockIcon::GuideOuterRight, 1),
             (DockIcon::GuideOuterTop, 1),
             (DockIcon::GuideOuterBottom, 1),
+            (DockIcon::Pin, 1),
         ] {
             let mut path_count = 0;
             icon.draw(viewport, |path| {

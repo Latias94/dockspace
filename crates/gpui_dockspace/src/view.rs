@@ -226,7 +226,9 @@ impl Render for ProvisionalDragView {
         let item = ghost.mount.borrow().omit_source();
         let direction = ghost.direction;
         let panel = item
-            .filter(|&item| ghost.visible && !ws.windows.panel_is_mounted(item))
+            .filter(|&item| {
+                ghost.coordinator.is_effectively_visible() && !ws.windows.panel_is_mounted(item)
+            })
             .and_then(|item| ws.panel(item));
         let body = panel
             .and_then(|panel| {

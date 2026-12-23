@@ -1,43 +1,14 @@
 use super::DockStyle;
 use dockspace::LogicalRect;
-use dockspace_chrome::{TabStripConfig, concentric_inner_radius};
+use dockspace_chrome::{
+    TabStripConfig, concentric_inner_radius, sanitize_bounded_f32,
+    sanitize_non_negative_or_default_f32,
+};
 use gpui::FontWeight;
 
-/// Edge for the selected tab marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabIndicatorPlacement {
-    /// Hide the marker.
-    None,
-    /// Top.
-    Top,
-    /// Bottom.
-    Bottom,
-}
-
-/// Horizontal extent of the marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabIndicatorScope {
-    /// Active Tab.
-    ActiveTab,
-    /// Tab Bar.
-    TabBar,
-}
-
-/// Outline of a tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabShape {
-    /// Flat.
-    Flat,
-    /// Top Rounded.
-    TopRounded,
-    /// Pill.
-    Pill,
-}
-
-pub use dockspace_chrome::TabStripConfigPatch;
+pub use dockspace_chrome::{
+    TabIndicatorPlacement, TabIndicatorScope, TabShape, TabStripConfigPatch,
+};
 
 macro_rules! metrics {
     ($($field:ident: $ty:ty = $default:expr,)*) => {
@@ -130,116 +101,91 @@ impl DockChromeMetrics {
 pub(crate) struct ResolvedMetrics;
 impl ResolvedMetrics {
     pub(crate) fn resolve(mut style: DockStyle) -> DockStyle {
-        fn bounded(value: f32, fallback: f32, maximum: f32) -> f32 {
-            if value.is_finite() {
-                value.clamp(0.0, maximum)
-            } else {
-                fallback
-            }
-        }
-        fn non_negative_or_default(value: f32, fallback: f32, maximum: f32) -> f32 {
-            if value.is_finite() && value >= 0.0 {
-                value.min(maximum)
-            } else {
-                fallback
-            }
-        }
         let metrics = &mut style.metrics;
         let defaults = DockChromeMetrics::default();
-        metrics.tab_bar_height =
-            non_negative_or_default(metrics.tab_bar_height, defaults.tab_bar_height, 96.0);
-        metrics.floating_title_height = non_negative_or_default(
+        metrics.tab_bar_height = sanitize_non_negative_or_default_f32(
+            metrics.tab_bar_height,
+            defaults.tab_bar_height,
+            96.0,
+        );
+        metrics.floating_title_height = sanitize_non_negative_or_default_f32(
             metrics.floating_title_height,
             defaults.floating_title_height,
             96.0,
         );
-        metrics.tab_indicator_thickness = bounded(
+        metrics.tab_indicator_thickness = sanitize_bounded_f32(
             metrics.tab_indicator_thickness,
             defaults.tab_indicator_thickness,
+            0.0,
             32.0,
         );
-        metrics.tab_indicator_inset_x = bounded(
+        metrics.tab_indicator_inset_x = sanitize_bounded_f32(
             metrics.tab_indicator_inset_x,
             defaults.tab_indicator_inset_x,
+            0.0,
             512.0,
         );
-        metrics.tab_radius = bounded(metrics.tab_radius, defaults.tab_radius, 64.0);
-        metrics.tab_divider_inset_y = bounded(
+        metrics.tab_radius =
+            sanitize_bounded_f32(metrics.tab_radius, defaults.tab_radius, 0.0, 64.0);
+        metrics.tab_divider_inset_y = sanitize_bounded_f32(
             metrics.tab_divider_inset_y,
             defaults.tab_divider_inset_y,
+            0.0,
             512.0,
         );
         metrics.tab_font_size =
-            bounded(metrics.tab_font_size, defaults.tab_font_size, 128.0).max(1.0);
-        metrics.container_radius =
-            bounded(metrics.container_radius, defaults.container_radius, 64.0);
-        metrics.card_radius = bounded(metrics.card_radius, defaults.card_radius, 64.0);
-        metrics.island_radius = bounded(metrics.island_radius, defaults.island_radius, 64.0);
-        metrics.floating_radius = bounded(metrics.floating_radius, defaults.floating_radius, 64.0);
-        metrics.popup_radius = bounded(metrics.popup_radius, defaults.popup_radius, 64.0);
-        metrics.guide_radius = bounded(metrics.guide_radius, defaults.guide_radius, 64.0);
-        metrics.focus_border_width = bounded(
+            sanitize_bounded_f32(metrics.tab_font_size, defaults.tab_font_size, 1.0, 128.0);
+        metrics.container_radius = sanitize_bounded_f32(
+            metrics.container_radius,
+            defaults.container_radius,
+            0.0,
+            64.0,
+        );
+        metrics.card_radius =
+            sanitize_bounded_f32(metrics.card_radius, defaults.card_radius, 0.0, 64.0);
+        metrics.island_radius =
+            sanitize_bounded_f32(metrics.island_radius, defaults.island_radius, 0.0, 64.0);
+        metrics.floating_radius =
+            sanitize_bounded_f32(metrics.floating_radius, defaults.floating_radius, 0.0, 64.0);
+        metrics.popup_radius =
+            sanitize_bounded_f32(metrics.popup_radius, defaults.popup_radius, 0.0, 64.0);
+        metrics.guide_radius =
+            sanitize_bounded_f32(metrics.guide_radius, defaults.guide_radius, 0.0, 64.0);
+        metrics.focus_border_width = sanitize_bounded_f32(
             metrics.focus_border_width,
             defaults.focus_border_width,
+            0.0,
             32.0,
         );
-        metrics.splitter_pill_thickness = bounded(
+        metrics.splitter_pill_thickness = sanitize_bounded_f32(
             metrics.splitter_pill_thickness,
             defaults.splitter_pill_thickness,
+            0.0,
             32.0,
         );
-        metrics.splitter_pill_hover_length = bounded(
+        metrics.splitter_pill_hover_length = sanitize_bounded_f32(
             metrics.splitter_pill_hover_length,
             defaults.splitter_pill_hover_length,
+            0.0,
             512.0,
         );
-        metrics.splitter_pill_active_length = bounded(
+        metrics.splitter_pill_active_length = sanitize_bounded_f32(
             metrics.splitter_pill_active_length,
             defaults.splitter_pill_active_length,
+            0.0,
             512.0,
         );
         for weight in [
             &mut metrics.active_tab_font_weight,
             &mut metrics.inactive_tab_font_weight,
         ] {
-            weight.0 = bounded(weight.0, FontWeight::NORMAL.0, 900.0).max(100.0);
+            weight.0 = sanitize_bounded_f32(weight.0, FontWeight::NORMAL.0, 100.0, 900.0);
         }
-        let strip = &mut metrics.tab_strip;
-        for (value, fallback) in [
-            (&mut strip.min_tab_width, defaults.tab_strip.min_tab_width),
-            (&mut strip.max_tab_width, defaults.tab_strip.max_tab_width),
-            (
-                &mut strip.tab_horizontal_padding,
-                defaults.tab_strip.tab_horizontal_padding,
-            ),
-            (
-                &mut strip.close_button_extent,
-                defaults.tab_strip.close_button_extent,
-            ),
-            (
-                &mut strip.overflow_button_extent,
-                defaults.tab_strip.overflow_button_extent,
-            ),
-            (&mut strip.spacing, defaults.tab_strip.spacing),
-            (&mut strip.action_spacing, defaults.tab_strip.action_spacing),
-            (
-                &mut strip.leading_slot_spacing,
-                defaults.tab_strip.leading_slot_spacing,
-            ),
-            (
-                &mut strip.status_slot_spacing,
-                defaults.tab_strip.status_slot_spacing,
-            ),
-        ] {
-            *value = if value.is_finite() {
-                value.clamp(0.0, 4096.0)
-            } else {
-                fallback
-            };
-        }
-        strip.min_tab_width = strip.min_tab_width.max(1.0);
-        strip.max_tab_width = strip.max_tab_width.max(strip.min_tab_width);
-        style.theme.tabs.dragging_opacity = bounded(style.theme.tabs.dragging_opacity, 0.45, 1.0);
+        metrics.tab_strip = metrics
+            .tab_strip
+            .sanitized(defaults.tab_strip, 4096.0, 4096.0, 1.0);
+        style.theme.tabs.dragging_opacity =
+            sanitize_bounded_f32(style.theme.tabs.dragging_opacity, 0.45, 0.0, 1.0);
         style
     }
 

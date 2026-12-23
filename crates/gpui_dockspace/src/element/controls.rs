@@ -129,6 +129,10 @@ impl Painter<'_> {
                 self.frame.controls.push(LayerHit { bounds, owner });
                 if slot.id == DIRTY_STATUS {
                     self.draw(dirty_dot(&self.style), slot.bounds, bounds);
+                } else if let SurfaceHitOwner::Floating(floating_id) = owner {
+                    self.frame
+                        .chrome
+                        .register_floating_action(floating_id, *slot);
                 }
             }
         }

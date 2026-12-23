@@ -4,7 +4,10 @@ use dockspace_host::{
         ExistingWindowSlot, HostSession, ReconcilePlan, RetireReason, SessionStamp, ShutdownMode,
         SurfaceInstance, WindowSlotState, retain_focus_effects,
     },
-    windows::{PlacementSync, PreviewMount},
+    windows::{
+        PlacementSync, PreviewMount, ProvisionalCoordinator, ProvisionalTarget,
+        ProvisionalTransition,
+    },
 };
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -114,9 +117,8 @@ impl WindowSession {
 
 pub(crate) struct Ghost {
     pub(crate) mount: std::cell::RefCell<PreviewMount>,
-    pub(crate) visible: bool,
+    pub(crate) coordinator: ProvisionalCoordinator,
     pub(crate) direction: dockspace::LayoutDirection,
-    passthrough: bool,
     #[cfg(feature = "native-multiview")]
     applied: dockspace_os::ProvisionalWindowState,
 }
@@ -548,7 +550,13 @@ impl DockWorkspace {
             return false;
         }
         #[cfg(feature = "native-multiview")]
-        if slot.ghost.is_none() {
+        if let Some(ghost) = &mut slot.ghost {
+            let native = HasWindowHandle::window_handle(window)
+                .ok()
+                .and_then(dockspace_os::NativeWindowKey::from_handle)
+                .is_some();
+            ghost.coordinator.set_native_managed(native);
+        } else {
             sync_dark_titlebar(window, self.style.theme.is_dark());
         }
         if slot.handle.is_some() {

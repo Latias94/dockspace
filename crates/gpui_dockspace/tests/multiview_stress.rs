@@ -965,7 +965,7 @@ fn compare_split_pop_out_pane_shortcuts_split_and_dock_back(cx: &mut TestAppCont
     assert_eq!(work.surface(PINNED), main);
     assert!(work.requests.borrow().is_empty());
 
-    work.menu(secondary, key, "down enter");
+    work.menu(secondary, key, "down down enter");
     let split_frame = work.frame(secondary);
     assert_ne!(
         split_frame
@@ -1005,7 +1005,7 @@ fn compare_split_docks_back_into_empty_central(cx: &mut TestAppContext) {
         LayoutDirection::Rtl,
     );
     let key = compare_key(&work.frame(main));
-    work.menu(main, key, "down down down enter");
+    work.menu(main, key, "down down down down enter");
     let secondary = work.surface(BASELINE);
     assert_ne!(
         secondary, main,
@@ -1354,7 +1354,7 @@ fn zoomed_group_can_split_pop_out_and_close_to_empty_by_keyboard_and_middle_clic
         work.frame(main).zoomed,
         Some(ZoomTarget::Node(work.node(B)))
     );
-    work.menu(main, B, "down enter");
+    work.menu(main, B, "down down enter");
     assert_ne!(work.node(B), work.node(C));
     let frame = work.frame(main);
     if frame.zoomed.is_some() {

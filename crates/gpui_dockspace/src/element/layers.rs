@@ -313,6 +313,13 @@ impl Painter<'_> {
         let Ok(rect) = LogicalRect::new(x, y, size, size) else {
             return;
         };
+        self.frame.chrome.register_edge_dock_action(
+            dock.root,
+            dockspace_chrome::SolvedHeaderAction {
+                id: HeaderActionId::Pin,
+                bounds: rect,
+            },
+        );
         self.hitbox(rect, HitboxBehavior::BlockMouse);
         let button = self.button(
             format!("drawer-mode-{:?}", dock.side).into(),

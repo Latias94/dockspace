@@ -33,3 +33,23 @@ fn missing_monitors_preserve_the_gpui_fallback_for_a_disconnected_display(
         assert_eq!(native_target(saved, logical, &[]).unwrap(), None);
     }
 }
+
+#[test]
+fn seam_edge_center_selects_next_monitor_matching_resolve() {
+    let left_bounds = PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap();
+    let right_bounds = PhysicalRect::new(1920.0, 0.0, 1920.0, 1080.0).unwrap();
+    let monitors = [
+        MonitorWorkArea::physical(left_bounds, left_bounds, ScaleFactor::ONE, true),
+        MonitorWorkArea::physical(
+            right_bounds,
+            right_bounds,
+            ScaleFactor::new(2.0).unwrap(),
+            false,
+        ),
+    ];
+    // Center lands exactly on x = 1920.0 (the seam between primary and secondary).
+    let seam_rect = PhysicalRect::new(1520.0, 100.0, 800.0, 600.0).unwrap();
+    let (index, selected) = MonitorWorkArea::select_for_rect(&monitors, seam_rect).unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(selected.scale_factor.get(), 2.0);
+}

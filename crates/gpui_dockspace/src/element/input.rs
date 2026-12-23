@@ -11,10 +11,16 @@ impl DockspaceElement {
         let stamp = self.stamp;
         window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
             let key = &event.keystroke;
+            let region_shortcut = key.key.as_str() == "f6"
+                && !key.modifiers.control
+                && !key.modifiers.platform
+                && !key.modifiers.alt
+                && !key.modifiers.function;
+            let dock_shortcut = matches!(key.key.as_str(), "w" | "tab")
+                && (key.modifiers.control || key.modifiers.platform);
             if phase != DispatchPhase::Bubble
                 || !session.matches(ws.read(cx), window)
-                || !matches!(key.key.as_str(), "w" | "tab")
-                || !(key.modifiers.control || key.modifiers.platform)
+                || !(dock_shortcut || region_shortcut)
             {
                 return;
             }
