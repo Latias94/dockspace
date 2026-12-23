@@ -12,9 +12,10 @@ use dockspace::{
     SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
 };
 use dockspace_chrome::{
-    ContentSlotSpec, PopupMenuConfig, PopupMenuHit, PopupMenuRequest, PopupRowMeasurement,
-    solve_content_slots,
+    ContentSlotSpec, PopupMenuConfig, PopupMenuHit, PopupMenuRequest, PopupNavigation,
+    PopupRowMeasurement, solve_content_slots,
 };
+use dockspace_host::actions::{DockAction, TabCloseCandidates};
 use egui::{
     Align2, Context, CornerRadius, CursorIcon, FontId, Id, Key, LayerId, Modifiers, Order, Pos2,
     Rect, Role, Sense, StrokeKind, Ui, Vec2, WidgetInfo,
@@ -26,10 +27,8 @@ pub(super) struct OverflowMenuState {
     pub(super) surface: SurfaceId,
     pub(super) tabs_node: NodeId,
     pub(super) anchor: LogicalRect,
-    scroll_offset: f64,
-    highlighted: Option<TabKey>,
+    nav: PopupNavigation<TabKey>,
     previous_focus: Option<Id>,
-    just_opened: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -40,9 +39,14 @@ pub(super) struct TabContextMenuState {
     pub(super) floating_root: Option<FloatingId>,
     pos: Pos2,
     pivot: Align2,
-    highlighted: Option<PanelAction>,
+    nav: PopupNavigation<PanelAction>,
     previous_focus: Option<Id>,
-    just_opened: bool,
+}
+
+fn open_navigation<T>() -> PopupNavigation<T> {
+    let mut nav = PopupNavigation::default();
+    nav.open(None);
+    nav
 }
 
 impl TabContextMenuState {
@@ -60,9 +64,8 @@ impl TabContextMenuState {
             floating_root: None,
             pos,
             pivot,
-            highlighted: None,
+            nav: open_navigation(),
             previous_focus: None,
-            just_opened: true,
         }
     }
 }
@@ -169,9 +172,10 @@ impl EguiDockWorkspace {
                     }
                 })
         };
-        let mut menu = solve_menu(state.scroll_offset);
+        let just_opened = state.nav.take_just_opened();
+        let mut menu = solve_menu(state.nav.scroll_offset());
         let bounds = to_egui_rect(menu.bounds, avail);
-        if (!state.just_opened && any_pointer_press(ctx).is_some_and(|pos| !bounds.contains(pos)))
+        if (!just_opened && any_pointer_press(ctx).is_some_and(|pos| !bounds.contains(pos)))
             || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.dismiss_overflow_menu(ctx);
@@ -192,7 +196,7 @@ impl EguiDockWorkspace {
                 0.0
             }
         });
-        let navigation = if state.just_opened {
+        let navigation = if just_opened {
             None
         } else {
             menu_navigation(ctx)
@@ -200,7 +204,7 @@ impl EguiDockWorkspace {
         let current = menu
             .rows
             .iter()
-            .position(|row| Some(row.key) == state.highlighted)
+            .position(|row| Some(row.key) == state.nav.highlighted().copied())
             .or_else(|| menu.rows.iter().position(|row| row.selected));
         let mut clicked_row = None;
         let mut offset = menu.scroll_offset - f64::from(wheel_y);
@@ -217,20 +221,20 @@ impl EguiDockWorkspace {
                     clicked_row = Some(menu.rows[current.unwrap_or(0)].key);
                     None
                 }
-                _ if state.just_opened => current,
+                _ if just_opened => current,
                 _ => None,
             };
             if let Some(index) = next {
                 let row = &menu.rows[index];
-                if !state.just_opened || navigation.is_some() {
-                    state.highlighted = Some(row.key);
+                if !just_opened || navigation.is_some() {
+                    state.nav.highlight(Some(row.key));
                 }
                 offset = menu.ensure_row_visible(row.key);
             }
         }
-        state.scroll_offset = offset.clamp(0.0, menu.max_scroll_offset);
-        if (state.scroll_offset - menu.scroll_offset).abs() > 0.01 {
-            menu = solve_menu(state.scroll_offset);
+        state.nav.scroll_to(offset, menu.max_scroll_offset);
+        if (state.nav.scroll_offset() - menu.scroll_offset).abs() > 0.01 {
+            menu = solve_menu(state.nav.scroll_offset());
         }
         self.last_overflow_menu_rect = Some((surface, bounds));
         let mut clicked_close = None;
@@ -242,7 +246,7 @@ impl EguiDockWorkspace {
             .show(ui.ctx(), |popup_ui| {
                 popup_ui.set_clip_rect(bounds.intersect(ui.clip_rect()));
                 let _ = popup_ui.allocate_exact_size(bounds.size(), Sense::hover());
-                capture_menu_focus(popup_ui, layer, state.just_opened);
+                capture_menu_focus(popup_ui, layer, just_opened);
                 popup_ui.painter().rect(
                     bounds,
                     style.metrics.popup_radius,
@@ -278,7 +282,8 @@ impl EguiDockWorkspace {
                         Some(PopupMenuHit::RowBody(k) | PopupMenuHit::RowClose(k)) if k == row.key
                     ) && popup_ui.rect_contains_pointer(visible);
                     let row_painter = popup_ui.painter_at(visible);
-                    let highlight = row_hovered || state.highlighted == Some(row.key);
+                    let highlight =
+                        row_hovered || state.nav.highlighted().copied() == Some(row.key);
                     if (highlight || row.selected) && rect.width() > 4.0 {
                         let fill = if highlight {
                             style.theme.popups.item_hover_bg
@@ -342,9 +347,9 @@ impl EguiDockWorkspace {
                     }
                 }
             });
-        state.just_opened = false;
+
         if let Some(key) = clicked_close {
-            let _ = self.request_close(key.close_scope(), viewer);
+            let _ = self.request_interactive_close(key.close_scope(), viewer);
             self.overflow_menu = Some(state);
             ctx.request_repaint();
         } else if let Some(key) = clicked_row {
@@ -375,7 +380,8 @@ impl EguiDockWorkspace {
             return;
         };
         let ctx = ui.ctx();
-        if (!menu.just_opened
+        let just_opened = menu.nav.take_just_opened();
+        if (!just_opened
             && self.last_context_menu_rect.is_some_and(|(_, rect)| {
                 any_pointer_press(ctx).is_some_and(|pos| !rect.contains(pos))
             }))
@@ -413,8 +419,8 @@ impl EguiDockWorkspace {
         let can_split = tabs.is_some()
             && self
                 .dockspace
-                .can_split_tab(menu.tabs_node, menu.key)
-                .is_ok();
+                .tab_capabilities(menu.tabs_node, menu.key)
+                .is_some_and(|caps| caps.can_split);
         let zoom = if let Some(tabs) = tabs {
             self.zoom_action(surface, tabs, Some(menu.key), viewer)
         } else if frame.is_some() {
@@ -455,8 +461,15 @@ impl EguiDockWorkspace {
                 .then_some(PanelAction::PopOut),
             floating
                 .map_or_else(
-                    || is_pop_out_surface && self.dockspace.can_dock_back(surface).is_ok(),
-                    |id| self.dockspace.can_drag(DragSource::Floating(id)).is_ok(),
+                    || {
+                        is_pop_out_surface
+                            && DockAction::DockPopOutBack(surface)
+                                .eligible(&self.dockspace, Some(solved))
+                    },
+                    |id| {
+                        DockAction::DockFloatingBack(surface, id)
+                            .eligible(&self.dockspace, Some(solved))
+                    },
                 )
                 .then_some(PanelAction::DockBack(floating)),
         ];
@@ -495,31 +508,23 @@ impl EguiDockWorkspace {
             .flat_map(|group| group.iter().flatten())
             .copied()
             .collect();
-        let current = actions
-            .iter()
-            .position(|action| Some(*action) == menu.highlighted);
-        let navigation = (!menu.just_opened).then(|| menu_navigation(ctx)).flatten();
+        let navigation = (!just_opened).then(|| menu_navigation(ctx)).flatten();
+        if menu
+            .nav
+            .highlighted()
+            .is_some_and(|action| !actions.contains(action))
+        {
+            menu.nav.highlight(None);
+        }
         let mut command = None;
-        let mut scroll_to_highlight = false;
-        if !actions.is_empty() {
-            let last = actions.len() - 1;
-            match navigation {
-                Some(Key::ArrowDown) => {
-                    menu.highlighted =
-                        Some(actions[current.map_or(0, |index| (index + 1) % actions.len())]);
-                    scroll_to_highlight = true;
-                }
-                Some(Key::ArrowUp) => {
-                    menu.highlighted = Some(
-                        actions[current
-                            .map_or(last, |index| if index == 0 { last } else { index - 1 })],
-                    );
-                    scroll_to_highlight = true;
-                }
-                Some(Key::Enter) => command = Some(actions[current.unwrap_or(0)]),
-                _ if current.is_none() => menu.highlighted = None,
-                _ => {}
+        let scroll_to_highlight = matches!(navigation, Some(Key::ArrowDown | Key::ArrowUp));
+        match navigation {
+            Some(Key::ArrowDown) => menu.nav.move_next(&actions),
+            Some(Key::ArrowUp) => menu.nav.move_previous(&actions),
+            Some(Key::Enter) => {
+                command = menu.nav.highlighted().or_else(|| actions.first()).copied();
             }
+            _ => {}
         }
         let layer = self.popup_layer(surface, "context_menu");
         let row_id = self.widget_id(("menu_row", menu.tabs_node, menu.key));
@@ -532,7 +537,7 @@ impl EguiDockWorkspace {
             .pivot(menu.pivot)
             .fixed_pos(menu.pos)
             .show(ctx, |ui| {
-                capture_menu_focus(ui, layer, menu.just_opened);
+                capture_menu_focus(ui, layer, just_opened);
                 let mut frame =
                     egui::Frame::popup(ui.style()).corner_radius(style.metrics.popup_radius);
                 if !style.metrics.shadows_enabled {
@@ -564,7 +569,7 @@ impl EguiDockWorkspace {
                                     }
                                     first = false;
                                     for &action in group.iter().flatten() {
-                                        let highlighted = menu.highlighted == Some(action);
+                                        let highlighted = menu.nav.highlighted() == Some(&action);
                                         let response = panel_menu_row(
                                             ui,
                                             row_id.with(action),
@@ -638,18 +643,18 @@ impl EguiDockWorkspace {
                     let _ = self.dockspace.toggle_edge_dock(surface, side);
                 }
                 PanelAction::Close => {
-                    let _ = self.request_close(scope, viewer);
+                    let _ = self.request_interactive_close(scope, viewer);
                 }
                 PanelAction::CloseTabs(batch) => {
                     for key in self.batch_close_keys(&menu, batch, viewer) {
-                        let _ = self.request_close(key.close_scope(), viewer);
+                        let _ = self.request_interactive_close(key.close_scope(), viewer);
                     }
                 }
             }
             self.drain_core_outputs();
         } else {
             self.last_context_menu_rect = Some((surface, area_resp.response.rect));
-            menu.just_opened = false;
+
             self.context_menu = Some(menu);
         }
     }
@@ -723,10 +728,8 @@ impl EguiDockWorkspace {
                 surface,
                 tabs_node,
                 anchor,
-                scroll_offset: 0.0,
-                highlighted: None,
+                nav: open_navigation(),
                 previous_focus: ctx.memory(egui::Memory::focused),
-                just_opened: true,
             });
             ctx.request_repaint();
         }
@@ -773,15 +776,13 @@ impl EguiDockWorkspace {
         batch: CloseTabs,
         viewer: &impl PaneViewer,
     ) -> Vec<TabKey> {
-        let Some(members) = self.dockspace.tabs_members(menu.tabs_node) else {
-            return Vec::new();
-        };
         let selection = match batch {
             CloseTabs::Others => dockspace::TabSelection::Others(menu.key),
             CloseTabs::Right => dockspace::TabSelection::RightOf(menu.key),
             CloseTabs::All => dockspace::TabSelection::All,
         };
-        dockspace::select_tab_keys(&members, selection, self.direction)
+        TabCloseCandidates::capture(&self.dockspace, menu.tabs_node, selection, self.direction)
+            .keys
             .into_iter()
             .filter(|key| self.can_close_scope(key.close_scope(), viewer))
             .collect()

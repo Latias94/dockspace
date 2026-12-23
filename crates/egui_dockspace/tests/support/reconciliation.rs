@@ -785,3 +785,43 @@ fn cross_viewport_release_requires_the_measured_gap_on_the_confirming_pass() {
         }
     }
 }
+
+#[test]
+fn reinstalling_the_same_controller_releases_its_unfinished_shutdown_batch() {
+    let (mut ws, viewer, token) = pending_primary_close_with_immediate_main(A, B);
+    let temporary = core(ws.dockspace().to_layout());
+    let original = std::mem::replace(ws.dockspace_mut(), temporary);
+    ws.replace_dockspace(original).unwrap();
+    assert_eq!(ws.pending_close_plans(), []);
+    assert_eq!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
+    assert!(ws.dockspace().is_item_open(A) && ws.dockspace().is_item_open(B));
+}
+
+#[test]
+fn shutdown_targets_delivered_windows_even_with_a_queued_replacement() {
+    let mut ws = EguiDockWorkspace::new(windows(OLD, None, None), DockPolicy::default()).unwrap();
+    ws.drain_host_effects();
+    let actual = ViewportId::from_hash_of("retiring third window");
+    mount(&mut ws, OLD, actual);
+    ws.replace_dockspace(core(windows(NEW, None, None)))
+        .unwrap();
+    let queued = ws.viewport_id(NEW);
+    let output = Context::default().run_logic(&RawInput::default(), |ctx| {
+        ws.on_primary_viewport_closing(ctx);
+    });
+    assert!(output.viewport_commands[&actual].contains(&ViewportCommand::Close));
+    assert!(!output.viewport_commands.contains_key(&queued));
+    assert_eq!(
+        ws.drain_host_effects(),
+        [DockEffect::CloseSurface { surface: OLD }]
+    );
+    ws.replace_dockspace(core(windows(OLD, None, None)))
+        .unwrap();
+    assert_eq!(
+        ws.drain_host_effects(),
+        [DockEffect::CloseSurface { surface: CHILD }]
+    );
+}

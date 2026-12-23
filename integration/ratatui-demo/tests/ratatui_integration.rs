@@ -1,4 +1,4 @@
-//! Headless visual & mouse-driven integration tests for `dockspace-ratatui-demo` v0.4.0.
+//! Headless visual & mouse-driven integration tests for `dockspace-ratatui-demo`.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -1368,4 +1368,66 @@ fn island_drawer_blocks_clicks_over_main_splitter() {
         !app.dockspace().is_resizing(),
         "empty island content must block clicks from reaching the main splitter underneath"
     );
+}
+
+#[test]
+fn popup_keyboard_reveals_rows_and_outside_click_does_not_activate_the_strip() {
+    let ids: Vec<_> = (1..=18).map(|i| ItemId::try_new(i).unwrap()).collect();
+    let mut app = RatatuiDockApp::from_layout(
+        DockLayout::single(DockNode::central_tabs(ids.iter().copied())),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(34, 16)).unwrap();
+    render(&mut terminal, &mut app);
+    let node = app.dockspace().item_location(ids[0]).unwrap().node;
+    let button = app.last_strips()[&node].overflow_menu.unwrap().center();
+    let second = tab_point(&app, ids[1]);
+    click(&mut app, button);
+    render(&mut terminal, &mut app);
+    click(&mut app, second);
+    assert!(app.overflow_popup().is_none());
+    assert!(app.dockspace().item_location(ids[0]).unwrap().active);
+    click(&mut app, button);
+    app.handle_event(key(KeyCode::End)).unwrap();
+    render(&mut terminal, &mut app);
+    assert!(app.overflow_popup().unwrap().1.scroll_offset > 0.0);
+    app.handle_event(key(KeyCode::Up)).unwrap();
+    app.handle_event(key(KeyCode::Enter)).unwrap();
+    assert!(app.overflow_popup().is_none());
+    assert!(app.dockspace().item_location(ids[16]).unwrap().active);
+}
+
+#[test]
+fn reset_invalidates_a_mouse_capture_even_when_node_and_item_ids_repeat() {
+    let mut app = RatatuiDockApp::demo().unwrap();
+    let area = Rect::new(0, 0, 100, 30);
+    app.solve(area).unwrap();
+    let start = tab_point(&app, ItemId::const_new::<1>());
+    send(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+    let layout = app.dockspace().to_layout();
+    app.dockspace_mut().reset_layout(layout).unwrap();
+    app.solve(area).unwrap();
+    send(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        offset(start, 2.0, 0.0),
+    );
+    assert!(!app.dockspace().has_active_gesture());
+}
+
+#[test]
+fn arrow_keys_adjust_only_the_selected_splitter_axis() {
+    let mut app = RatatuiDockApp::demo().unwrap();
+    let area = Rect::new(0, 0, 100, 29);
+    let split = app.solve(area).unwrap().main.unwrap().splitters[0];
+    click(&mut app, split.hit_bounds.center());
+    app.handle_event(key(KeyCode::Up)).unwrap();
+    assert_eq!(
+        app.solve(area).unwrap().main.unwrap().splitters[0].draw_bounds,
+        split.draw_bounds
+    );
+    app.handle_event(key(KeyCode::Right)).unwrap();
+    let after = app.solve(area).unwrap().main.unwrap().splitters[0];
+    assert!((after.draw_bounds.x() - split.draw_bounds.x() - CELL_WIDTH).abs() < 1e-6);
 }

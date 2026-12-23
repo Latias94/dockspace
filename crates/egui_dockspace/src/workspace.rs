@@ -17,9 +17,9 @@ use self::gestures::{CrossViewportDrop, DesktopDragSampler, Gesture};
 use self::menus::{OverflowMenuState, TabContextMenuState};
 use self::render_tree::DividerHover;
 use self::surface::{SurfaceMount, ViewportPass};
-use self::tab_bar::{TabClick, TabClickTarget, TabPress};
+use self::tab_bar::{TabClickTarget, TabPress};
 use self::viewports::{
-    HostedPopOut, PendingPopOutPlacement, ProvisionalViewportState, embedded_window_layer,
+    HostedPopOut, PopOutPlacement, ProvisionalViewportState, embedded_window_layer,
 };
 use crate::multiview::{
     InitialPopOutPlacement, PopOutCloseBehavior, invalidate_monitor_cache, surface_viewport_id_for,
@@ -31,17 +31,31 @@ use crate::style::{EguiDockStyle, ResolvedMetrics};
 use dockspace::{
     DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy, Dockspace, ItemId,
     LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId, SurfaceId, SurfaceKind, SurfaceLayout,
-    TabKey, WorkspaceInstanceId,
+    TabKey,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
 #[cfg(feature = "motion")]
 use dockspace::{MotionPreference, MotionSettings};
 use dockspace_chrome::SolvedTabStrip;
+use dockspace_host::{
+    close::CloseCoordinator,
+    press::{MiddleClickTrigger, PressContext, PressPolicy, PressTracker, SlopMetric},
+    session::{CoreBinding, HostSession, ShutdownMode},
+};
 use egui::{Context, Id, LayerId, Rect, Ui, ViewportCommand, ViewportId};
 use std::collections::BTreeMap;
 use std::hash::Hash;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+fn press_tracker<T: Clone + PartialEq>() -> PressTracker<T> {
+    PressTracker::new(PressPolicy {
+        slop: SlopMetric::Euclidean(5.0),
+        middle: MiddleClickTrigger::OnRelease,
+        ..PressPolicy::default()
+    })
+}
 
 type StyleCustomizer = dyn Fn(&egui::Visuals, &mut EguiDockStyle);
 
@@ -58,9 +72,9 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// multi-viewport OS windows.
 pub struct EguiDockWorkspace {
     dockspace: Dockspace,
-    bound_core: (WorkspaceInstanceId, u64),
+    bound_core: CoreBinding,
     bound_primary: SurfaceId,
-    host_session: u64,
+    host_session: HostSession,
     instance_id: u64,
     id_salt: Option<Id>,
     style_source: StyleSource,
@@ -69,30 +83,34 @@ pub struct EguiDockWorkspace {
     docking_with_shift: bool,
     pop_out_close_behavior: PopOutCloseBehavior,
     primary_close: Option<PrimaryClose>,
+    closes: CloseCoordinator,
     #[cfg(feature = "motion")]
     motion_settings: MotionSettings,
     #[cfg(feature = "motion")]
     motion_preference: MotionPreference,
     tab_scroll_offsets: BTreeMap<NodeId, f64>,
+    scroll_pruned_at: Option<u64>,
     pending_tab_reveals: BTreeMap<(SurfaceId, NodeId), TabKey>,
     revealed_closes: BTreeMap<(SurfaceId, NodeId), (TabKey, u64)>,
     used_tab_suffixes: BTreeMap<(SurfaceId, NodeId), LogicalRect>,
     focused_nodes: BTreeMap<SurfaceId, NodeId>,
     focused_bare_panes: BTreeMap<SurfaceId, NodeId>,
-    tab_press: Option<TabPress>,
-    middle_tab_press: Option<TabClickTarget>,
-    last_tab_click: Option<TabClick>,
+    tab_press: PressTracker<TabPress>,
+    middle_tab_press: PressTracker<TabClickTarget>,
     divider_hovers: BTreeMap<SurfaceId, DividerHover>,
-    last_layouts: BTreeMap<SurfaceId, SurfaceLayout>,
+    last_layouts: BTreeMap<SurfaceId, Rc<SurfaceLayout>>,
     surface_mounts: BTreeMap<SurfaceId, SurfaceMount>,
     elevated_layers: BTreeMap<SurfaceId, Vec<LayerId>>,
     last_tab_strips: BTreeMap<(SurfaceId, NodeId), SolvedTabStrip>,
     initial_pop_out_placements: BTreeMap<SurfaceId, InitialPopOutPlacement>,
-    pending_placement_updates: BTreeMap<SurfaceId, PendingPopOutPlacement>,
+    placement_sync: BTreeMap<SurfaceId, PopOutPlacement>,
     pop_out_titles: BTreeMap<SurfaceId, String>,
     hosted_pop_outs: BTreeMap<SurfaceId, HostedPopOut>,
-    hosted_provisional: Option<SurfaceId>,
+    hosted_provisional: Option<(dockspace_host::session::SurfaceInstance, ViewportId)>,
+    next_window: u64,
+    preview: dockspace_host::windows::PreviewMount,
     provisional: Option<ProvisionalViewportState>,
+    drag_buffers: dockspace::SolveBuffers,
     gesture: Gesture,
     pending_cross_viewport_drop: Option<CrossViewportDrop>,
     overflow_menu: Option<OverflowMenuState>,
@@ -115,9 +133,9 @@ impl EguiDockWorkspace {
         let mut dockspace = Dockspace::from_layout(layout, policy)?;
         dockspace.emit_open_pop_out_effects();
         Ok(Self {
-            bound_core: (dockspace.instance_id(), dockspace.reset_generation()),
+            bound_core: CoreBinding::capture(&dockspace),
             bound_primary: dockspace.primary_surface(),
-            host_session: 0,
+            host_session: HostSession::default(),
             dockspace,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             id_salt: None,
@@ -127,30 +145,34 @@ impl EguiDockWorkspace {
             docking_with_shift: false,
             pop_out_close_behavior: PopOutCloseBehavior::CloseWithMain,
             primary_close: None,
+            closes: close::coordinator(PopOutCloseBehavior::CloseWithMain),
             #[cfg(feature = "motion")]
             motion_settings: MotionSettings::default(),
             #[cfg(feature = "motion")]
             motion_preference: MotionPreference::Full,
             tab_scroll_offsets: BTreeMap::new(),
+            scroll_pruned_at: None,
             pending_tab_reveals: BTreeMap::new(),
             revealed_closes: BTreeMap::new(),
             used_tab_suffixes: BTreeMap::new(),
             focused_nodes: BTreeMap::new(),
             focused_bare_panes: BTreeMap::new(),
-            tab_press: None,
-            middle_tab_press: None,
-            last_tab_click: None,
+            tab_press: press_tracker(),
+            middle_tab_press: press_tracker(),
             divider_hovers: BTreeMap::new(),
             last_layouts: BTreeMap::new(),
             surface_mounts: BTreeMap::new(),
             elevated_layers: BTreeMap::new(),
             last_tab_strips: BTreeMap::new(),
             initial_pop_out_placements: BTreeMap::new(),
-            pending_placement_updates: BTreeMap::new(),
+            placement_sync: BTreeMap::new(),
             pop_out_titles: BTreeMap::new(),
             hosted_pop_outs: BTreeMap::new(),
             hosted_provisional: None,
+            next_window: 0,
+            preview: dockspace_host::windows::PreviewMount::default(),
             provisional: None,
+            drag_buffers: dockspace::SolveBuffers::default(),
             gesture: Gesture::Idle,
             pending_cross_viewport_drop: None,
             overflow_menu: None,
@@ -213,6 +235,16 @@ impl EguiDockWorkspace {
         match self.id_salt {
             Some(salt) if surface != primary => ViewportId::from_hash_of((id, salt)),
             _ => id,
+        }
+    }
+
+    fn press_context(&self, surface: SurfaceId) -> PressContext {
+        PressContext {
+            stamp: dockspace_host::session::SessionStamp {
+                session: self.host_session,
+                instance: self.surface_instance(surface),
+            },
+            popup: None,
         }
     }
 
@@ -305,7 +337,16 @@ impl EguiDockWorkspace {
 
     /// Configures the cascade when the host confirms closing the primary viewport.
     pub fn set_pop_out_close_behavior(&mut self, behavior: PopOutCloseBehavior) {
-        self.pop_out_close_behavior = behavior;
+        if self.pop_out_close_behavior != behavior {
+            let shutdown = self.closes.shutdown();
+            self.closes.cancel_primary(&mut self.dockspace);
+            self.primary_close = None;
+            self.closes = close::coordinator(behavior);
+            if shutdown == ShutdownMode::Accepted {
+                self.closes.accept_shutdown(&mut self.dockspace);
+            }
+            self.pop_out_close_behavior = behavior;
+        }
     }
 
     /// Returns the current pop-out close cascade behavior.
@@ -337,6 +378,7 @@ impl EguiDockWorkspace {
     pub fn last_layout(&self, surface: SurfaceId) -> Option<&SurfaceLayout> {
         self.last_layouts
             .get(&surface)
+            .map(Rc::as_ref)
             .filter(|_| self.core_is_current())
     }
 
@@ -412,11 +454,7 @@ impl EguiDockWorkspace {
     }
 
     fn core_is_current(&self) -> bool {
-        self.bound_core
-            == (
-                self.dockspace.instance_id(),
-                self.dockspace.reset_generation(),
-            )
+        self.bound_core == CoreBinding::capture(&self.dockspace)
     }
 
     fn reconcile_core_identity(&mut self) {
@@ -426,19 +464,15 @@ impl EguiDockWorkspace {
     }
 
     fn rebind_core(&mut self) {
-        self.host_session = self
-            .host_session
-            .checked_add(1)
-            .expect("host session exhausted");
-        if self.bound_core.0 != self.dockspace.instance_id() {
+        self.host_session.advance();
+        if self.bound_core.workspace != self.dockspace.instance_id() {
             self.drained_events.clear();
         }
-        self.bound_core = (
-            self.dockspace.instance_id(),
-            self.dockspace.reset_generation(),
-        );
+        self.bound_core = CoreBinding::capture(&self.dockspace);
+        self.closes.cancel_primary(&mut self.dockspace);
         self.dockspace.cancel_all_gestures();
         self.gesture = Gesture::Idle;
+        self.preview.release();
         self.primary_close = None;
         self.pending_cross_viewport_drop = None;
         self.overflow_menu = None;
@@ -449,6 +483,7 @@ impl EguiDockWorkspace {
         self.last_layouts.clear();
         self.last_tab_strips.clear();
         self.tab_scroll_offsets.clear();
+        self.scroll_pruned_at = None;
         self.pending_tab_reveals.clear();
         self.revealed_closes.clear();
         self.used_tab_suffixes.clear();
@@ -460,9 +495,8 @@ impl EguiDockWorkspace {
         self.render_context = None;
         self.elevated_layers.clear();
         self.native_tear_off_available = false;
-        self.tab_press = None;
-        self.middle_tab_press = None;
-        self.last_tab_click = None;
+        self.tab_press.cancel();
+        self.middle_tab_press.cancel();
         self.divider_hovers.clear();
         invalidate_monitor_cache();
         self.reconcile_viewports();
@@ -637,10 +671,13 @@ impl EguiDockWorkspace {
     /// Consume these in order. Automatic [`Self::show`] handles its own viewport effects instead.
     pub fn drain_host_effects(&mut self) -> Vec<DockEffect> {
         self.drain_core_outputs();
-        let effects = self
+        let mut effects = self
             .host_effects
             .as_mut()
             .map_or_else(Vec::new, std::mem::take);
+        if self.closes.retiring_children() {
+            effects.retain(|effect| matches!(effect, DockEffect::CloseSurface { .. }));
+        }
         self.record_host_effects(&effects);
         effects
     }
@@ -686,8 +723,13 @@ impl EguiDockWorkspace {
         }
         self.surface_metrics
             .insert(surface, ResolvedMetrics(style.metrics.clone()));
-        self.last_tab_click
-            .take_if(|click| click.press.target.surface == surface);
+        if self
+            .tab_press
+            .last_click()
+            .is_some_and(|p| p.target.surface == surface)
+        {
+            self.tab_press.cancel();
+        }
         if let Some(previous) = self.last_layouts.remove(&surface) {
             self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
             self.pending_tab_reveals
@@ -708,4 +750,50 @@ impl EguiDockWorkspace {
 #[must_use]
 pub const fn main_surface() -> SurfaceId {
     MAIN_SURFACE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{DockNode, DockRoot, DockSide, DockSurface, EdgeDockSpec, MAIN_ROOT, RootId};
+
+    #[test]
+    fn scroll_offsets_follow_model_liveness_across_collapse_hide_and_close() {
+        let [editor, drawer, child] = [1, 2, 3].map(|i| ItemId::try_new(i).unwrap());
+        let pop = SurfaceId::const_new::<2>();
+        let main = DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([editor])),
+        )
+        .with_edge_dock(EdgeDockSpec::new(
+            DockSide::Bottom,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([drawer])),
+            160.0,
+        ));
+        let other = DockSurface::new(
+            pop,
+            DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([child])),
+        );
+        let mut ws = EguiDockWorkspace::new(
+            DockLayout::new([main, other]).unwrap(),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        let [a, b, c] =
+            [editor, drawer, child].map(|id| ws.dockspace.item_location(id).unwrap().node);
+        ws.tab_scroll_offsets = BTreeMap::from([(a, 12.0), (b, 24.0), (c, 36.0)]);
+        ws.dockspace.set_item_visibility(editor, false).unwrap();
+        ws.dockspace
+            .set_edge_dock_open(MAIN_SURFACE, DockSide::Bottom, false)
+            .unwrap();
+        ws.dockspace.remove_item(child).unwrap();
+        ws.drain_core_outputs();
+        assert_eq!(
+            ws.tab_scroll_offsets,
+            BTreeMap::from([(a, 12.0), (b, 24.0)])
+        );
+        ws.dockspace.remove_item(drawer).unwrap();
+        ws.drain_core_outputs();
+        assert_eq!(ws.tab_scroll_offsets, BTreeMap::from([(a, 12.0)]));
+    }
 }

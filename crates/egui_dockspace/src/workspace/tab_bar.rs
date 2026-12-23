@@ -14,18 +14,28 @@ use crate::style::{
     EguiDockStyle, ResolvedMetrics, TabIndicatorPlacement, TabIndicatorScope, TabShape,
 };
 use dockspace::{
-    DockSide, DragSource, LayoutDirection, LogicalPoint, LogicalRect, NodeId, SolvedEdgeDock,
-    SolvedTabs, SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
+    DockSide, DragSource, LayoutDirection, LogicalRect, NodeId, SolvedEdgeDock, SolvedTabs,
+    SurfaceId, SurfaceKind, SurfaceLayout, TabKey, ZoomTarget,
 };
 use dockspace_chrome::{
-    HeaderActionId, HeaderActionSlot, SolvedTabStrip, TabMeasurement, TabStripHit, TabStripRequest,
+    HeaderActionId, HeaderActionSlot, MeasuredTabStrip, SolvedTabStrip, TabMeasurement,
+    TabStripHit, TabStripRequest,
 };
+use dockspace_host::press::{Button, PointerSample, PressOutcome};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Layout, PointerButton, Pos2, Rect,
     Sense, Ui, UiBuilder, Vec2,
 };
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::time::Duration;
+
+fn sample(pos: Pos2, time: f64) -> PointerSample {
+    PointerSample {
+        point: super::gestures::screen_point(pos),
+        now: Duration::from_secs_f64(time.max(0.0)),
+    }
+}
 
 const LAYOUT_ICON_WIDTH: f64 = 16.0;
 
@@ -36,15 +46,13 @@ pub(super) struct TabClickTarget {
     key: Option<TabKey>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct TabPress {
     pub(super) target: TabClickTarget,
     reveal_offset: Option<f64>,
-}
-
-pub(super) struct TabClick {
-    pub(super) press: TabPress,
     pos: Pos2,
     time: f64,
+    repeated: bool,
 }
 
 struct DrawerActions {
@@ -56,6 +64,7 @@ struct DrawerActions {
 
 pub(super) struct TabBar {
     pub(super) strip: SolvedTabStrip,
+    pub(super) measured: MeasuredTabStrip,
     labels: BTreeMap<TabKey, String>,
     drawer: Option<DrawerActions>,
     zoom: Option<ActionIcon>,
@@ -79,11 +88,9 @@ impl EguiDockWorkspace {
         let zoom = self.zoom_action(surface, tabs, tabs.selected, viewer);
         let mut actions = Vec::with_capacity(7);
         let mut add = |id, priority| {
-            actions.push(HeaderActionSlot::new(
-                id,
-                f64::from(ACTION_BUTTON_WIDTH),
-                priority,
-            ));
+            actions.push(
+                HeaderActionSlot::new(id, f64::from(ACTION_BUTTON_WIDTH), priority).normalized(),
+            );
         };
         if drawer.is_some_and(SolvedEdgeDock::can_toggle) {
             add(HeaderActionId::CollapseDrawer, 90);
@@ -131,43 +138,48 @@ impl EguiDockWorkspace {
             .get(&tabs.node)
             .copied()
             .unwrap_or(0.0);
-        let solve_strip = |offset| {
-            TabStripRequest::new(header_logical, &tabs.members)
-                .scroll_offset(offset)
-                .direction(self.direction)
-                .config(style.metrics.tab_strip)
-                .trailing_actions(&actions)
-                .solve(|m| {
-                    let text = labels.get(&m.key).map_or("", String::as_str);
-                    let w = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
-                            .size()
-                            .x
-                    });
-                    let dirty = self.tab_is_dirty(m.key, viewer);
-                    let shared_slot = style.metrics.tab_strip.close_button_extent > 0.0;
-                    TabMeasurement::new(f64::from(w))
-                        .with_leading(if matches!(m.key, TabKey::Layout(_)) {
-                            LAYOUT_ICON_WIDTH
-                        } else {
-                            0.0
-                        })
-                        .with_closable(self.can_close_scope(m.key.close_scope(), viewer))
-                        .with_status(if dirty && !shared_slot { 8.0 } else { 0.0 })
-                        .with_reserve_trailing_slot(dirty && shared_slot)
-                })
-        };
-        let mut strip = solve_strip(scroll_offset);
+        let measured: MeasuredTabStrip = TabStripRequest::new(header_logical, &tabs.members)
+            .config(style.metrics.tab_strip)
+            .trailing_actions(&actions)
+            .measure(|m| {
+                let text = labels.get(&m.key).map_or("", String::as_str);
+                let w = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                });
+                let dirty = self.tab_is_dirty(m.key, viewer);
+                let shared_slot = style.metrics.tab_strip.close_button_extent > 0.0;
+                TabMeasurement::new(f64::from(w))
+                    .with_leading(if matches!(m.key, TabKey::Layout(_)) {
+                        LAYOUT_ICON_WIDTH
+                    } else {
+                        0.0
+                    })
+                    .with_closable(
+                        self.dockspace.can_close_tab(tabs.node, m.key)
+                            && self
+                                .dockspace
+                                .all_in_scope(m.key.close_scope(), |item| viewer.closable(item))
+                                .unwrap_or(false),
+                    )
+                    .with_status(if dirty && !shared_slot { 8.0 } else { 0.0 })
+                    .with_reserve_trailing_slot(dirty && shared_slot)
+            });
+        let mut strip = measured
+            .reproject(header_logical, scroll_offset, self.direction)
+            .with_drop_target(surface, tabs.node);
         if strip.viewport.width() > 0.0
             && let Some(&key) = self.pending_tab_reveals.get(&(surface, tabs.node))
         {
             let offset = strip.ensure_tab_visible(key);
             if (offset - strip.scroll_offset).abs() > 0.01 {
-                strip = solve_strip(offset);
+                measured.reproject_into(header_logical, offset, self.direction, &mut strip);
             }
         }
         TabBar {
             strip,
+            measured,
             labels,
             drawer: drawer.map(|dock| DrawerActions {
                 side: dock.side,
@@ -228,10 +240,10 @@ impl EguiDockWorkspace {
         );
         let viewport_rect = to_egui_rect(strip.viewport, avail).intersect(ui.clip_rect());
         let effective_clip = self.last_layouts.get(&surface).and_then(|layout| {
-            let owner = layout.owner_clip(layout.owner_for_root(tabs.root)?)?;
-            tab_viewport_clip(strip, avail, viewport_rect)?.intersect(owner)
+            let owner = layout.visible_header_bounds(tabs.node)?;
+            tab_header_clip(strip, avail, ui.clip_rect())?.intersect(owner)
         });
-        let hit_test = |point| tab_hit_test(strip, point, effective_clip);
+        let hit_test = |point| strip.hit_test_clipped(point, effective_clip?);
         let pointer_pos = ui.ctx().input(|input| input.pointer.hover_pos());
         let pointer_local = pointer_pos.map(|p| to_local_point(p, avail));
         let hover_hit = if occluded {
@@ -727,27 +739,37 @@ impl EguiDockWorkspace {
                 && let Some(TabStripHit::TabBody(key) | TabStripHit::TabClose(key)) =
                     hit_on_press(pos)
             {
-                self.middle_tab_press = Some(TabClickTarget {
+                let target = TabClickTarget {
                     surface,
                     node: tabs.node,
                     key: Some(key),
-                });
+                };
+                self.middle_tab_press.press(
+                    self.press_context(surface),
+                    target,
+                    Button::Middle,
+                    sample(pos, ui.input(|i| i.time)),
+                    Some(1),
+                    false,
+                );
             }
-            if pointer_click(ui.ctx(), PointerButton::Middle).is_some()
+            if let Some(pos) = pointer_click(ui.ctx(), PointerButton::Middle)
                 && let Some(press) = self
                     .middle_tab_press
-                    .take_if(|press| press.surface == surface && press.node == tabs.node)
+                    .captured()
+                    .copied()
+                    .filter(|p| p.surface == surface && p.node == tabs.node)
                 && let Some(key) = press.key
-                && self
-                    .dockspace
-                    .tabs_members(tabs.node)
-                    .is_some_and(|members| {
-                        members
-                            .iter()
-                            .any(|member| member.visible && member.key == key)
-                    })
+                && tabs.members.iter().any(|m| m.visible && m.key == key)
+                && self.dockspace.can_close_tab(tabs.node, key)
+                && let PressOutcome::Middle(_) = self.middle_tab_press.release(
+                    self.press_context(surface),
+                    Some(&press),
+                    Button::Middle,
+                    sample(pos, ui.input(|i| i.time)),
+                )
             {
-                let _ = self.request_close(key.close_scope(), viewer);
+                let _ = self.request_interactive_close(key.close_scope(), viewer);
                 return;
             }
         }
@@ -788,14 +810,14 @@ impl EguiDockWorkspace {
             self.dismiss_context_menu(ui.ctx());
             let time = ui.input(|input| input.time);
             let continues_body_click = |key| {
-                self.last_tab_click.as_ref().is_some_and(|click| {
-                    click.press.target
+                self.tab_press.last_click().is_some_and(|click| {
+                    click.target
                         == (TabClickTarget {
                             surface,
                             node: tabs.node,
                             key: Some(key),
                         })
-                        && click.press.reveal_offset.is_some_and(|offset| {
+                        && click.reveal_offset.is_some_and(|offset| {
                             (offset - strip.scroll_offset).abs() <= 0.01
                                 && hit_at(click.pos) == Some(TabStripHit::TabClose(key))
                         })
@@ -812,21 +834,21 @@ impl EguiDockWorkspace {
                         || (tabs.selected == Some(key) && !self.tab_is_dirty(key, viewer)))
                         && !continues_body_click(key) =>
                 {
-                    self.tab_press = None;
-                    self.last_tab_click = None;
-                    let _ = self.request_close(key.close_scope(), viewer);
+                    self.tab_press.cancel();
+                    let _ = self.request_interactive_close(key.close_scope(), viewer);
                 }
                 TabStripHit::TabBody(key) | TabStripHit::TabClose(key) => {
                     let offset = strip.ensure_tab_visible(key);
-                    self.tab_press = Some(TabPress {
-                        target: TabClickTarget {
+                    self.capture_tab(
+                        TabClickTarget {
                             surface,
                             node: tabs.node,
                             key: Some(key),
                         },
-                        reveal_offset: ((offset - strip.scroll_offset).abs() > 0.01)
-                            .then_some(offset),
-                    });
+                        pos,
+                        time,
+                        ((offset - strip.scroll_offset).abs() > 0.01).then_some(offset),
+                    );
                     let _ = self.dockspace.select_tab(tabs.node, key);
                     self.drain_core_outputs();
                     self.focus_tab(surface, tabs.node, key);
@@ -834,14 +856,16 @@ impl EguiDockWorkspace {
                     self.arm_drag(surface, tab_source(tabs.node, key), pos, title);
                 }
                 TabStripHit::EmptySpace => {
-                    self.tab_press = Some(TabPress {
-                        target: TabClickTarget {
+                    self.capture_tab(
+                        TabClickTarget {
                             surface,
                             node: tabs.node,
                             key: None,
                         },
-                        reveal_offset: None,
-                    });
+                        pos,
+                        time,
+                        None,
+                    );
                     let title = tabs
                         .selected
                         .and_then(|key| labels.get(&key).cloned())
@@ -860,6 +884,37 @@ impl EguiDockWorkspace {
         }
     }
 
+    fn capture_tab(
+        &mut self,
+        target: TabClickTarget,
+        pos: Pos2,
+        time: f64,
+        reveal_offset: Option<f64>,
+    ) {
+        let context = self.press_context(target.surface);
+        self.tab_press.sync(context);
+        let repeated = self
+            .tab_press
+            .last_click()
+            .is_some_and(|p| p.target == target);
+        let press = TabPress {
+            target,
+            reveal_offset,
+            pos,
+            time,
+            repeated,
+        };
+        // egui supplies its native double-click verdict only at release.
+        self.tab_press.press(
+            context,
+            press,
+            Button::Primary,
+            sample(pos, time),
+            Some(1),
+            false,
+        );
+    }
+
     pub(super) fn finish_tab_click(
         &mut self,
         solved: &SurfaceLayout,
@@ -871,10 +926,17 @@ impl EguiDockWorkspace {
         };
         let Some(press) = self
             .tab_press
-            .take_if(|press| press.target.surface == solved.surface)
+            .captured()
+            .copied()
+            .filter(|p| p.target.surface == solved.surface)
         else {
-            self.last_tab_click
-                .take_if(|click| click.press.target.surface == solved.surface);
+            if self
+                .tab_press
+                .last_click()
+                .is_some_and(|p| p.target.surface == solved.surface)
+            {
+                self.tab_press.cancel();
+            }
             return;
         };
         let target = press.target;
@@ -889,18 +951,19 @@ impl EguiDockWorkspace {
         }) else {
             return;
         };
-        let (time, double) = ctx.input(|input| {
+        let (time, double) = ctx.input(|i| {
             (
-                input.time,
-                input.pointer.button_double_clicked(PointerButton::Primary),
+                i.time,
+                i.pointer.button_double_clicked(PointerButton::Primary),
             )
         });
-        let repeated = self
-            .last_tab_click
-            .replace(TabClick { press, pos, time })
-            .is_some_and(|click| click.press.target == target)
-            && double;
-        if repeated
+        if let PressOutcome::Click(click) = self.tab_press.release(
+            self.press_context(solved.surface),
+            Some(&press),
+            Button::Primary,
+            sample(pos, time),
+        ) && click.repeated
+            && double
             && let Some(action) =
                 self.zoom_action(solved.surface, tabs, target.key.or(tabs.selected), viewer)
         {
@@ -986,7 +1049,7 @@ impl EguiDockWorkspace {
     }
 }
 
-pub(super) fn tab_viewport_clip(
+pub(super) fn tab_header_clip(
     strip: &SolvedTabStrip,
     avail: Rect,
     clip: Rect,
@@ -996,7 +1059,7 @@ pub(super) fn tab_viewport_clip(
         to_local_point(clip.max, avail),
     )
     .ok()?;
-    strip.viewport.intersect(host)
+    strip.header_bounds.intersect(host)
 }
 
 fn close_visible(tab: &dockspace_chrome::SolvedTabItem, clip: Option<LogicalRect>) -> bool {
@@ -1004,33 +1067,13 @@ fn close_visible(tab: &dockspace_chrome::SolvedTabItem, clip: Option<LogicalRect
         .is_some_and(|slot| clip.is_some_and(|clip| slot.is_center_visible_in(clip)))
 }
 
-// A host clip can hide the icon center even when the strip itself reports a close hit.
-pub(super) fn tab_hit_test(
-    strip: &SolvedTabStrip,
-    point: LogicalPoint,
-    clip: Option<LogicalRect>,
-) -> Option<TabStripHit> {
-    let hit = strip.hit_test(point)?;
-    if let TabStripHit::TabClose(key) = hit
-        && !strip
-            .tabs
-            .iter()
-            .find(|tab| tab.key == key)
-            .is_some_and(|tab| close_visible(tab, clip))
-    {
-        return Some(TabStripHit::TabBody(key));
-    }
-    Some(hit)
-}
-
 pub(super) fn drawer_for_tabs<'a>(
     layout: &'a SurfaceLayout,
     tabs: &SolvedTabs,
 ) -> Option<&'a SolvedEdgeDock> {
     layout
-        .edge_docks
-        .iter()
-        .find(|dock| dock.root == tabs.root && dock.open)
+        .edge_dock_for_root(tabs.root)
+        .filter(|dock| dock.open)
 }
 
 pub(super) fn tab_source(tabs: NodeId, key: TabKey) -> DragSource {

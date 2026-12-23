@@ -16,18 +16,18 @@ use egui::{Pos2, Rect, Vec2, ViewportBuilder, ViewportId, ViewportInfo};
 #[cfg(feature = "native-multiview")]
 use std::collections::BTreeMap;
 #[cfg(feature = "native-multiview")]
-use std::sync::Mutex;
-#[cfg(feature = "native-multiview")]
-use std::time::{Duration, Instant};
+use std::sync::LazyLock;
 
 #[cfg(feature = "native-multiview")]
-use dockspace::{
-    DesktopDragInput, LogicalRect, MonitorWorkArea, PhysicalPoint, ScaleFactor, ViewportSnapshot,
-};
+use dockspace::{DesktopDragInput, LogicalRect, MonitorWorkArea, PhysicalPoint, ScaleFactor};
 #[cfg(feature = "native-multiview")]
 pub use dockspace_os::NativeWindowKey;
 #[cfg(feature = "native-multiview")]
-use dockspace_os::{NativeWindowPlacementSnapshot, NativeWindowState};
+use dockspace_os::{
+    DesktopProbeBackend, DesktopSampler, MonitorCache, MonitorProbeResult,
+    NativeWindowPlacementSnapshot, NativeWindowState, ProvisionalWindowDesired,
+    ProvisionalWindowState, WindowProbe, apply_provisional_delta,
+};
 #[cfg(feature = "native-multiview")]
 use raw_window_handle::WindowHandle;
 
@@ -154,18 +154,19 @@ pub trait NativeViewportHandles {
         configured: bool,
     ) -> bool {
         self.with_window_handle(viewport, |handle| {
-            if configured {
-                let _ = dockspace_os::move_window(handle, bounds.min(), Some(bounds.size()));
-                let _ = dockspace_os::set_window_visible(handle, visible);
-                true
-            } else {
-                dockspace_os::configure_provisional_window(
-                    handle,
-                    bounds.min(),
-                    bounds.size(),
-                    visible,
-                )
-            }
+            // Only the style confirmation survives the public bridge's boolean contract.
+            // Reapply geometry and visibility, and fail closed on a lost X11 connection.
+            let mut applied = ProvisionalWindowState {
+                passthrough: configured.then_some(true),
+                ..Default::default()
+            };
+            let desired = ProvisionalWindowDesired {
+                placement: Some(bounds),
+                visible: Some(visible),
+                passthrough: Some(true),
+            };
+            let report = apply_provisional_delta(handle, &mut applied, desired);
+            report.all_ok() && applied.native_configured
         })
         .unwrap_or(false)
     }
@@ -516,33 +517,11 @@ pub(crate) fn provisional_viewport_builder(
 }
 
 #[cfg(feature = "native-multiview")]
-const MONITOR_CACHE_TTL: Duration = Duration::from_millis(250);
+static DRAG_MONITOR_CACHE: LazyLock<MonitorCache> = LazyLock::new(MonitorCache::default);
 
-#[cfg(feature = "native-multiview")]
-static DRAG_MONITOR_CACHE: Mutex<Option<(Instant, Vec<MonitorWorkArea>)>> = Mutex::new(None);
-
-/// Invalidates the drag-session monitor cache so display hotplug between drags is observed immediately.
 pub(crate) fn invalidate_monitor_cache() {
     #[cfg(feature = "native-multiview")]
-    if let Ok(mut guard) = DRAG_MONITOR_CACHE.lock() {
-        *guard = None;
-    }
-}
-
-#[cfg(feature = "native-multiview")]
-fn cached_monitor_work_areas() -> Vec<MonitorWorkArea> {
-    let now = Instant::now();
-    if let Ok(guard) = DRAG_MONITOR_CACHE.lock()
-        && let Some((fetched_at, monitors)) = guard.as_ref()
-        && now.duration_since(*fetched_at) < MONITOR_CACHE_TTL
-    {
-        return monitors.clone();
-    }
-    let fresh = dockspace_os::monitor_work_areas();
-    if let Ok(mut guard) = DRAG_MONITOR_CACHE.lock() {
-        *guard = Some((now, fresh.clone()));
-    }
-    fresh
+    DRAG_MONITOR_CACHE.invalidate();
 }
 
 /// Outcome of querying durable native window placement via `dockspace_os`.
@@ -678,38 +657,34 @@ fn sample_native_desktop(
     let mut hit = None;
     let mut windows = BTreeMap::new();
     for &viewport in viewports {
-        let Some(Some((native_key, geometry))) = handles.with_window_handle(viewport, |wh| {
-            if let Some(g) = dockspace_os::window_geometry(wh) {
-                return Some((
-                    Some(g.key),
+        // A registered window with temporarily missing geometry still occludes the desktop.
+        if let Some((key, geometry)) = handles.with_window_handle(viewport, |wh| {
+            let geometry = dockspace_os::window_geometry(wh);
+            (
+                geometry
+                    .map(|g| g.key)
+                    .or_else(|| NativeWindowKey::from_handle(wh)),
+                geometry,
+            )
+        }) {
+            if top_key.is_some() && key == top_key {
+                hit = Some(NativeWindowHit::Viewport(viewport));
+            }
+            if let Some(g) = geometry {
+                windows.insert(
+                    viewport,
                     NativeWindowGeometry {
                         outer_bounds: g.outer_bounds,
                         client_origin: g.client_origin,
                     },
-                ));
+                );
             }
-            // An incomplete sample can still participate using the frame origin.
-            let outer_bounds = dockspace_os::window_outer_bounds(wh)?;
-            Some((
-                NativeWindowKey::from_handle(wh),
-                NativeWindowGeometry {
-                    outer_bounds,
-                    client_origin: dockspace_os::window_client_origin(wh)
-                        .unwrap_or_else(|| outer_bounds.min()),
-                },
-            ))
-        }) else {
-            continue;
-        };
-        windows.insert(viewport, geometry);
-        if top_key.is_some() && native_key == top_key {
-            hit = Some(NativeWindowHit::Viewport(viewport));
         }
     }
     Some(NativeDesktopSnapshot {
         cursor,
         hit: hit.unwrap_or_else(|| untracked_window_hit(top_key, handles)),
-        monitors: cached_monitor_work_areas(),
+        monitors: DRAG_MONITOR_CACHE.get_or_refresh(),
         windows,
         coordinates_are_logical: caps.desktop_coordinates_are_logical,
     })
@@ -726,79 +701,87 @@ pub(crate) fn sample_desktop_drag(
         .values()
         .map(|tracked| tracked.viewport_id)
         .collect::<Vec<_>>();
-    let NativeDesktopSnapshot {
-        cursor,
-        hit,
-        monitors,
-        windows,
-        coordinates_are_logical,
-    } = handles.desktop_snapshot(&ids, provisional_viewport)?;
-    let mut hovered_surface = None;
-    let mut hovered_local_pos = None;
-    let matched_own_window = matches!(
-        hit,
-        NativeWindowHit::OwnChrome | NativeWindowHit::Viewport(_)
-    );
-    let mut viewports = Vec::with_capacity(surfaces.len());
-
-    for (&surface, tracked) in surfaces {
-        let Some(&NativeWindowGeometry {
-            outer_bounds,
-            client_origin,
-        }) = windows.get(&tracked.viewport_id)
-        else {
+    let snapshot = handles.desktop_snapshot(&ids, provisional_viewport)?;
+    // Custom bridges expose egui identities, not transferable raw handles. Use a
+    // frame-local key for each viewport and let the shared sampler map the geometry.
+    let key = |id: ViewportId| NativeWindowKey::from_raw(id.0.value());
+    let mut probes = Vec::with_capacity(surfaces.len());
+    for (&surface, t) in surfaces {
+        let r = t.widget_rect;
+        let Ok(bounds) = LogicalRect::new(
+            r.min.x.into(),
+            r.min.y.into(),
+            r.width().into(),
+            r.height().into(),
+        ) else {
             continue;
         };
-        let ppp = f64::from(tracked.pixels_per_point);
-        let scale = tracked
+        let ppp = f64::from(t.pixels_per_point);
+        let scale = t
             .native_pixels_per_point
-            .and_then(|v| ScaleFactor::new(f64::from(v)).ok())
+            .and_then(|v| ScaleFactor::new(v.into()).ok())
             .unwrap_or(ScaleFactor::new(ppp).ok()?);
-        let units = if coordinates_are_logical {
-            ppp / scale.get()
-        } else {
-            ppp
-        };
-        let r = tracked.widget_rect;
-        let logical =
-            LogicalRect::new(0.0, 0.0, f64::from(r.width()), f64::from(r.height())).ok()?;
-        let work = PhysicalRect::new(
-            client_origin.x() + f64::from(r.min.x) * units,
-            client_origin.y() + f64::from(r.min.y) * units,
-            logical.width() * units,
-            logical.height() * units,
-        )
-        .ok()?;
-        let viewport = ViewportSnapshot::from_element_bounds(
-            surface,
-            outer_bounds,
-            work,
-            logical,
-            ScaleFactor::new(units).ok()?,
-            scale,
-            tracked.is_focused,
+        let mut probe = WindowProbe::new(surface, bounds, scale);
+        probe.key = Some(key(t.viewport_id));
+        probe.geometry =
+            snapshot
+                .windows
+                .get(&t.viewport_id)
+                .map(|g| dockspace_os::NativeWindowGeometry {
+                    key: key(t.viewport_id),
+                    client_origin: g.client_origin,
+                    outer_bounds: g.outer_bounds,
+                });
+        probe.desktop_unit_scale = Some(
+            ScaleFactor::new(if snapshot.coordinates_are_logical {
+                ppp / scale.get()
+            } else {
+                ppp
+            })
+            .ok()?,
         );
-        if hit == NativeWindowHit::Viewport(tracked.viewport_id)
-            && viewport.contains_desktop_point(cursor)
-        {
-            hovered_surface = Some(surface);
-            hovered_local_pos = viewport.desktop_to_local(cursor).ok();
-        }
-        viewports.push(viewport);
+        probe.mounted_size = Some(bounds.size());
+        probe.is_focused = t.is_focused;
+        probe.is_excluded = Some(t.viewport_id) == provisional_viewport;
+        probes.push(probe);
     }
+    let mut input = DesktopSampler::default().sample_with(&probes, &snapshot)?;
+    // Own application chrome may belong to an untracked settings window.
+    if matches!(
+        snapshot.hit,
+        NativeWindowHit::OwnChrome | NativeWindowHit::Viewport(_)
+    ) && input.hovered_surface.is_none()
+    {
+        input.over_own_chrome = true;
+    }
+    input.over_foreign_window = snapshot.hit == NativeWindowHit::Foreign;
+    input.monitors = snapshot.monitors;
+    Some(input)
+}
 
-    let over_foreign_window = hit == NativeWindowHit::Foreign;
-    let over_own_chrome = matched_own_window && hovered_surface.is_none();
-
-    (!viewports.is_empty()).then_some(DesktopDragInput {
-        cursor,
-        hovered_surface,
-        hovered_local_pos,
-        over_foreign_window,
-        over_own_chrome,
-        monitors,
-        viewports,
-    })
+#[cfg(feature = "native-multiview")]
+impl DesktopProbeBackend for NativeDesktopSnapshot {
+    fn desktop_cursor_position(&self) -> Option<PhysicalPoint> {
+        Some(self.cursor)
+    }
+    fn desktop_coordinates_are_logical(&self) -> bool {
+        self.coordinates_are_logical
+    }
+    fn window_at_desktop_point(
+        &self,
+        _: PhysicalPoint,
+        exclude: &[NativeWindowKey],
+    ) -> Option<NativeWindowKey> {
+        if let NativeWindowHit::Viewport(id) = self.hit {
+            let key = NativeWindowKey::from_raw(id.0.value());
+            return (!exclude.contains(&key)).then_some(key);
+        }
+        None
+    }
+    // The snapshot already owns the host's monitor sample, moved into the result above.
+    fn monitor_work_areas(&self) -> MonitorProbeResult {
+        MonitorProbeResult::Unavailable
+    }
 }
 
 #[cfg(test)]
@@ -961,7 +944,7 @@ mod tests {
             key: item.into(),
         };
         ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
-        let update = DragUpdate::desktop(input, LayoutDirection::Ltr, Duration::ZERO);
+        let update = DragUpdate::desktop(input, LayoutDirection::Ltr, std::time::Duration::ZERO);
         let status = ds.update_drag(&update, &DefaultMetrics).unwrap();
         assert_eq!(status.hover_state, DragHoverState::OwnChrome);
         assert!(status.target.is_none() && ds.drain_effects().is_empty());

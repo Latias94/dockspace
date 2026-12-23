@@ -247,7 +247,7 @@ impl EguiDockWorkspace {
             if self
                 .provisional
                 .as_ref()
-                .is_some_and(|prov| prov.visible && prov.preview_item == Some(pane.item))
+                .is_some_and(|prov| prov.visible && self.preview.omit_source() == Some(pane.item))
             {
                 ui.painter_at(clip_rect).text(
                     clip_rect.center(),
@@ -853,16 +853,13 @@ impl EguiDockWorkspace {
                     viewer,
                     metrics: &style.metrics,
                 };
-                for &arm in &junction.id.arms {
-                    let _ = self.dockspace.adjust_splitter(
-                        surface,
-                        arm,
-                        SplitterAdjustment::Equalize { all: false },
-                        logical_bounds,
-                        self.direction,
-                        &metrics,
-                    );
-                }
+                let _ = self.dockspace.equalize_junction(
+                    surface,
+                    junction.id.clone(),
+                    logical_bounds,
+                    self.direction,
+                    &metrics,
+                );
                 self.drain_core_outputs();
             } else if let Some((start_local, cur_local)) = response
                 .as_ref()

@@ -9,7 +9,7 @@ use egui::{Context, Event, Id, Key, LayerId, Painter, Pos2, Rect, Shape, Ui, Vie
 #[derive(Clone, Copy)]
 struct KeyboardOwner {
     instance: u64,
-    session: u64,
+    session: dockspace_host::session::HostSession,
     surface: SurfaceId,
     pass: u64,
 }
@@ -80,19 +80,11 @@ impl EguiDockWorkspace {
         let surface = solved.surface;
         let ctx = ui.ctx();
         let interactive = allows_workspace_interaction(ui);
-        let focusable = solved.focusable_tabs_nodes();
-        let canonical_focus = |node: NodeId| -> Option<NodeId> {
-            if solved.is_tabs_focusable(node) {
-                return Some(node);
-            }
-            let pane = solved
-                .all_panes()
-                .find(|pane| pane.node == node && solved.is_pane_focusable(pane.item))?;
-            if let Some(&enclosing) = self.dockspace.enclosing_tabs(solved, pane.node).first() {
-                return solved.is_tabs_focusable(enclosing).then_some(enclosing);
-            }
-            Some(pane.node)
+        let navigator = dockspace_host::focus::FocusNavigator {
+            core: &self.dockspace,
+            layout: solved,
         };
+        let canonical_focus = |node| navigator.target(Some(node));
         let valid_bare_pane = |pane_node: NodeId, expected_focus: NodeId| -> Option<NodeId> {
             let pane = solved
                 .all_panes()
@@ -142,21 +134,7 @@ impl EguiDockWorkspace {
                 self.focused_bare_panes.remove(&surface);
             }
         } else {
-            let main_tabs = || solved.main.iter().flat_map(|tree| &tree.tabs);
-            let default_focus = main_tabs()
-                .find(|tabs| tabs.is_central && focusable.contains(&tabs.node))
-                .or_else(|| main_tabs().find(|tabs| focusable.contains(&tabs.node)))
-                .or_else(|| {
-                    solved
-                        .all_tabs()
-                        .find(|tabs| focusable.contains(&tabs.node))
-                })
-                .map(|tabs| tabs.node)
-                .or_else(|| {
-                    solved
-                        .all_panes()
-                        .find_map(|pane| canonical_focus(pane.node))
-                });
+            let default_focus = navigator.target(None);
             self.focused_bare_panes.remove(&surface);
             if let Some(node) = default_focus {
                 self.focused_nodes.insert(surface, node);
@@ -353,7 +331,7 @@ impl EguiDockWorkspace {
             }
             Some((Key::W, _, _)) => {
                 if let Some(key) = tabs.and_then(|tabs| tabs.selected) {
-                    let _ = self.request_close(key.close_scope(), viewer);
+                    let _ = self.request_interactive_close(key.close_scope(), viewer);
                 }
             }
             _ => {}
