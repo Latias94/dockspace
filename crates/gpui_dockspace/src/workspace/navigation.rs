@@ -117,31 +117,13 @@ impl DockWorkspace {
     }
 
     pub(crate) fn can_zoom_target(&self, surface: SurfaceId, target: ZoomTarget, cx: &App) -> bool {
-        match target {
-            ZoomTarget::Node(node) => self.can_zoom(surface, node, cx),
-            ZoomTarget::Item(item) => {
-                self.core.can_zoom(surface, target).is_ok()
-                    && self
-                        .panels
-                        .get(&item)
-                        .is_none_or(|panel| panel.zoomable(cx))
-            }
-            ZoomTarget::Root(root) => {
-                if self.core.can_zoom(surface, target).is_err() {
-                    return false;
-                }
-                let mut nonempty = false;
-                self.core
-                    .all_in_scope(CloseScope::Root(root), |item| {
-                        nonempty = true;
-                        self.panels
-                            .get(&item)
-                            .is_none_or(|panel| panel.zoomable(cx))
-                    })
-                    .unwrap_or(false)
-                    && nonempty
-            }
-        }
+        self.core
+            .can_zoom_with(surface, target, None, |item| {
+                self.panels
+                    .get(&item)
+                    .is_none_or(|panel| panel.zoomable(cx))
+            })
+            .is_ok()
     }
 
     pub(super) fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
@@ -185,31 +167,9 @@ impl DockWorkspace {
             .and_then(|item| layout.pane(item))
             .map(|pane| pane.tabs_node.unwrap_or(pane.node))
             .or_else(|| self.focused_node(surface));
-        let mut synced_layout;
-        let resolved_layout: &SurfaceLayout = if matches!(
-            command,
-            FocusCommand::FocusTabLeft
-                | FocusCommand::FocusTabRight
-                | FocusCommand::FocusFirstTab
-                | FocusCommand::FocusLastTab
-        ) && let Some(target_node) = (FocusNavigator {
-            core: &self.core,
-            layout: &layout,
-        })
-        .target(focused)
-            && let Some(tabs) = layout.tabs(target_node)
-            && let Some(live_selected) = self.core.selected_tab(target_node)
-            && tabs.selected != Some(live_selected)
-        {
-            synced_layout = (*layout).clone();
-            sync_layout_selected_tab(&mut synced_layout, target_node, live_selected);
-            &synced_layout
-        } else {
-            &layout
-        };
         let nav = FocusNavigator {
             core: &self.core,
-            layout: resolved_layout,
+            layout: &layout,
         };
         let Some(intent) = nav.resolve(focused, command) else {
             return false;
@@ -244,11 +204,14 @@ impl DockWorkspace {
         }
         let item = if let Some(tabs) = layout.tabs(node) {
             self.focus_node(surface, node, cx);
-            tabs.selected.and_then(TabKey::item)
+            self.core
+                .selected_tab(node)
+                .or(tabs.selected)
+                .and_then(TabKey::item)
         } else {
             let pane_item = layout
                 .all_panes()
-                .find(|pane| pane.node == node && layout.is_pane_focusable(pane.item))
+                .find(|pane| pane.node == node)
                 .map(|pane| pane.item);
             if let Some(item) = pane_item {
                 self.focus_pane(surface, node, item, cx);
@@ -265,6 +228,11 @@ impl DockWorkspace {
         {
             slot.pending_focus = None;
         }
+        let defer_until_frame = raise_floating.is_some()
+            || item.is_some_and(|i| {
+                !layout.is_pane_focusable(i) || !layout.is_pane_content_visible(i)
+            });
+        let mut pending_focus_queued = false;
         if let Some(window) = window {
             let stamp = self.window_stamp(window);
             let frame_focus = stamp
@@ -275,7 +243,7 @@ impl DockWorkspace {
                     .get(&item)
                     .and_then(|panel| panel.focus_handle(cx))
             });
-            if raise_floating.is_none()
+            if !defer_until_frame
                 && let Some(handle) = panel_focus
                 && handle.is_rendered(window)
             {
@@ -285,9 +253,10 @@ impl DockWorkspace {
                     focus.focus(window, cx);
                 }
                 if let (Some(stamp), Some(item)) = (stamp, item) {
-                    if raise_floating.is_some() {
+                    if defer_until_frame {
                         if let Some(slot) = self.windows.get_mut(stamp) {
                             slot.pending_focus = Some(item);
+                            pending_focus_queued = true;
                         }
                     } else {
                         self.defer_focus(stamp, item, cx);
@@ -301,9 +270,10 @@ impl DockWorkspace {
                 .get(stamp)
                 .is_some_and(|slot| slot.frame.is_some())
         {
-            if raise_floating.is_some() {
+            if defer_until_frame {
                 if let Some(slot) = self.windows.get_mut(stamp) {
                     slot.pending_focus = Some(item);
+                    pending_focus_queued = true;
                 }
             } else {
                 self.defer_focus(stamp, item, cx);
@@ -311,6 +281,8 @@ impl DockWorkspace {
         }
         if raise_floating.is_some() {
             self.flush_effects(cx);
+        } else if pending_focus_queued {
+            cx.notify();
         }
     }
 
@@ -492,29 +464,6 @@ impl DockWorkspace {
         } else {
             None
         }
-    }
-}
-
-fn sync_tree_selected_tab(tree: &mut dockspace::SolvedTree, node: NodeId, selected: TabKey) {
-    if let Some(tabs) = tree.tabs.iter_mut().find(|tabs| tabs.node == node) {
-        tabs.selected = Some(selected);
-        for member in &mut tabs.members {
-            member.selected = member.key == selected;
-        }
-    }
-}
-
-fn sync_layout_selected_tab(layout: &mut SurfaceLayout, node: NodeId, selected: TabKey) {
-    if let Some(main) = &mut layout.main {
-        sync_tree_selected_tab(main, node, selected);
-    }
-    for dock in &mut layout.edge_docks {
-        if let Some(tree) = &mut dock.tree {
-            sync_tree_selected_tab(tree, node, selected);
-        }
-    }
-    for frame in &mut layout.contained {
-        sync_tree_selected_tab(&mut frame.tree, node, selected);
     }
 }
 

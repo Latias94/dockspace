@@ -209,6 +209,31 @@ impl ProvisionalDragView {
 
 impl Render for ProvisionalDragView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let should_notify = {
+            let ws = self.workspace.read(cx);
+            let Some(slot) = ws
+                .windows
+                .get(self.stamp)
+                .filter(|slot| slot.handle == Some(window.window_handle()) && !slot.closing())
+            else {
+                return div().size_full();
+            };
+            let Some(ghost) = &slot.ghost else {
+                return div().size_full();
+            };
+            if !ghost.coordinator.desired().visible
+                && !ghost.coordinator.is_effectively_visible()
+                && ghost.mount.borrow().omit_source().is_some()
+            {
+                ghost.mount.borrow_mut().release();
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.workspace.update(cx, |_, cx| cx.notify());
+        }
         let ws = self.workspace.read(cx);
         let Some(slot) = ws
             .windows
