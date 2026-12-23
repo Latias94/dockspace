@@ -3,29 +3,25 @@
 //! Native OS window handles are NEVER cached as raw pointers across frames. Instead, this registry
 //! stores GPUI window identities and borrows native handles on demand from a live window.
 
-use std::collections::BTreeMap;
 #[cfg(feature = "native-multiview")]
-use std::sync::Mutex;
-#[cfg(feature = "native-multiview")]
-use std::time::{Duration, Instant};
-
-#[cfg(feature = "native-multiview")]
-use dockspace::{DesktopDragInput, SurfaceId, ViewportSnapshot};
+use dockspace::{DesktopDragInput, SurfaceId};
 use dockspace::{
     LogicalPoint, LogicalRect, MonitorWorkArea, PhysicalRect, PlacementOptions, ScaleFactor,
     ViewportCoordinateSpace, ViewportPlacement, ViewportWindowState,
 };
+#[cfg(feature = "native-multiview")]
+use dockspace_os::{DesktopSampler, MonitorCache, WindowProbe};
 use gpui::{
     AnyWindowHandle, App, Bounds, DisplayId, FocusHandle, Hitbox, Pixels, Size, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions, point, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 #[cfg(feature = "native-multiview")]
 use raw_window_handle::{HasWindowHandle, WindowHandle};
+#[cfg(feature = "native-multiview")]
+use std::sync::LazyLock;
 
 #[cfg(feature = "native-multiview")]
 use dockspace_os::{NativeMonitor, NativeWindowKey, NativeWindowState};
-
-use crate::workspace::SurfaceInstance;
 
 #[cfg(not(feature = "native-multiview"))]
 #[derive(Clone, Copy)]
@@ -54,7 +50,7 @@ pub(crate) struct SurfaceWindowRecord {
 pub(crate) struct SurfaceWindowSnapshot {
     surface: SurfaceId,
     handle: AnyWindowHandle,
-    window_id: WindowId,
+    window_id: gpui::WindowId,
     native_key: Option<NativeWindowKey>,
     element_bounds: Bounds<Pixels>,
     scale_factor: f64,
@@ -62,33 +58,24 @@ pub(crate) struct SurfaceWindowSnapshot {
     is_focused: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct SurfaceWindowRegistry {
-    pub(crate) windows: BTreeMap<SurfaceInstance, SurfaceWindowRecord>,
-}
-
-impl SurfaceWindowRegistry {
-    pub(crate) fn register_from_window(
-        &mut self,
-        instance: SurfaceInstance,
+impl SurfaceWindowRecord {
+    pub(crate) fn register<'a>(
+        slot: &'a mut Option<Self>,
         window: &Window,
-    ) -> Option<&mut SurfaceWindowRecord> {
+    ) -> Option<&'a mut Self> {
         let handle = window.window_handle();
-        let entry = self
-            .windows
-            .entry(instance)
-            .or_insert_with(|| SurfaceWindowRecord {
-                handle,
-                #[cfg(feature = "native-multiview")]
-                native_key: native_window_key(window),
-                element_bounds: Bounds::default(),
-                #[cfg(feature = "native-multiview")]
-                scale_factor: f64::from(window.scale_factor()),
-                drop_hitboxes: Vec::new(),
-                focus_scope: None,
-                #[cfg(feature = "native-multiview")]
-                is_focused: window.is_window_active(),
-            });
+        let entry = slot.get_or_insert_with(|| SurfaceWindowRecord {
+            handle,
+            #[cfg(feature = "native-multiview")]
+            native_key: native_window_key(window),
+            element_bounds: Bounds::default(),
+            #[cfg(feature = "native-multiview")]
+            scale_factor: f64::from(window.scale_factor()),
+            drop_hitboxes: Vec::new(),
+            focus_scope: None,
+            #[cfg(feature = "native-multiview")]
+            is_focused: window.is_window_active(),
+        });
         if entry.handle.window_id() != handle.window_id() {
             return None;
         }
@@ -99,31 +86,21 @@ impl SurfaceWindowRegistry {
         }
         Some(entry)
     }
-
-    pub(crate) fn instance_for_window(&self, window_id: WindowId) -> Option<SurfaceInstance> {
-        self.windows.iter().find_map(|(&instance, record)| {
-            (record.handle.window_id() == window_id).then_some(instance)
-        })
-    }
-
-    #[cfg(feature = "native-multiview")]
-    pub(crate) fn snapshot_for_drag(
-        &self,
-        mut classify: impl FnMut(SurfaceInstance) -> Option<bool>,
-    ) -> Vec<SurfaceWindowSnapshot> {
-        self.windows
-            .iter()
-            .filter_map(|(&instance, record)| {
-                Some(SurfaceWindowSnapshot {
-                    surface: instance.surface,
-                    handle: record.handle,
-                    window_id: record.handle.window_id(),
-                    native_key: record.native_key,
-                    element_bounds: record.element_bounds,
-                    scale_factor: record.scale_factor,
-                    is_provisional: classify(instance)?,
-                    is_focused: record.is_focused,
-                })
+}
+#[cfg(feature = "native-multiview")]
+impl crate::workspace::DockWorkspace {
+    pub(crate) fn snapshot_for_drag(&self) -> Vec<SurfaceWindowSnapshot> {
+        self.window_records()
+            .map(|(instance, record)| SurfaceWindowSnapshot {
+                surface: instance.surface(),
+                handle: record.handle,
+                window_id: record.handle.window_id(),
+                native_key: record.native_key,
+                element_bounds: record.element_bounds,
+                scale_factor: record.scale_factor,
+                is_provisional: self.dockspace().surface_kind(instance.surface())
+                    == Some(dockspace::SurfaceKind::Provisional),
+                is_focused: record.is_focused,
             })
             .collect()
     }
@@ -151,67 +128,14 @@ fn with_live_window_handle<R>(
         .flatten()
 }
 
-/// Short-lived cache of monitor work areas during high-frequency live drags (avoiding 1000 Hz
-/// synchronous X11 `RandR` / Win32 `EnumDisplayMonitors` / `NSScreen` round-trips per pointer move).
 #[cfg(feature = "native-multiview")]
-const MONITOR_CACHE_TTL: Duration = Duration::from_millis(250);
+static SAMPLER: LazyLock<DesktopSampler> = LazyLock::new(|| DesktopSampler {
+    monitors: MonitorCache::default(),
+});
 
-#[cfg(feature = "native-multiview")]
-static DRAG_MONITOR_CACHE: Mutex<Option<(Instant, Vec<MonitorWorkArea>)>> = Mutex::new(None);
-
-/// Invalidates the drag-session monitor work-area cache so monitor hotplug between drags is
-/// observed immediately on the next drag start.
 pub(crate) fn invalidate_monitor_cache() {
     #[cfg(feature = "native-multiview")]
-    if let Ok(mut guard) = DRAG_MONITOR_CACHE.lock() {
-        *guard = None;
-    }
-}
-
-#[cfg(feature = "native-multiview")]
-fn cached_monitor_work_areas() -> Vec<MonitorWorkArea> {
-    let now = Instant::now();
-    if let Ok(guard) = DRAG_MONITOR_CACHE.lock()
-        && let Some((fetched_at, monitors)) = guard.as_ref()
-        && now.duration_since(*fetched_at) < MONITOR_CACHE_TTL
-    {
-        return monitors.clone();
-    }
-    let fresh = dockspace_os::monitor_work_areas();
-    if let Ok(mut guard) = DRAG_MONITOR_CACHE.lock() {
-        *guard = Some((now, fresh.clone()));
-    }
-    fresh
-}
-
-/// Applies a provisional window update. The caller reconciles GPUI bounds after the platform
-/// call, since `SetWindowPos` and `setFrame:display:` can call back into a borrowed app.
-#[cfg(feature = "native-multiview")]
-pub(crate) fn apply_provisional_window(
-    window: &Window,
-    bounds: PhysicalRect,
-    visible: bool,
-    passthrough: bool,
-    previous: Option<(PhysicalRect, bool, bool)>,
-) -> bool {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
-    };
-    match previous {
-        Some((_, _, true)) if !passthrough => {
-            dockspace_os::set_window_visible(handle, false)
-                && dockspace_os::set_hit_test_passthrough(handle, false)
-        }
-        Some((old_bounds, old_visible, true)) => {
-            (old_bounds == bounds
-                || dockspace_os::move_window(handle, bounds.min(), Some(bounds.size())))
-                && (old_visible == visible || dockspace_os::set_window_visible(handle, visible))
-        }
-        _ if passthrough => {
-            dockspace_os::configure_provisional_window(handle, bounds.min(), bounds.size(), visible)
-        }
-        _ => true,
-    }
+    SAMPLER.monitors.invalidate();
 }
 
 /// Applies restored bounds first, then the desired live presentation.
@@ -287,117 +211,55 @@ pub(crate) fn sample_desktop_drag(
     current_window: &Window,
     cx: &mut App,
 ) -> Option<DesktopDragInput> {
-    let current_handle = HasWindowHandle::window_handle(current_window).ok()?;
-    let caps = dockspace_os::capabilities();
-    if !caps.supports_live_tear_off() {
+    if !dockspace_os::capabilities().supports_live_tear_off() {
         return None;
     }
-    let cursor = dockspace_os::desktop_cursor_position()?;
-    let monitors = cached_monitor_work_areas();
-    let current_window_id = current_window.window_handle().window_id();
-
-    let excluded: Vec<NativeWindowKey> = snapshots
-        .iter()
-        .filter(|r| r.is_provisional)
-        .filter_map(|r| r.native_key)
-        .collect();
-
-    let top_key = dockspace_os::window_at_desktop_point(cursor, &excluded);
-    let mut hovered_surface = None;
-    let mut hovered_local_pos = None;
-    let mut matched_own_window = false;
-    let mut viewports = Vec::new();
-
+    let current = current_window.window_handle().window_id();
+    let mut probes = Vec::with_capacity(snapshots.len());
     for rec in snapshots {
-        if rec.is_provisional {
-            continue;
-        }
-        let geometry = |handle: WindowHandle<'_>| {
-            if let Some(sample) = dockspace_os::window_geometry(handle) {
-                return Some((sample.outer_bounds, sample.client_origin, Some(sample.key)));
-            }
-            // Keep the outer-origin fallback for platforms without client geometry.
-            let outer = dockspace_os::window_outer_bounds(handle)?;
-            Some((
-                outer,
-                dockspace_os::window_client_origin(handle).unwrap_or(outer.min()),
-                rec.native_key,
-            ))
-        };
-        let probed = if rec.window_id == current_window_id {
-            geometry(current_handle)
-        } else {
-            with_live_window_handle(rec.handle, cx, geometry).flatten()
-        };
-        let Some((outer_bounds, client_origin, key)) = probed else {
-            continue;
-        };
-        let elem_w = f64::from(rec.element_bounds.size.width).max(1.0);
-        let elem_h = f64::from(rec.element_bounds.size.height).max(1.0);
-        let elem_x = f64::from(rec.element_bounds.origin.x);
-        let elem_y = f64::from(rec.element_bounds.origin.y);
-        let scale = ScaleFactor::new(rec.scale_factor).ok()?;
-        let desktop_unit_scale = if caps.desktop_coordinates_are_logical {
-            ScaleFactor::ONE
-        } else {
-            scale
-        };
-        let viewport = ViewportSnapshot::from_client_origin_and_element(
-            rec.surface,
-            outer_bounds,
-            client_origin,
-            LogicalRect::new(elem_x, elem_y, elem_w, elem_h).ok()?,
-            None,
-            scale,
-            desktop_unit_scale,
-            rec.is_focused,
+        let b = rec.element_bounds;
+        let rect = LogicalRect::new(
+            f64::from(b.origin.x),
+            f64::from(b.origin.y),
+            f64::from(b.size.width),
+            f64::from(b.size.height),
         )
         .ok()?;
-        if top_key.is_some() && key == top_key {
-            matched_own_window = true;
-            if viewport.contains_desktop_point(cursor) {
-                hovered_surface = Some(rec.surface);
-                hovered_local_pos = viewport.desktop_to_local(cursor).ok();
-            }
-        }
-        viewports.push(viewport);
-    }
-
-    if top_key.is_some() && !matched_own_window {
-        // Also recognize non-dockspace windows owned by this same GPUI application (for example
-        // standalone Settings or Preferences windows) so dragging over them triggers `over_own_chrome`
-        // instead of being misclassified as a foreign window that could spawn an OS tear-off.
-        for win in cx.windows() {
-            let wid = win.window_id();
-            if snapshots.iter().any(|rec| rec.window_id == wid) {
-                continue;
-            }
-            let own_key = if wid == current_window_id {
-                native_window_key(current_window)
+        let mut probe =
+            WindowProbe::new(rec.surface, rect, ScaleFactor::new(rec.scale_factor).ok()?);
+        probe.key = rec.native_key;
+        probe.is_excluded = rec.is_provisional;
+        probe.is_focused = rec.is_focused;
+        probe.mounted_size = Some(rect.size());
+        if !probe.is_excluded {
+            if rec.window_id == current {
+                probe.handle = HasWindowHandle::window_handle(current_window).ok();
             } else {
-                win.update(cx, |_, window, _| native_window_key(window))
-                    .ok()
-                    .flatten()
-            };
-            if own_key.is_some() && own_key == top_key {
-                matched_own_window = true;
-                break;
+                probe.geometry =
+                    with_live_window_handle(rec.handle, cx, dockspace_os::window_geometry)
+                        .flatten();
             }
         }
+        probes.push(probe);
     }
-
-    let over_foreign_window = top_key.is_some() && !matched_own_window;
-    let over_own_chrome = matched_own_window && hovered_surface.is_none();
-
-    (!viewports.is_empty()).then_some(DesktopDragInput {
-        cursor,
-        hovered_surface,
-        hovered_local_pos,
-        over_foreign_window,
-        over_own_chrome,
-        monitors,
-        viewports,
-    })
+    // Other application windows count as own chrome but have no docking viewport.
+    for handle in cx.windows() {
+        if snapshots.iter().any(|s| s.window_id == handle.window_id()) {
+            continue;
+        }
+        if let Some(key) =
+            with_live_window_handle(handle, cx, NativeWindowKey::from_handle).flatten()
+        {
+            let mut probe = WindowProbe::new(
+                dockspace::MAIN_SURFACE,
+                LogicalRect::new(0.0, 0.0, 0.0, 0.0).ok()?,
+                ScaleFactor::ONE,
+            );
+            probe.key = Some(key);
+            probes.push(probe);
+        }
+    }
+    SAMPLER.sample(&probes)
 }
 
 /// GPUI display identity and logical desktop bounds.

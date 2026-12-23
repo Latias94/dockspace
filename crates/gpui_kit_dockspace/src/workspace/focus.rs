@@ -10,6 +10,10 @@ use gpui::{App, Bounds, Context, FocusHandle, Pixels, Point, Window};
 use crate::multiview_bridge::logical_to_bounds;
 
 use super::{DockWorkspace, compute_occlusion_bounds};
+use dockspace_host::{
+    actions::DockAction,
+    focus::{FocusCommand, FocusIntent, FocusNavigator},
+};
 
 #[derive(Default)]
 pub(super) struct SurfaceFocus {
@@ -105,18 +109,19 @@ impl DockWorkspace {
         )
     }
 
-    fn focused_tabs_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
+    fn focus_intent(
+        &self,
+        surface: SurfaceId,
+        command: FocusCommand,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusIntent> {
         let node = self.focused_node(surface, window, cx)?;
-        self.last_layouts
-            .get(&surface)?
-            .tabs(node)
-            .map(|tabs| tabs.node)
-    }
-
-    fn cyclable_tabs_node(&self, surface: SurfaceId, window: &Window, cx: &App) -> Option<NodeId> {
-        let node = self.focused_node(surface, window, cx)?;
-        self.dockspace
-            .cyclable_tabs_node(self.last_layout(surface)?, node)
+        FocusNavigator {
+            core: &self.dockspace,
+            layout: self.last_layout(surface)?,
+        }
+        .resolve(Some(node), command)
     }
 
     pub(crate) fn focus_pane(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {
@@ -168,15 +173,16 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         self.ensure_bound_core(cx);
-        let Some(node) = self.cyclable_tabs_node(surface, window, cx) else {
+        let command = if delta < 0 {
+            FocusCommand::FocusPrevTab
+        } else {
+            FocusCommand::FocusNextTab
+        };
+        let Some(FocusIntent::Cycle(node, delta)) = self.focus_intent(surface, command, window, cx)
+        else {
             return false;
         };
-        let previous = self.dockspace.tabs_members(node).and_then(|members| {
-            members
-                .into_iter()
-                .find(|member| member.selected)
-                .map(|member| member.key)
-        });
+        let previous = self.dockspace.selected_tab(node);
         let Ok(Some(key)) = self.dockspace.cycle_tab(node, delta) else {
             return false;
         };
@@ -196,19 +202,18 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         self.ensure_bound_core(cx);
-        let Some((node, member)) = self
-            .focused_tabs_node(surface, window, cx)
-            .and_then(|node| {
-                self.dockspace
-                    .tabs_members(node)?
-                    .into_iter()
-                    .find(|member| member.visible && member.selected)
-                    .map(|member| (node, member))
-            })
-        else {
-            return false;
+        let (node, scope) = match self.focus_intent(surface, FocusCommand::CloseFocused, window, cx)
+        {
+            Some(FocusIntent::Action(DockAction::CloseTab(node, key))) => (node, key.close_scope()),
+            Some(FocusIntent::Action(DockAction::Close(scope))) => {
+                let Some(node) = self.focused_node(surface, window, cx) else {
+                    return false;
+                };
+                (node, scope)
+            }
+            _ => return false,
         };
-        let executed = match self.request_close(member.key.close_scope(), window, cx) {
+        let executed = match self.request_interactive_close(scope, window, cx) {
             Ok(CloseOutcome::Pending(_)) => true,
             Ok(CloseOutcome::Closed { items }) => !items.is_empty(),
             _ => false,
@@ -300,24 +305,10 @@ pub(super) fn collect_occlusion_bounds(
             }
         }
     };
-    let owners = std::iter::once(dockspace::SurfaceHitOwner::Main)
-        .chain(
-            layout
-                .edge_docks
-                .iter()
-                .map(dockspace::SolvedEdgeDock::owner),
-        )
-        .chain(
-            layout
-                .contained
-                .iter()
-                .map(|frame| dockspace::SurfaceHitOwner::Floating(frame.id)),
-        );
-    for owner in owners {
-        if let (Some(tree), Some(clip)) = (layout.owner_tree(owner), layout.owner_clip(owner)) {
-            push_tree_handles(tree, clip);
+    for layer in layout.layers() {
+        if let Some(tree) = layer.tree {
+            push_tree_handles(tree, layer.clip_bounds);
         }
     }
-
     rects
 }

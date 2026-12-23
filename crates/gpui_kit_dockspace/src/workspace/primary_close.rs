@@ -1,15 +1,14 @@
 use dockspace::{
     CloseDecision, ClosePlan, CloseRequestId, CloseResolution, CloseScope, CloseToken,
-    SurfaceCloseBatch, SurfaceCloseStart,
 };
 use gpui::{AnyWindowHandle, App, Context, Entity, Window};
 
 use super::{DockWorkspace, SurfaceInstance};
+use dockspace_host::close::{CloseContext, PrimaryCommand};
 
 pub(super) struct PrimaryClose {
     instance: SurfaceInstance,
     window: AnyWindowHandle,
-    batch: SurfaceCloseBatch,
 }
 
 impl DockWorkspace {
@@ -53,42 +52,36 @@ impl DockWorkspace {
             return false;
         }
 
-        let surfaces = self.dockspace.surfaces();
-        if !surfaces
-            .iter()
-            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx))
-        {
-            return false;
-        }
-        match self.dockspace.begin_surface_close_batch(surfaces) {
-            Ok(SurfaceCloseStart::Immediate { .. }) => {
+        let allowed = self.primary_allowed(cx);
+        let context = CloseContext::<()> {
+            allowed,
+            children: Vec::new(),
+            synchronous: true,
+        };
+        match self.close.primary(&mut self.dockspace, context) {
+            Ok(PrimaryCommand::Accept(_)) => {
                 self.cancel_gestures();
                 self.sync_and_notify(cx);
                 true
             }
-            Ok(SurfaceCloseStart::Pending { batch, new_plans }) => {
+            Ok(PrimaryCommand::CancelAndWake(plans)) if allowed => {
                 self.primary_close = Some(PrimaryClose {
                     instance,
                     window: window.window_handle(),
-                    batch,
                 });
                 self.sync_and_notify(cx);
-                for plan in new_plans {
+                for plan in plans {
                     self.dispatch_close_plan(plan, window, cx);
                 }
                 false
             }
-            Err(_) => false,
+            _ => false,
         }
     }
 
     /// Returns confirmations that still need a decision, including during primary-window close.
     pub fn pending_close_plans(&self) -> Vec<ClosePlan> {
-        if let Some(close) = &self.primary_close {
-            close.batch.pending_plans(&self.dockspace)
-        } else {
-            self.dockspace.pending_close_plans()
-        }
+        self.close.pending_plans(&self.dockspace)
     }
 
     pub(super) fn dispatch_close_plan(
@@ -98,9 +91,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) {
         let session = self.host_session;
-        let origin = self
-            .windows
-            .instance_for_window(window.window_handle().window_id());
+        let origin = self.instance_for_window(window.window_handle().window_id());
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let Some(workspace) = weak.upgrade() else {
@@ -118,15 +109,19 @@ impl DockWorkspace {
                 return;
             };
             let token = first.token;
-            let binding = origin
-                .filter(|&instance| ws.live_surface_instance(instance))
-                .or_else(|| {
-                    let location = ws.dockspace.item_location(first.item)?;
-                    ws.current_surface_instance(location.surface)
-                });
+            let binding = ws
+                .close
+                .destination(
+                    &ws.dockspace,
+                    token,
+                    origin
+                        .filter(|&i| ws.live_surface_instance(i))
+                        .map(SurfaceInstance::surface),
+                )
+                .and_then(|surface| ws.current_surface_instance(surface));
             if ws.can_close_scope(plan.scope, cx)
                 && let Some(instance) = binding
-                && let Some(handle) = ws.surface_window_handle(instance.surface)
+                && let Some(handle) = ws.surface_window_handle(instance.surface())
                 && handle
                     .update(cx, |_, window, cx| {
                         if !workspace.read(cx).matches_window(instance, window) {
@@ -166,7 +161,7 @@ impl DockWorkspace {
             if !workspace.read(cx).matches_window(instance, window) {
                 workspace.update(cx, |ws, cx| {
                     if ws.core_is_current()
-                        && ws.host_session == instance.host_session
+                        && ws.host_session == instance.stamp.session
                         && ws.is_close_token_pending(approval.token)
                     {
                         ws.resolve_close(approval.token, CloseDecision::Veto, cx);
@@ -187,82 +182,83 @@ impl DockWorkspace {
         }
         if !approved.is_empty() {
             workspace.update(cx, |ws, cx| {
-                ws.resolve_close_approvals(plan.request_id, plan.scope, approved, cx);
+                ws.resolve_close_approvals(plan.scope, approved, cx);
             });
         }
         Self::notify_close_plan(workspace, plan.request_id, window, cx);
     }
 
     fn is_close_token_pending(&self, token: CloseToken) -> bool {
-        self.dockspace.is_close_token_valid(token)
-            && !self
-                .primary_close
-                .as_ref()
-                .is_some_and(|close| close.batch.is_approved(token))
+        self.close.awaiting(&self.dockspace, token)
+    }
+
+    fn primary_allowed(&self, cx: &App) -> bool {
+        self.close
+            .primary_surfaces(&self.dockspace)
+            .into_iter()
+            .all(|s| self.can_close_scope(CloseScope::Surface(s), cx))
+    }
+
+    pub(super) fn approval_allowed(&self, scope: CloseScope, cx: &App) -> bool {
+        if self.primary_close.is_some() {
+            self.primary_allowed(cx)
+        } else {
+            self.can_close_scope(scope, cx)
+        }
     }
 
     fn resolve_close_approvals(
         &mut self,
-        request_id: CloseRequestId,
         scope: CloseScope,
         tokens: Vec<CloseToken>,
         cx: &mut Context<Self>,
     ) {
-        let pending: Vec<_> = tokens
-            .into_iter()
-            .filter(|&token| self.is_close_token_pending(token))
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
-        if self
-            .primary_close
-            .as_ref()
-            .is_some_and(|close| close.batch.owns_token(pending[0]))
-        {
-            let expected = self.dockspace.surfaces();
-            let valid = self
-                .primary_close
-                .as_ref()
-                .is_some_and(|close| close.batch.is_current(&self.dockspace, &expected))
-                && expected
-                    .iter()
-                    .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx));
-            if !valid {
-                self.cancel_primary_close();
-                self.sync_and_notify(cx);
-                return;
+        let allowed = self.approval_allowed(scope, cx);
+        for token in tokens {
+            if self.is_close_token_pending(token) {
+                self.resolve_checked(token, CloseDecision::Approve, allowed, cx);
             }
-            let Some(close) = self.primary_close.as_mut() else {
-                return;
-            };
-            for token in pending {
-                close.batch.approve_token(token);
-            }
-            if close.batch.remaining() != 0 {
-                cx.notify();
-                return;
-            }
-            let (instance, handle) = (close.instance, close.window);
-            if close.batch.commit(&mut self.dockspace, &expected).is_ok() {
-                self.finish_primary_close(instance, handle, cx);
-            } else {
-                self.cancel_primary_close();
-                self.sync_and_notify(cx);
-            }
-            return;
-        }
-        if self.can_close_scope(scope, cx) {
-            self.dockspace.resolve_close_batch(
-                pending
-                    .into_iter()
-                    .map(|token| (token, CloseDecision::Approve)),
-            );
-        } else {
-            self.dockspace
-                .resolve_close_plan(request_id, CloseDecision::Veto);
         }
         self.sync_and_notify(cx);
+    }
+
+    pub(super) fn resolve_checked(
+        &mut self,
+        token: CloseToken,
+        decision: CloseDecision,
+        allowed: bool,
+        cx: &mut Context<Self>,
+    ) -> CloseResolution {
+        if !self.is_close_token_pending(token) {
+            return CloseResolution::Stale;
+        }
+        let result = self.close.resolve(
+            &mut self.dockspace,
+            token,
+            decision,
+            CloseContext::<()> {
+                allowed,
+                children: Vec::new(),
+                synchronous: false,
+            },
+        );
+        match result.command {
+            PrimaryCommand::Resume(_) => {
+                if let Some(close) = self.primary_close.take() {
+                    self.finish_primary_close(close.instance, close.window, cx);
+                }
+            }
+            PrimaryCommand::None
+                if matches!(
+                    result.resolution,
+                    CloseResolution::Cancelled { .. } | CloseResolution::Stale
+                ) =>
+            {
+                self.primary_close = None;
+            }
+            _ => {}
+        }
+        result.resolution
     }
 
     fn finish_primary_close(
@@ -271,9 +267,7 @@ impl DockWorkspace {
         handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        self.primary_close = None;
         self.cancel_gestures();
-        self.sync_and_notify(cx);
         // Panel hooks may approve synchronously while the platform close callback is still
         // on the stack. Resume on the next foreground turn, outside both window borrows.
         let weak = cx.weak_entity();
@@ -288,13 +282,17 @@ impl DockWorkspace {
                 cx.defer(move |cx| {
                     if weak.upgrade().is_some_and(|workspace| {
                         let ws = workspace.read(cx);
-                        ws.current_surface_instance(instance.surface) == Some(instance)
-                            && ws
-                                .window_record(instance.surface)
-                                .map(|record| record.handle)
-                                == Some(handle)
-                            && ws.dockspace.surfaces() == [instance.surface]
-                            && ws.dockspace.all_items().is_empty()
+                        ws.window_record(instance.surface()).is_some_and(|record| {
+                            ws.current_surface_instance(instance.surface())
+                                .is_some_and(|current| {
+                                    instance.stamp.may_remove_primary(
+                                        current.stamp,
+                                        &handle,
+                                        &record.handle,
+                                        &ws.dockspace,
+                                    )
+                                })
+                        })
                     }) {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     }
@@ -322,58 +320,14 @@ impl DockWorkspace {
     }
 
     pub(super) fn cancel_stale_primary_close(&mut self) -> bool {
-        self.primary_close.as_ref().is_some_and(|close| {
-            !close
-                .batch
-                .is_current(&self.dockspace, &self.dockspace.surfaces())
-        }) && self.cancel_primary_close()
+        if self.close.prune(&mut self.dockspace, true) {
+            self.primary_close = None;
+            return true;
+        }
+        false
     }
-
     pub(super) fn cancel_primary_close(&mut self) -> bool {
-        let Some(close) = self.primary_close.take() else {
-            return false;
-        };
-        close.batch.cancel(&mut self.dockspace);
-        true
-    }
-
-    pub(super) fn resolve_primary_close(
-        &mut self,
-        token: CloseToken,
-        decision: CloseDecision,
-        cx: &mut Context<Self>,
-    ) -> Option<CloseResolution> {
-        let close = self.primary_close.as_ref()?;
-        if !close.batch.owns_token(token) {
-            return None;
-        }
-        if close.batch.is_approved(token) {
-            return Some(CloseResolution::Stale);
-        }
-
-        let expected = self.dockspace.surfaces();
-        let can_close_all = expected
-            .iter()
-            .all(|&surface| self.can_close_scope(CloseScope::Surface(surface), cx));
-        let close = self.primary_close.as_mut()?;
-        let res = close.batch.resolve(
-            &mut self.dockspace,
-            &expected,
-            token,
-            decision,
-            can_close_all,
-        )?;
-        match res {
-            CloseResolution::Waiting { .. } => cx.notify(),
-            CloseResolution::Completed { .. } => {
-                let (instance, handle) = (close.instance, close.window);
-                self.finish_primary_close(instance, handle, cx);
-            }
-            CloseResolution::Cancelled { .. } | CloseResolution::Stale => {
-                self.primary_close = None;
-                self.sync_and_notify(cx);
-            }
-        }
-        Some(res)
+        self.close.cancel_primary(&mut self.dockspace);
+        self.primary_close.take().is_some()
     }
 }

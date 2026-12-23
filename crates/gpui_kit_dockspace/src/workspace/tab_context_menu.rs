@@ -89,7 +89,7 @@ impl DockWorkspace {
             && (focus.is_focused(window) || focus.contains_focused(window, cx))
         {
             let fallback = self
-                .window_record(menu.instance.surface)
+                .window_record(menu.instance.surface())
                 .and_then(|record| record.focus_scope.clone());
             if let Some(handle) = menu
                 .previous_focus
@@ -117,7 +117,7 @@ impl DockWorkspace {
             .filter(|menu| menu.instance == instance)?;
         let focus = menu.view.focus_handle(cx);
         if !(focus.is_focused(window) || focus.contains_focused(window, cx))
-            || !self.tab_target_is_live(instance.surface, menu.node, menu.key, TabPressPart::Body)
+            || !self.tab_target_is_live(instance.surface(), menu.node, menu.key, TabPressPart::Body)
         {
             let weak = cx.weak_entity();
             let view = menu.view.downgrade();

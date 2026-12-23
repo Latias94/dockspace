@@ -11,8 +11,7 @@ use gpui::{Context, CursorStyle, Modifiers, Pixels, Point, SharedString, Window}
 
 use crate::multiview_bridge::{invalidate_monitor_cache, point_to_logical};
 
-use super::tab_press::tab_pointer_travel;
-use super::{DockWorkspace, PendingDrag, ResizeHover, SurfaceInstance, WorkspaceMetrics};
+use super::{DockWorkspace, ResizeHover, SurfaceInstance, WorkspaceMetrics};
 
 const RESIZE_HOVER_DELAY: Duration = Duration::from_millis(130);
 
@@ -20,8 +19,7 @@ impl DockWorkspace {
     /// Returns whether any docking drag, resize, or armed tab/pane gesture is currently active.
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
-        self.tab_press.is_some()
-            || self.pending_drag.is_some()
+        self.presses.captured().is_some()
             || self.dockspace.is_dragging()
             || self.dockspace.is_resizing()
     }
@@ -92,36 +90,7 @@ impl DockWorkspace {
         );
     }
 
-    pub(super) fn arm_drag(
-        &mut self,
-        surface: SurfaceId,
-        source: DragSource,
-        start_pos: Point<Pixels>,
-        title: SharedString,
-        window: &mut Window,
-    ) {
-        let Some(instance) = self
-            .current_surface_instance(surface)
-            .filter(|&instance| self.matches_window(instance, window))
-        else {
-            return;
-        };
-        if self.has_active_gesture() || self.dockspace.can_drag(source).is_err() {
-            return;
-        }
-        self.pending_drag = Some(PendingDrag {
-            surface,
-            source,
-            start_pos,
-            title,
-        });
-        invalidate_monitor_cache();
-        self.active_gesture_surface = Some(instance);
-        self.last_pointer_state = Some((instance, start_pos));
-        self.claim_gesture_pointer(instance, window);
-    }
-
-    /// Starts moving a contained floating frame (or docking it immediately when `modifiers.alt` is held).
+    /// Starts moving a contained floating frame or docking it when Alt is held.
     pub fn begin_floating_move_or_drag(
         &mut self,
         surface: SurfaceId,
@@ -198,10 +167,10 @@ impl DockWorkspace {
         self.sync_and_notify(cx);
     }
 
-    pub(crate) fn equalize_splitters(
+    pub(crate) fn equalize_resize(
         &mut self,
         surface: SurfaceId,
-        splitters: impl IntoIterator<Item = SplitterId>,
+        target: ActiveResizeTarget,
         cx: &mut Context<Self>,
     ) {
         self.ensure_bound_core(cx);
@@ -212,7 +181,11 @@ impl DockWorkspace {
             cx,
             detached: self.live_preview_mount.as_ref(),
         };
-        for splitter in splitters {
+        if let ActiveResizeTarget::Junction(id) = target {
+            let _ = self
+                .dockspace
+                .equalize_junction(surface, id, bounds, self.direction, &metrics);
+        } else if let ActiveResizeTarget::Splitter(splitter) = target {
             let _ = self.dockspace.adjust_splitter(
                 surface,
                 splitter,
@@ -327,7 +300,7 @@ impl DockWorkspace {
     pub(super) fn cancel_gestures(&mut self) -> bool {
         let cancelled = self.has_active_gesture() || self.external_drag_pointer.is_some();
         self.dockspace.cancel_all_gestures();
-        self.last_tab_click = None;
+        self.presses.cancel();
         self.clear_gesture_state();
         self.external_drag_pointer = None;
         cancelled
@@ -335,8 +308,11 @@ impl DockWorkspace {
 
     pub(super) fn clear_gesture_state(&mut self) {
         invalidate_monitor_cache();
-        self.pending_drag = None;
-        self.tab_press = None;
+        self.scroll_sample = None;
+        self.scroll_demand = dockspace_host::timing::FrameDemand::default();
+        if self.presses.captured().is_some() {
+            self.presses.cancel();
+        }
         self.active_gesture_surface = None;
         self.active_floating_move = None;
         self.active_resize_cursor = None;
@@ -349,7 +325,6 @@ impl DockWorkspace {
     pub(super) fn reset_interaction_state(&mut self) {
         self.cancel_gestures();
         self.hovered_tab = None;
-        self.last_tab_click = None;
         self.resize_hover = None;
         self.hover_timer = None;
         self.external_drop_allowed = false;
@@ -361,7 +336,11 @@ impl DockWorkspace {
         self.tab_scroll_handles.clear();
         self.rtl_initial_reveal.clear();
         self.focused_nodes.clear();
-        for record in self.windows.windows.values_mut() {
+        for record in self
+            .surface_windows
+            .values_mut()
+            .filter_map(|state| state.record.as_mut())
+        {
             record.drop_hitboxes.clear();
             record.focus_scope = None;
             record.element_bounds = gpui::Bounds::default();
@@ -374,7 +353,7 @@ impl DockWorkspace {
             && (owns_gesture
                 || self
                     .drag_pointer
-                    .is_some_and(|(surface, _)| surface == instance.surface))
+                    .is_some_and(|(surface, _)| surface == instance.surface()))
         {
             match self.dockspace.active_drag_hover_state()? {
                 DragHoverState::OwnChrome => None,
@@ -455,9 +434,7 @@ impl DockWorkspace {
             && self.matches_window(instance, window)
             && self.gesture_capture.is_none()
             && let Some(hitbox) = self
-                .windows
-                .windows
-                .get(&instance)
+                .window_record(instance.surface())
                 .and_then(|record| record.drop_hitboxes.first())
         {
             window.capture_pointer(hitbox.id);
@@ -490,9 +467,7 @@ impl DockWorkspace {
         } else if self.has_active_gesture()
             && let Some(instance) = self.active_gesture_surface
             && let Some(handle) = self
-                .windows
-                .windows
-                .get(&instance)
+                .window_record(instance.surface())
                 .map(|record| record.handle)
         {
             let workspace = cx.weak_entity();
@@ -591,10 +566,11 @@ impl DockWorkspace {
             self.dismiss_tab_context_menu(instance, window, cx);
             self.clear_resize_hover(instance, cx);
             if self
-                .last_tab_click
-                .is_some_and(|click| click.target.instance == instance)
+                .presses
+                .last_click()
+                .is_some_and(|click| click.instance == instance)
             {
-                self.last_tab_click = None;
+                self.presses.cancel();
             }
             if self.active_gesture_surface == Some(instance) {
                 self.cancel_active_gestures(cx);
@@ -617,15 +593,8 @@ impl DockWorkspace {
         if !self.live_surface_instance(instance) {
             return;
         }
-        let surface = instance.surface;
+        let surface = instance.surface();
         self.last_pointer_state = Some((instance, window_pos));
-        if let Some(press) = &mut self.tab_press
-            && press.target.instance == instance
-        {
-            press.cancelled |= tab_pointer_travel(press.start, window_pos);
-        }
-
-        // 1. Active resize gesture (with mid-drag Alt transition for floating moves!).
         if self.dockspace.is_resizing() {
             if modifiers.alt
                 && let Some((fl_surface, floating)) = self.active_floating_move
@@ -661,19 +630,16 @@ impl DockWorkspace {
         }
 
         // 2. Promote armed tab/pane press into active docking drag once past threshold.
-        if let Some(pending) = &self.pending_drag
-            && tab_pointer_travel(pending.start_pos, window_pos)
-        {
-            let pending = self.pending_drag.take().expect("pending");
-            let (_, origin) = self.surface_logical_bounds(pending.surface);
-            let start_local = point_to_logical(pending.start_pos, origin);
+        if let Some((source, start)) = self.drag_press(instance, window_pos) {
+            let (_, origin) = self.surface_logical_bounds(surface);
+            let start_local = LogicalPoint::new(
+                start.x() - f64::from(origin.x),
+                start.y() - f64::from(origin.y),
+            )
+            .unwrap_or(LogicalPoint::ZERO);
             let (grab_offset, size) =
-                self.drag_geometry_for_source(pending.surface, pending.source, start_local, cx);
-            self.active_drag_title = pending.title;
-            if let Ok(source_surface) =
-                self.dockspace
-                    .begin_drag(pending.source, grab_offset, Some(size))
-            {
+                self.drag_geometry_for_source(surface, source, start_local, cx);
+            if let Ok(source_surface) = self.dockspace.begin_drag(source, grab_offset, Some(size)) {
                 self.active_gesture_surface = self.current_surface_instance(source_surface);
                 self.active_floating_move = None;
                 self.active_resize_cursor = None;
@@ -696,6 +662,10 @@ impl DockWorkspace {
             return;
         }
 
+        if self.active_gesture_surface == Some(instance) && !self.has_active_gesture() {
+            self.clear_gesture_state();
+            self.sync_gesture_capture(cx);
+        }
         self.update_resize_hover(instance, resize_hover, cx);
     }
 
@@ -713,7 +683,7 @@ impl DockWorkspace {
         let Some((instance, window_pos)) = self.last_pointer_state else {
             return;
         };
-        if instance.surface != surface || !self.matches_window(instance, window) {
+        if instance.surface() != surface || !self.matches_window(instance, window) {
             return;
         }
         let surface_unoccluded = self.window_record(surface).is_some_and(|rec| {
@@ -795,7 +765,6 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.ensure_bound_core(cx);
-        self.pending_drag = None;
         if self.dockspace.is_resizing() {
             let (_, origin) = self.surface_logical_bounds(surface);
             let local = point_to_logical(window_pos, origin);
@@ -812,7 +781,9 @@ impl DockWorkspace {
             return;
         }
         if self.dockspace.is_dragging() {
-            let origin = self.active_gesture_surface.map(|instance| instance.surface);
+            let origin = self.active_gesture_surface.map(SurfaceInstance::surface);
+            // A release consumes the last measured slots without scrolling again.
+            self.last_pointer_state = None;
             let updated = self.dispatch_drag_update(
                 surface,
                 window_pos,
@@ -843,11 +814,8 @@ impl DockWorkspace {
                     self.dockspace.cancel_drag();
                 }
             }
-        } else if let Some(press) = self.tab_press.take() {
-            self.clear_gesture_state();
-            self.finish_tab_press(press, window_pos, window, cx);
-            self.sync_and_notify(cx);
-            return;
+        } else if self.presses.captured().is_some() {
+            self.finish_tab_press(window_pos, window, cx);
         }
         self.clear_gesture_state();
         self.sync_and_notify(cx);

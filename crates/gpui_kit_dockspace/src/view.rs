@@ -59,7 +59,7 @@ impl DockSurfaceView {
         instance: SurfaceInstance,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(workspace, instance.surface, Some(instance), cx)
+        Self::build(workspace, instance.surface(), Some(instance), cx)
     }
 
     fn build(
@@ -121,7 +121,7 @@ impl Render for DockSurfaceView {
         };
         if self.instance != Some(instance) {
             self.instance = Some(instance);
-            self.surface = instance.surface;
+            self.surface = instance.surface();
             self.window_subscriptions = None;
         }
         let window_id = window.window_handle().window_id();
@@ -279,7 +279,7 @@ impl Render for ProvisionalDragView {
         });
         self.workspace.read(cx).skin().render_provisional_ghost(
             ProvisionalGhostContext {
-                surface: instance.surface,
+                surface: instance.surface(),
                 title: &self.title,
                 source: self.source,
                 preview,
