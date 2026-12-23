@@ -159,6 +159,31 @@ impl EguiDockWorkspace {
         for tree in docked_trees() {
             self.render_tree_borders(surface, avail, tree, false, ui, style);
         }
+        if let Some(rect) = zoom_restore_rect(solved, avail) {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(5),
+                style.theme.drawers.mode_pill_bg,
+                Stroke::new(
+                    style.metrics.border_width,
+                    style.theme.drawers.mode_pill_border,
+                ),
+                StrokeKind::Inside,
+            );
+            if action_button(
+                ui,
+                rect,
+                self.widget_id(("zoom_restore", surface)),
+                ActionIcon::Unzoom,
+                &style.labels.restore_container,
+                !self.gesture.blocks_widgets(),
+                style,
+            ) {
+                let _ = self.dockspace.unzoom(surface);
+                self.drain_core_outputs();
+                ui.ctx().request_repaint();
+            }
+        }
         for dock in &solved.edge_docks {
             let mut island_ui;
             let drawer_ui = if dock.is_island() {
@@ -948,4 +973,26 @@ const fn splitter_cursor(axis: Axis) -> CursorIcon {
         Axis::Horizontal => CursorIcon::ResizeHorizontal,
         Axis::Vertical => CursorIcon::ResizeVertical,
     }
+}
+
+fn zoom_restore_rect(solved: &SurfaceLayout, avail: Rect) -> Option<Rect> {
+    if solved.zoomed.is_none()
+        || solved
+            .main
+            .as_ref()
+            .is_some_and(|tree| tree.tabs.iter().any(|t| t.header_bounds.is_some()))
+    {
+        return None;
+    }
+    let bounds = to_egui_rect(solved.main_bounds, avail);
+    let size = bounds.size().min_elem().min(26.0);
+    if size <= 0.0 {
+        return None;
+    }
+    let inset = Vec2::splat(size * 0.5);
+    let center = match solved.direction {
+        dockspace::LayoutDirection::Ltr => bounds.right_top() + egui::vec2(-inset.x, inset.y),
+        dockspace::LayoutDirection::Rtl => bounds.left_top() + inset,
+    };
+    Some(Rect::from_center_size(center, Vec2::splat(size.min(20.0))))
 }

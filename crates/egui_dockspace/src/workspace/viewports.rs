@@ -858,13 +858,15 @@ impl EguiDockWorkspace {
                     {
                         if transition == ProvisionalTransition::ReleasePreviewIfHidden {
                             self.preview.release();
-                        } else if matches!(
-                            effect,
-                            DockEffect::SetSurfaceVisible {
-                                surface,
-                                visible: true,
-                            } if surface == prov.surface()
-                        ) {
+                        } else if prov.coordinator.desired().visible
+                            && matches!(
+                                effect,
+                                DockEffect::SetSurfaceVisible {
+                                    surface,
+                                    visible: true,
+                                } if surface == prov.surface()
+                            )
+                        {
                             self.preview.release();
                             if let Some(source) = self.dockspace.active_drag_source() {
                                 self.preview.acquire(&self.dockspace, source, None);
@@ -1072,4 +1074,92 @@ impl EguiDockWorkspace {
 
 pub(super) fn embedded_window_layer(viewport: ViewportId) -> LayerId {
     LayerId::new(Order::Middle, Id::unique(viewport))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{DockLayout, DockNode, DockPolicy, LogicalPoint, TabKey};
+
+    #[test]
+    fn failed_closed_provisional_does_not_reacquire_or_leak_preview_mount() {
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let prov_surface = SurfaceId::const_new::<99>();
+        let bounds = PhysicalRect::new(100.0, 100.0, 320.0, 240.0).unwrap();
+
+        let mut ws = EguiDockWorkspace::new(
+            DockLayout::single(DockNode::central_tabs([a, b])),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        let tabs = ws.dockspace.item_location(a).unwrap().node;
+        ws.dockspace
+            .begin_drag(
+                DragSource::Tab {
+                    tabs,
+                    key: TabKey::Item(a),
+                },
+                LogicalPoint::new(10.0, 10.0).unwrap(),
+                None,
+            )
+            .unwrap();
+        ws.drain_core_outputs();
+
+        // Creating a provisional surface acquires the exclusive PreviewMount lease.
+        ws.apply_core_effects(vec![DockEffect::CreateProvisionalSurface {
+            surface: prov_surface,
+            bounds,
+            title: None,
+        }]);
+        assert_eq!(ws.preview.omit_source(), Some(a));
+        assert!(ws.provisional.as_ref().unwrap().desired_visible());
+
+        // Normal hide -> show cycle releases and re-acquires as expected.
+        ws.apply_core_effects(vec![DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: false,
+        }]);
+        assert_eq!(ws.preview.omit_source(), None);
+        ws.apply_core_effects(vec![DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: true,
+        }]);
+        assert_eq!(ws.preview.omit_source(), Some(a));
+
+        // Latch fatal failure on ProvisionalCoordinator and release preview.
+        {
+            let prov = ws.provisional.as_mut().unwrap();
+            let target = prov
+                .coordinator
+                .pending_target()
+                .expect("initial target pending");
+            assert_eq!(
+                prov.coordinator.record_apply_result(target, false, true),
+                ProvisionalTransition::FailClosed
+            );
+        }
+        ws.preview.release();
+        assert!(!ws.provisional.as_ref().unwrap().desired_visible());
+        assert_eq!(ws.preview.omit_source(), None);
+        assert_eq!(ws.preview.live_item(), None);
+
+        // SetSurfaceVisible(true) after fail-closed must NOT re-acquire PreviewMount.
+        ws.apply_core_effects(vec![DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: true,
+        }]);
+        assert!(!ws.provisional.as_ref().unwrap().desired_visible());
+        assert_eq!(ws.preview.omit_source(), None);
+        assert_eq!(ws.preview.live_item(), None);
+
+        // Followed by SetSurfaceVisible(false) leaves PreviewMount completely clean.
+        ws.apply_core_effects(vec![DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: false,
+        }]);
+        assert!(!ws.provisional.as_ref().unwrap().desired_visible());
+        assert_eq!(ws.preview.omit_source(), None);
+        assert_eq!(ws.preview.live_item(), None);
+    }
 }
