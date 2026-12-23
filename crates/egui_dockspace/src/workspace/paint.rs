@@ -5,9 +5,8 @@ use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press};
 use crate::style::EguiDockStyle;
 use dockspace::{
-    Axis, DockSide, DragHoverState, DragModifiers, DragStatus, DragTarget, DropGuideButton,
-    GuideClusterScope, LayoutDirection, LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner,
-    SurfaceLayout,
+    Axis, DockSide, DragHoverState, DragModifiers, DragStatus, DropGuideButton, GuideClusterScope,
+    LayoutDirection, LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner, SurfaceLayout,
 };
 use dockspace_chrome::{ContentSlotSpec, SolvedEdgeStrip, SolvedSlot, solve_content_slots};
 use dockspace_host::drag::{DragHintKind, resolve_drag_pill};
@@ -293,7 +292,10 @@ impl EguiDockWorkspace {
                     style.labels.floating_hint.replace("{hint}", dock_hint),
                     Some(title.as_str()),
                 ),
-                (DragHoverState::Target, Some(DragHintKind::AltToRedock)) => {
+                (
+                    DragHoverState::Target,
+                    Some(DragHintKind::AltToRedock | DragHintKind::ReleaseToFloat),
+                ) => {
                     let hint = if modifiers.suppress_docking {
                         style.labels.floating_hint.replace("{hint}", dock_hint)
                     } else {
@@ -301,21 +303,10 @@ impl EguiDockWorkspace {
                     };
                     (hint, Some(title.as_str()))
                 }
-                (DragHoverState::Target, Some(DragHintKind::ReleaseToFloat)) => {
-                    let hint = if modifiers.suppress_docking {
-                        style.labels.floating_hint.replace("{hint}", dock_hint)
-                    } else if matches!(status.target, Some(DragTarget::ContainedFloat { .. }))
-                        || solved
-                            .overlay
-                            .as_ref()
-                            .is_some_and(|o| o.floating_preview.is_some())
-                    {
-                        style.labels.move_to_dock.clone()
-                    } else {
-                        style.labels.release_shift_float.clone()
-                    };
-                    (hint, Some(title.as_str()))
-                }
+                (DragHoverState::Target, Some(DragHintKind::ReleaseShiftToFloat)) => (
+                    style.labels.release_shift_float.clone(),
+                    Some(title.as_str()),
+                ),
                 (DragHoverState::Target, Some(DragHintKind::HoldShiftToFloat)) => {
                     (style.labels.shift_float.clone(), Some(title.as_str()))
                 }

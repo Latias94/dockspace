@@ -13,7 +13,7 @@ use crate::multiview::{
 #[cfg(feature = "native-multiview")]
 use crate::multiview::{
     NativePlacementUpdate, NativeViewportHandles, apply_native_viewport_placement,
-    apply_provisional_window_update, native_viewport_placement,
+    apply_provisional_window_update, native_viewport_placement, provisional_needs_x11_reapply,
 };
 use crate::pane::PaneViewer;
 use dockspace::{
@@ -395,7 +395,15 @@ impl EguiDockWorkspace {
                         && let Some(state) = &mut self.provisional
                     {
                         state.coordinator.set_native_managed(true);
-                        if let Some(target) = state.coordinator.pending_target() {
+                        let x11_reconnected = provisional_needs_x11_reapply(
+                            &state.native_state,
+                            dockspace_os::x11_connection_generation(),
+                        );
+                        let target = state
+                            .coordinator
+                            .pending_target()
+                            .or_else(|| x11_reconnected.then(|| state.coordinator.desired()));
+                        if let Some(target) = target {
                             let ok = apply_provisional_window_update(
                                 handles,
                                 prov_vid,

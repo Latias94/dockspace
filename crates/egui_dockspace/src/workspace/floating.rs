@@ -359,6 +359,10 @@ impl EguiDockWorkspace {
             title_bg,
         );
         if let Some(header) = &header {
+            let chrome = self.chrome_states.entry(surface).or_default();
+            for &action in &header.trailing_actions {
+                chrome.register_floating_action(fl.id, action);
+            }
             let dirty = title_target.is_some_and(|(_, key)| self.tab_is_dirty(key, viewer));
             let slots = header.content_slots(
                 header.bounds,
