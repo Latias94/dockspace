@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/gpui_kit_dockspace/badge.svg)](https://docs.rs/gpui_kit_dockspace)
 [![License](https://img.shields.io/crates/l/gpui_kit_dockspace.svg)](#license)
 
-Flagship GPUI + [`gpui-kit 1.0`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.95+`, Edition 2024).
+Flagship GPUI + [`gpui-kit 1.1`](https://github.com/longbridge/gpui-kit) adapter for [`dockspace`](../dockspace) (`#![forbid(unsafe_code)]`, Rust `1.95+`, Edition 2024).
 
 ### Flagship Workbench (floating move & Dock Back, 5-way compass, 2×2 Grid 4-way junction, EdgeDock, Dark/Light theme)
 
@@ -16,7 +16,7 @@ Flagship GPUI + [`gpui-kit 1.0`](https://github.com/longbridge/gpui-kit) adapter
 
 ## Highlights
 
-- **Dual GPUI backend (`gpui-kit 1.0`)**: supports both official `gpui 0.3.0` (`gpui-pre` default feature) and `gpui-fast 0.1.23` transparently via `gpui-kit`.
+- **Dual GPUI backend (`gpui-kit 1.1`)**: supports both official `gpui 0.3.0` (`gpui-pre` default feature) and `gpui-fast 0.1.24` transparently via `gpui-kit`.
 - **Zero-frame resize lag**: solves `dockspace::SurfaceLayout` directly inside `gpui::Element::prepaint` using exact current frame `Bounds<Pixels>`.
 - **Native `gpui-component` chrome & layered theming**: renders `TabBar`, `Tab`, `Button`, `PopupMenu`, and `Theme` via pluggable `DockChromeSkin` (`GpuiKitDockSkin`) with `DockPalette`, 6 zero-dead-token semantic groups (`surfaces`, `tabs`, `splitters`, `drawers`, `floating`, `overlays`), `DockThemeSource::{FollowKit, FollowKitWith, Fixed}`, `DockChromeMetrics`, localizable `DockSkinLabels`, optional `serde` typed sparse patches (`DockStylePatch`), `ActiveTab`/`TabBar` indicators across all 6 native `TabVariant`s, transparent canvas support, and custom empty/missing/handle hooks. See [`docs/THEMING.md`](../../docs/THEMING.md).
 - **Real measured tab slots & modal safety**: measures exact prepainted tab & suffix rects via `TabSlotRecorder`, clips panes and floating frames with `Window::with_content_mask`, blocks `ScrollEvent`/`PinchEvent` during drag/resize, cancels gestures on `Escape`/blur/right-click/lost-button, and exposes `surface_origin` + `occlusion_bounds` for host canvas overlays.
@@ -61,7 +61,7 @@ gpui_kit_dockspace = { version = "0.11", default-features = false, features = ["
 | Feature | Default | Description |
 | --- | --- | --- |
 | `gpui-pre` | Yes | Official standalone GPUI backend (`gpui 0.3.0` + `gpui_platform 0.3.0`) via `gpui-kit/gpui-pre` |
-| `gpui-fast` | No | GPUI Fast backend (`gpui-fast 0.1.23`) via `gpui-kit/gpui-fast` (use with `default-features = false`) |
+| `gpui-fast` | No | GPUI Fast backend (`gpui-fast 0.1.24`) via `gpui-kit/gpui-fast` (use with `default-features = false`) |
 | `motion` | Yes | Smooth analytic spring/bezier transitions synced with `cx.reduce_motion()` |
 | `serde` | No | Schema v4 flat-arena `DockWorkspace::save_document` / `load_document` and `DockStyle` / `DockStylePatch` (`[h, s, l, a]` + CSS hex) |
 | `x11` | No | Forwards X11 support to `dockspace_os` and `gpui-kit` on Linux |

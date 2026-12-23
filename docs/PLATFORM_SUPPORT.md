@@ -41,7 +41,7 @@ All `dockspace_os` desktop coordinates use a **global top-left origin** (negativ
 
 ## Feature selection for `gpui_kit_dockspace`
 
-- Targets `gpui-kit 1.0` (`rust-version = "1.95"`, `#![forbid(unsafe_code)]`). Default features enable `gpui-pre` (official standalone `gpui 0.3.0`) and `motion`.
+- Targets `gpui-kit 1.1` (`rust-version = "1.95"`, `#![forbid(unsafe_code)]`). Default features enable `gpui-pre` (official standalone `gpui 0.3.0`) and `motion`.
 - **Consuming with `gpui-fast`**: disable default features so `gpui-pre` / official `gpui 0.3` is never pulled into your dependency graph:
 
 ```toml

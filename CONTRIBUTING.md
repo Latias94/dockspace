@@ -12,7 +12,7 @@ Use Rust `1.88+` for core/chrome/host/os crates (`1.95+` when building `gpui_doc
 | `crates/dockspace_os` | Thin zero-fork OS desktop probing, `MonitorCache`, `DesktopSampler`, `apply_provisional_delta`, & window-control bridge over lifetime-bound `raw-window-handle` |
 | `crates/gpui_dockspace` | Official pure `gpui 0.3` adapter with vector icons, `DefaultGpuiDockSkin`, and native multi-window tear-off (`#![forbid(unsafe_code)]`) |
 | `crates/egui_dockspace` | Official zero-fork `egui 0.38` / `eframe 0.38` adapter with `wasm32` support, `show_viewport_immediate` pop-outs, and opt-in `NativeViewportHandles` live tear-off (`#![forbid(unsafe_code)]`) |
-| `crates/gpui_kit_dockspace` | Standalone dual-backend (`gpui-pre` -> official `gpui 0.3` / `gpui-fast`, `gpui-kit 1.0`) GPUI + `gpui-component` adapter (`#![forbid(unsafe_code)]`) |
+| `crates/gpui_kit_dockspace` | Standalone dual-backend (`gpui-pre` -> official `gpui 0.3` / `gpui-fast`, `gpui-kit 1.1`) GPUI + `gpui-component` adapter (`#![forbid(unsafe_code)]`) |
 | `patches` | Optional upstreamable ~85-line `eframe-0.38-viewport-handles.patch` applied locally via `scripts/apply_eframe_patch.py` |
 | `integration/gpui-demo` | Standalone Relay Workbench showcasing `gpui_dockspace` on `gpui 0.3` |
 | `integration/eframe-multiview-demo` | Standalone demo verifying optional patched `eframe 0.38` live OS tear-off without touching the root `Cargo.lock` |

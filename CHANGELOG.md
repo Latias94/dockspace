@@ -39,6 +39,8 @@ Major lockstep **Host Coordination (`dockspace_host`), Zero-Allocation Solving, 
   - `gesture`, `drag`, `timing`, `windows`: `GestureCoordinator`, `GesturePhase`, `DragPillDescriptor` / `resolve_drag_pill` / `resolve_external_tab_slot`, `FrameDemand` / `FrameTimer` / `HoverRevealTimer` (`DEFAULT_HOVER_REVEAL_DELAY`), `PlacementSync`, `PreviewMount`, and `prune_node_map` / `prune_surface_map`.
 - **OS multiview hardening (`dockspace_os`)**:
   - Added lock-free `MonitorCache` (250ms TTL, monotonic refresh sequences, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity vs geometry probing), ordered retryable `apply_provisional_delta` (passthrough & placement before first show), and X11 mutex poison recovery with monotonic `x11_connection_generation()` invalidation.
+- **Dependency upgrades**:
+  - Upgraded `gpui_kit_dockspace` to `gpui-kit 1.1.0` (`gpui-base 1.1`, `gpui-component 1.1`, `gpui-kit-assets 1.1`, and `gpui-fast 0.1.24`), `thiserror` to `2.0.23`, and refreshed lockfiles to the latest MSRV-compatible transitive crates across all workspaces.
 - **Host Integration Guide & ADR-0011**:
   - Added [`docs/HOST_INTEGRATION_GUIDE.md`](docs/HOST_INTEGRATION_GUIDE.md) (crate tier selection, 4-layer ownership table, zero-alloc frame loop blueprint, custom vs native tab strips, and all 14 mandatory cross-adapter invariants) and [`docs/adr/0011-v011-host-coordination-and-zero-alloc-solving.md`](docs/adr/0011-v011-host-coordination-and-zero-alloc-solving.md).
 

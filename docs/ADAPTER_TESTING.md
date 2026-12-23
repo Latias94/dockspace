@@ -79,11 +79,11 @@ cargo nextest run --locked --manifest-path crates/dockspace/tests/allocations/Ca
 cargo nextest run --locked -p gpui_dockspace
 cargo nextest run --locked -p gpui_dockspace --test ui_monkey --test multiview_stress --test motion_interrupt
 
-# Flagship gpui-kit 1.0 adapter on default gpui-pre backend (official gpui 0.3.0)
+# Flagship gpui-kit 1.1 adapter on default gpui-pre backend (official gpui 0.3.0)
 cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview
 cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview --test ui_monkey --test multiview_stress --test motion_interrupt
 
-# Flagship gpui-kit 1.0 adapter on gpui-fast backend (with and without native-multiview)
+# Flagship gpui-kit 1.1 adapter on gpui-fast backend (with and without native-multiview)
 cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview
 cargo nextest run --locked --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support
 

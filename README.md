@@ -9,13 +9,13 @@ Dockspace is a renderer-neutral docking layout, constraint solver, gesture, and 
 
 [Docs](docs/README.md) · [Host Integration Guide](docs/HOST_INTEGRATION_GUIDE.md) · [Theming](docs/THEMING.md) · [Examples](docs/EXAMPLES.md) · [Platform Support](docs/PLATFORM_SUPPORT.md) · [ADR-0011](docs/adr/0011-v011-host-coordination-and-zero-alloc-solving.md) · [Changelog](CHANGELOG.md)
 
-`Rust 1.88+ Core / 1.95+ gpui, gpui-kit & egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui 0.3` · `gpui-kit 1.0` · `egui / eframe 0.38`
+`Rust 1.88+ Core / 1.95+ gpui, gpui-kit & egui (Edition 2024)` · `#![forbid(unsafe_code)]` Core & Adapters · `gpui 0.3` · `gpui-kit 1.1` · `egui / eframe 0.38`
 
 <p align="center">
   <img src="screenshots/gpui-workbench.gif" alt="Dockspace official GPUI 0.3 Relay Workbench: pure GPUI docking, 5-way compass split, 2x2 shared-track telemetry grid 4-way junction resize, collapsible EdgeDocks, contained floating palette, and Dark/Light themes" width="100%">
 </p>
 
-| `gpui-kit 1.0` (`gpui_kit_dockspace`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
+| `gpui-kit 1.1` (`gpui_kit_dockspace`) | `egui 0.38` / `eframe 0.38` (`egui_dockspace`) |
 | :---: | :---: |
 | ![Dockspace gpui-kit workbench: contained floating move and Dock Back, 5-way compass split, 2x2 Grid 4-way junction resize, collapsible EdgeDock, and Dark/Light theme switch](screenshots/workbench.gif) | ![Dockspace egui/eframe workbench: floating frame move, Telemetry 2x2 4-way junction resize, 5-way compass split, collapsible EdgeDock, and Dark/Light theme](screenshots/egui-workbench.gif) |
 
@@ -36,7 +36,7 @@ Dockspace `0.11` is a clean, sharply layered 7-crate architecture providing Dear
 | [`dockspace_host`](crates/dockspace_host) | Toolkit-independent session boundaries (`SessionState`), primary shutdown close cascades (`CloseCoordinator`), deferred drop guards (`PendingDropGuard`), `ChromeInputStateMachine` / `PressTracker`, `GestureCoordinator`, drag-pill descriptors, `HoverRevealTimer` / `FrameDemand`, `PlacementSync`, and exclusive `PreviewMount` leases | `#![forbid(unsafe_code)]`, `default = []` depends only on `dockspace` (+ optional `chrome`, `serde`), zero GUI/OS/clock/`serde_json` deps |
 | [`dockspace_os`](crates/dockspace_os) | Thin `raw-window-handle` OS desktop cursor, lock-free `MonitorCache`, `DesktopSampler`, ordered `apply_provisional_delta`, Z-order hit-testing, X11 poison recovery + generation tracking, window state control, and hit-test-passthrough window control (`Win32`, `AppKit`, optional `X11`) | Isolated FFI leaf crate; graceful fallback on Wayland/WASM |
 | [`gpui_dockspace`](crates/gpui_dockspace) | Official pure **`gpui 0.3`** adapter: 7-group semantic theming & sparse `serde` patches, `DefaultGpuiDockSkin` + pluggable `DockChromeSkin`, 0-frame-lag `Element::prepaint`, occlusion-safe drop hit-testing, exclusive live ghost preview, and `SurfaceInstanceId`-guarded async multi-window pop-outs | `#![forbid(unsafe_code)]`, `gpui 0.3` + `dockspace_chrome` + `dockspace_host` + optional `dockspace_os` |
-| [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | GPUI + `gpui-component` (`gpui-kit 1.0`) adapter: dual backend (`gpui-pre` over official `gpui 0.3` by default, or opt-in `gpui-fast 0.1.23`), 6-group semantic theming & `DockThemeSource` host-following/fixed modes, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit 1.0` + `dockspace_chrome` + `dockspace_host` + optional `dockspace_os` |
+| [`gpui_kit_dockspace`](crates/gpui_kit_dockspace) | GPUI + `gpui-component` (`gpui-kit 1.1`) adapter: dual backend (`gpui-pre` over official `gpui 0.3` by default, or opt-in `gpui-fast 0.1.24`), 6-group semantic theming & `DockThemeSource` host-following/fixed modes, native `TabBar`/`Button`/`PopupMenu`/`Theme`, `with_content_mask`, `Root` occlusion safety, multi-window pop-out & live tear-off | `#![forbid(unsafe_code)]`, `gpui-kit 1.1` + `dockspace_chrome` + `dockspace_host` + optional `dockspace_os` |
 | [`egui_dockspace`](crates/egui_dockspace) | Official `egui 0.38` / `eframe 0.38` adapter: 7-group semantic theming & dynamic `Visuals`-following customizers, multi-workspace isolation, single-window docking + `Area`-ordered contained floats + `show_viewport_immediate` OS pop-outs (`wasm32`-ready), plus opt-in `NativeViewportHandles` + `dockspace_os` live OS tear-off | `#![forbid(unsafe_code)]`, `egui` + `dockspace_chrome` + `dockspace_host` + optional `eframe`/`dockspace_os` |
 
 ## Capabilities
@@ -220,7 +220,7 @@ cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host --all-featur
 # Headless official GPUI 0.3 integration tests
 cargo nextest run -p gpui_dockspace --all-features
 
-# Headless gpui-kit 1.0 integration tests on gpui-pre (official gpui 0.3) and gpui-fast
+# Headless gpui-kit 1.1 integration tests on gpui-pre (official gpui 0.3) and gpui-fast
 cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview,test-support
 cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
 
