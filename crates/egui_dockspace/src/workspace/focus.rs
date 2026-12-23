@@ -349,16 +349,9 @@ impl EguiDockWorkspace {
                     .is_ok(),
                 DockAction::Close(scope) => self.request_interactive_close(scope, viewer).is_ok(),
                 DockAction::Zoom(surf, target) => {
-                    let allowed = match target {
-                        ZoomTarget::Item(item) => viewer.zoomable(item),
-                        ZoomTarget::Node(node) => self
-                            .dockspace
-                            .selected_tab(node)
-                            .and_then(TabKey::item)
-                            .is_none_or(|item| viewer.zoomable(item)),
-                        ZoomTarget::Root(_) => true,
-                    };
-                    if allowed && self.dockspace.zoom(surf, target).is_ok() {
+                    if super::viewer_allows_zoom(&self.dockspace, target, None, viewer)
+                        && self.dockspace.zoom(surf, target).is_ok()
+                    {
                         self.drain_core_outputs();
                         if let Some(ctx) = ctx {
                             ctx.request_repaint();

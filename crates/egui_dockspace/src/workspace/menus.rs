@@ -142,18 +142,8 @@ impl<V: PaneViewer> MenuHostPolicy for EguiMenuPolicy<'_, V> {
     }
 
     fn can_zoom(&self, core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
-        if core.can_zoom(surface, target).is_err() {
-            return false;
-        }
-        match target {
-            ZoomTarget::Item(item) => self.viewer.zoomable(item),
-            ZoomTarget::Node(node) => self
-                .target_key
-                .or_else(|| core.selected_tab(node))
-                .and_then(TabKey::item)
-                .is_none_or(|item| self.viewer.zoomable(item)),
-            ZoomTarget::Root(_) => true,
-        }
+        core.can_zoom(surface, target).is_ok()
+            && super::viewer_allows_zoom(core, target, self.target_key, self.viewer)
     }
 
     fn can_pop_out(&self, core: &Dockspace, surface: SurfaceId, source: DragSource) -> bool {

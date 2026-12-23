@@ -7943,3 +7943,448 @@ fn closing_tab_in_overflow_menu_updates_a11y_tree_in_same_frame() {
         "popup row set size must immediately reflect the closed tab"
     );
 }
+
+#[test]
+fn bare_pane_floating_zoom_shows_rtl_aware_restore_pill_and_unzooms_on_click() {
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+    use egui_dockspace::dockspace_host::a11y::{A11yActionOwner, A11yIdentity, A11yTree};
+
+    let main_item = ItemId::const_new::<1>();
+    let bare_item = ItemId::const_new::<2>();
+    let split_left = ItemId::const_new::<3>();
+    let split_right = ItemId::const_new::<4>();
+    let bare_fid = FloatingId::const_new::<1>();
+    let split_fid = FloatingId::const_new::<2>();
+    let split_root = RootId::const_new::<3>();
+
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let split_node = DockNode::split(
+            Axis::Horizontal,
+            [
+                (DockNode::pane(split_left), 0.5),
+                (DockNode::pane(split_right), 0.5),
+            ],
+        )
+        .unwrap();
+        let surface = DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+        )
+        .with_floating(FloatingSpec::new(
+            bare_fid,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(bare_item))
+                .with_title("Bare Float"),
+            LogicalRect::new(40.0, 60.0, 300.0, 220.0).unwrap(),
+        ))
+        .with_floating(FloatingSpec::new(
+            split_fid,
+            DockRoot::new(split_root, split_node).with_title("Split Float"),
+            LogicalRect::new(400.0, 60.0, 360.0, 220.0).unwrap(),
+        ));
+
+        let mut ws =
+            EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default())
+                .unwrap();
+        let style = EguiDockStyle::default();
+        ws.set_style(style.clone());
+        ws.set_direction(direction);
+        let mut viewer = TestViewer::new(&[
+            (main_item, "Main"),
+            (bare_item, "Bare"),
+            (split_left, "SplitLeft"),
+            (split_right, "SplitRight"),
+        ]);
+        let mut h = HeadlessHarness::new(900.0, 600.0);
+        let idle = h.step_idle(&mut ws, &mut viewer);
+
+        let find_restore_pill = |ws: &EguiDockWorkspace, frame: &FullOutput| -> Option<Rect> {
+            let main_bounds = ws.last_layout(MAIN_SURFACE).unwrap().main_bounds;
+            let main_rect = Rect::from_min_size(
+                Pos2::new(main_bounds.x() as f32, main_bounds.y() as f32),
+                Vec2::new(main_bounds.width() as f32, main_bounds.height() as f32),
+            );
+            painted_rects(frame)
+                .find(|r| {
+                    r.fill == style.theme.drawers.mode_pill_bg
+                        && (r.rect.width() - 20.0).abs() < 0.01
+                        && (r.rect.height() - 20.0).abs() < 0.01
+                        && main_rect.contains_rect(r.rect)
+                })
+                .map(|r| r.rect)
+        };
+
+        assert!(
+            find_restore_pill(&ws, &idle).is_none(),
+            "fallback restore pill must not render when unzoomed ({direction:?})"
+        );
+
+        // Normal zoomed Tabs container already renders its own tab header Unzoom button.
+        let main_tabs = ws.dockspace().item_location(main_item).unwrap().node;
+        ws.dockspace_mut()
+            .zoom(MAIN_SURFACE, ZoomTarget::Node(main_tabs))
+            .unwrap();
+        let tabs_zoomed = h.step_idle(&mut ws, &mut viewer);
+        assert!(
+            find_restore_pill(&ws, &tabs_zoomed).is_none(),
+            "normal zoomed Tabs container with visible header must remain untouched ({direction:?})"
+        );
+        ws.dockspace_mut().unzoom(MAIN_SURFACE).unwrap();
+        h.step_idle(&mut ws, &mut viewer);
+
+        let action_center = |ws: &EguiDockWorkspace, fid: FloatingId, action: HeaderActionId| {
+            let mut tree = A11yTree::new();
+            assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+            let idx = tree
+                .find(A11yIdentity::HeaderAction(
+                    A11yActionOwner::Floating(fid),
+                    action,
+                ))
+                .expect("floating header action in a11y tree");
+            rect_center(tree.get(idx).unwrap().bounds)
+        };
+
+        // 1. Zoom bare-pane floating window via its floating menu -> fallback pill appears & unzooms.
+        let bare_menu_btn = action_center(&ws, bare_fid, HeaderActionId::PaneMenu);
+        h.click(&mut ws, &mut viewer, bare_menu_btn);
+        let bare_menu = h.step_idle(&mut ws, &mut viewer);
+        let zoom_pos = text_center(&bare_menu, "Zoom").expect("Zoom in bare-pane float menu");
+        h.click(&mut ws, &mut viewer, zoom_pos);
+        let zoomed_frame = h.step_idle(&mut ws, &mut viewer);
+        assert_eq!(
+            ws.dockspace().zoomed(MAIN_SURFACE),
+            Some(ZoomTarget::Item(bare_item))
+        );
+        assert_eq!(ws.last_layout(MAIN_SURFACE).unwrap().contained.len(), 0);
+        assert_eq!(main_tree(&ws).tabs.len(), 0);
+
+        let main_bounds = ws.last_layout(MAIN_SURFACE).unwrap().main_bounds;
+        let pill = find_restore_pill(&ws, &zoomed_frame)
+            .expect("bare-pane zoomed surface must render fallback restore pill");
+        assert!(
+            pill.center().y < main_bounds.y() as f32 + 30.0,
+            "restore pill must sit near top edge ({direction:?}): {pill:?}"
+        );
+        match direction {
+            LayoutDirection::Ltr => assert!(
+                pill.center().x > main_bounds.max().x() as f32 - 30.0,
+                "LTR restore pill must sit at top-right: {pill:?}"
+            ),
+            LayoutDirection::Rtl => assert!(
+                pill.center().x < main_bounds.x() as f32 + 30.0,
+                "RTL restore pill must sit at top-left: {pill:?}"
+            ),
+        }
+
+        h.click(&mut ws, &mut viewer, pill.center());
+        let restored = h.step_idle(&mut ws, &mut viewer);
+        assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+        assert!(
+            ws.last_layout(MAIN_SURFACE)
+                .unwrap()
+                .floating(bare_fid)
+                .is_some()
+        );
+        assert!(find_restore_pill(&ws, &restored).is_none());
+
+        // 2. Zoom headerless-split floating window via its floating menu -> fallback pill appears & unzooms.
+        let split_menu_btn = action_center(&ws, split_fid, HeaderActionId::PaneMenu);
+        h.click(&mut ws, &mut viewer, split_menu_btn);
+        let split_menu = h.step_idle(&mut ws, &mut viewer);
+        let split_zoom_pos =
+            text_center(&split_menu, "Zoom").expect("Zoom in headerless-split float menu");
+        h.click(&mut ws, &mut viewer, split_zoom_pos);
+        let split_zoomed = h.step_idle(&mut ws, &mut viewer);
+        assert_eq!(
+            ws.dockspace().zoomed(MAIN_SURFACE),
+            Some(ZoomTarget::Root(split_root))
+        );
+        let split_pill = find_restore_pill(&ws, &split_zoomed)
+            .expect("headerless-split zoomed surface must render fallback restore pill");
+        h.click(&mut ws, &mut viewer, split_pill.center());
+        h.step_idle(&mut ws, &mut viewer);
+        assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+        assert!(
+            ws.last_layout(MAIN_SURFACE)
+                .unwrap()
+                .floating(split_fid)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn viewer_zoomable_enforced_for_root_floating_focus_command_and_layout_tabs() {
+    use egui_dockspace::dockspace_chrome::HeaderActionId;
+    use egui_dockspace::dockspace_host::a11y::{A11yActionOwner, A11yIdentity, A11yTree};
+    use egui_dockspace::dockspace_host::focus::FocusCommand;
+
+    let plain = ItemId::const_new::<1>();
+    let layout_ok = ItemId::const_new::<2>();
+    let layout_fixed = ItemId::const_new::<3>();
+    let float_ok = ItemId::const_new::<4>();
+    let float_fixed = ItemId::const_new::<5>();
+    let bare_fixed = ItemId::const_new::<6>();
+    let split_fid = FloatingId::const_new::<1>();
+    let bare_fid = FloatingId::const_new::<2>();
+
+    let sub_layout = DockNode::split(
+        Axis::Horizontal,
+        [
+            (DockNode::pane(layout_ok), 0.5),
+            (DockNode::pane(layout_fixed), 0.5),
+        ],
+    )
+    .unwrap();
+    let float_split = DockNode::split(
+        Axis::Horizontal,
+        [
+            (DockNode::pane(float_ok), 0.5),
+            (DockNode::pane(float_fixed), 0.5),
+        ],
+    )
+    .unwrap();
+
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::central_composed_tabs([plain.into(), sub_layout.named_tab("SubLayout")])
+                .with_selected(1),
+        ),
+    )
+    .with_floating(FloatingSpec::new(
+        split_fid,
+        DockRoot::new(RootId::const_new::<2>(), float_split).with_title("Split Float"),
+        LogicalRect::new(40.0, 260.0, 360.0, 220.0).unwrap(),
+    ))
+    .with_floating(FloatingSpec::new(
+        bare_fid,
+        DockRoot::new(RootId::const_new::<3>(), DockNode::pane(bare_fixed))
+            .with_title("Fixed Bare"),
+        LogicalRect::new(460.0, 260.0, 320.0, 220.0).unwrap(),
+    ));
+
+    let mut ws =
+        EguiDockWorkspace::new(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[
+        (plain, "Plain"),
+        (layout_ok, "LayoutOk"),
+        (layout_fixed, "LayoutFixed"),
+        (float_ok, "FloatOk"),
+        (float_fixed, "FloatFixed"),
+        (bare_fixed, "BareFixed"),
+    ]);
+    viewer.non_zoomable.insert(layout_fixed);
+    viewer.non_zoomable.insert(float_fixed);
+    viewer.non_zoomable.insert(bare_fixed);
+
+    let mut h = HeadlessHarness::new(920.0, 620.0);
+    h.step_idle(&mut ws, &mut viewer);
+
+    let tabs_node = main_tree(&ws).tabs[0].node;
+    let layout_key = main_tree(&ws).tabs[0]
+        .selected
+        .expect("selected layout tab key");
+    assert!(matches!(layout_key, TabKey::Layout(_)));
+
+    // 1. Selected nested TabKey::Layout containing a non-zoomable item:
+    //    - header Zoom button is omitted
+    //    - double-click does not zoom
+    //    - tab context menu and panel actions menu omit Zoom
+    //    - FocusCommand::ToggleZoom rejects zoom
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_none(),
+        "nested layout tab containing non-zoomable item must not expose header Zoom button"
+    );
+
+    let layout_tab_center = tab_body_center(&ws, MAIN_SURFACE, tabs_node, layout_key);
+    h.double_click(&mut ws, &mut viewer, layout_tab_center);
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        None,
+        "double-clicking non-zoomable layout tab must not zoom"
+    );
+
+    h.right_click(&mut ws, &mut viewer, layout_tab_center);
+    let tab_ctx = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&tab_ctx, "Zoom").is_none(),
+        "tab context menu for non-zoomable layout tab must omit Zoom"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    let panel_menu_btn = rect_center(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::PaneMenu)
+            .expect("panel actions button"),
+    );
+    h.click(&mut ws, &mut viewer, panel_menu_btn);
+    let panel_menu = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&panel_menu, "Zoom").is_none(),
+        "panel actions menu must omit Zoom while non-zoomable layout tab is selected"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    assert!(
+        !ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer),
+        "FocusCommand::ToggleZoom must reject non-zoomable nested layout tab"
+    );
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+
+    // 2. Switch to zoomable plain tab:
+    //    - header Zoom button appears and ToggleZoom works
+    //    - right-clicking the UNSELECTED non-zoomable layout tab still omits Zoom
+    let plain_tab_center = tab_body_center(&ws, MAIN_SURFACE, tabs_node, TabKey::Item(plain));
+    h.click(&mut ws, &mut viewer, plain_tab_center);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_some(),
+        "zoomable plain tab must expose header Zoom button"
+    );
+    let layout_tab_center = tab_body_center(&ws, MAIN_SURFACE, tabs_node, layout_key);
+    h.right_click(&mut ws, &mut viewer, layout_tab_center);
+    let unselected_layout_ctx = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&unselected_layout_ctx, "Zoom").is_none(),
+        "right-clicking unselected non-zoomable layout tab must still omit Zoom"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(tabs_node))
+    );
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+
+    // 3. ZoomTarget::Root floating menu omits Zoom when any item in the floating root is non-zoomable.
+    let float_action_center = |ws: &EguiDockWorkspace, fid: FloatingId, action: HeaderActionId| {
+        let mut tree = A11yTree::new();
+        assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+        let idx = tree
+            .find(A11yIdentity::HeaderAction(
+                A11yActionOwner::Floating(fid),
+                action,
+            ))
+            .expect("floating header action in a11y tree");
+        rect_center(tree.get(idx).unwrap().bounds)
+    };
+
+    let split_menu_btn = float_action_center(&ws, split_fid, HeaderActionId::PaneMenu);
+    h.click(&mut ws, &mut viewer, split_menu_btn);
+    let split_menu = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&split_menu, "Zoom").is_none(),
+        "ZoomTarget::Root floating menu must omit Zoom when a contained pane is non-zoomable"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    // Allowing float_fixed restores Zoom on the exact same ZoomTarget::Root floating menu.
+    viewer.non_zoomable.remove(&float_fixed);
+    h.step_idle(&mut ws, &mut viewer);
+    let split_menu_btn = float_action_center(&ws, split_fid, HeaderActionId::PaneMenu);
+    h.click(&mut ws, &mut viewer, split_menu_btn);
+    let split_menu_enabled = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&split_menu_enabled, "Zoom").is_some(),
+        "ZoomTarget::Root floating menu must show Zoom once all contained panes are zoomable"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    // 4. Bare-pane floating window with non-zoomable item rejects both menu Zoom and ToggleZoom.
+    let bare_menu_btn = float_action_center(&ws, bare_fid, HeaderActionId::PaneMenu);
+    h.click(&mut ws, &mut viewer, bare_menu_btn);
+    let bare_menu = h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        text_center(&bare_menu, "Zoom").is_none(),
+        "non-zoomable bare-pane float menu must omit Zoom"
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        1.0 / 60.0,
+    );
+    h.step_idle(&mut ws, &mut viewer);
+
+    let bare_pane_center = rect_center(
+        ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .pane(bare_fixed)
+            .unwrap()
+            .clip_bounds,
+    );
+    h.click(&mut ws, &mut viewer, bare_pane_center);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        !ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer),
+        "FocusCommand::ToggleZoom must reject non-zoomable bare pane"
+    );
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+
+    // 5. Once layout_fixed becomes zoomable, selecting SubLayout exposes Zoom and ToggleZoom works.
+    viewer.non_zoomable.remove(&layout_fixed);
+    let layout_tab_center = tab_body_center(&ws, MAIN_SURFACE, tabs_node, layout_key);
+    h.click(&mut ws, &mut viewer, layout_tab_center);
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(
+        ws.last_tab_strip(MAIN_SURFACE, tabs_node)
+            .unwrap()
+            .action_bounds(HeaderActionId::Zoom)
+            .is_some(),
+        "layout tab must expose header Zoom once all contained items are zoomable"
+    );
+    assert!(ws.dispatch_focus_command(MAIN_SURFACE, FocusCommand::ToggleZoom, &mut viewer));
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Node(tabs_node))
+    );
+}

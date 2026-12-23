@@ -992,12 +992,9 @@ impl EguiDockWorkspace {
         if is_target {
             Some(ActionIcon::Unzoom)
         } else {
-            (key.and_then(TabKey::item)
-                .is_none_or(|id| viewer.zoomable(id))
-                && self
-                    .dockspace
-                    .can_zoom(surface, ZoomTarget::Node(tabs.node))
-                    .is_ok())
+            let target = ZoomTarget::Node(tabs.node);
+            (super::viewer_allows_zoom(&self.dockspace, target, key, viewer)
+                && self.dockspace.can_zoom(surface, target).is_ok())
             .then_some(ActionIcon::Zoom)
         }
     }
