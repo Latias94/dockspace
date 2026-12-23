@@ -1,0 +1,246 @@
+use super::*;
+
+pub(super) fn drawer_mode_control(
+    ws: &DockWorkspace,
+    surface: SurfaceId,
+    dock: &SolvedEdgeDock,
+) -> Option<Control> {
+    if !dock.allow_mode_change {
+        return None;
+    }
+    let committed = ws
+        .core
+        .edge_dock_mode(surface, dock.side)
+        .unwrap_or(dock.mode);
+    let (icon, label, mode) = if committed == dockspace::EdgeDockMode::Island {
+        (
+            DockIcon::DockBack,
+            ws.labels().dock_drawer.clone(),
+            dockspace::EdgeDockMode::Docked,
+        )
+    } else {
+        (
+            DockIcon::Float,
+            ws.labels().island_drawer.clone(),
+            dockspace::EdgeDockMode::Island,
+        )
+    };
+    Some((
+        icon,
+        label,
+        true,
+        Action::Dock(DockAction::SetEdgeDockMode(surface, dock.side, mode)),
+    ))
+}
+
+pub(super) fn floating_panel(floating: &SolvedFloating) -> Option<(NodeId, TabKey)> {
+    match floating.title_target()? {
+        dockspace::FloatingTitleTarget::Tab { tabs, key } => Some((tabs, key)),
+        dockspace::FloatingTitleTarget::Pane(item) => floating
+            .tree
+            .panes
+            .iter()
+            .find(|p| p.item == item)
+            .map(|pane| (pane.node, item.into())),
+    }
+}
+
+pub(super) fn floating_controls(
+    ws: &DockWorkspace,
+    surface: SurfaceId,
+    floating: &SolvedFloating,
+    labels: &DockSkinLabels,
+    cx: &App,
+) -> [Control; 3] {
+    let source = DragSource::Floating(floating.id);
+    let scope = CloseScope::Root(floating.root);
+    [
+        (
+            DockIcon::DockBack,
+            labels.dock_back.clone(),
+            ws.core.can_dock_floating_back(surface, floating.id).is_ok(),
+            Action::Dock(DockAction::DockFloatingBack(surface, floating.id)),
+        ),
+        (
+            DockIcon::PopOut,
+            labels.pop_out.clone(),
+            ws.core.can_pop_out(source).is_ok() && ws.require_floatable(source, cx).is_ok(),
+            Action::Dock(DockAction::PopOut(source)),
+        ),
+        (
+            DockIcon::Close,
+            labels.close.clone(),
+            ws.can_close_scope(scope, cx),
+            Action::Dock(DockAction::Close(scope)),
+        ),
+    ]
+}
+
+fn control_bounds(bounds: LogicalRect, clip: LogicalRect) -> Option<(LogicalRect, LogicalRect)> {
+    let inset_x = 1.0_f64.min(bounds.width() * 0.2);
+    let inset_y = 3.0_f64.min(bounds.height() * 0.2);
+    let rect = LogicalRect::new(
+        bounds.x() + inset_x,
+        bounds.y() + inset_y,
+        bounds.width() - 2.0 * inset_x,
+        bounds.height() - 2.0 * inset_y,
+    )
+    .ok()?;
+    Some((rect, rect.intersect(clip)?))
+}
+
+pub(super) type Control = (DockIcon, SharedString, bool, Action);
+
+const DIRTY_STATUS: HeaderActionId = HeaderActionId::Custom(0);
+
+pub(super) fn solve_title(
+    header: LogicalRect,
+    direction: LayoutDirection,
+    buttons: &[(HeaderActionId, Control)],
+    dirty: bool,
+    grip: f64,
+) -> SolvedHeader {
+    let status_width = if dirty { 16.0 } else { 0.0 };
+    let width = ((header.width() - grip - status_width) / buttons.len().max(1) as f64)
+        .clamp(MIN_TITLE_BUTTON_WIDTH, CONTROL_WIDTH);
+    let slots = dirty
+        .then_some(HeaderActionSlot::new(DIRTY_STATUS, status_width, 0).normalized())
+        .into_iter()
+        .chain(
+            buttons
+                .iter()
+                .map(|(id, _)| HeaderActionSlot::new(*id, width, 1)),
+        )
+        .collect::<Vec<_>>();
+    SolvedHeader::solve(header, direction, 0.0, grip, &[], &slots)
+}
+
+impl Painter<'_> {
+    pub(super) fn header_controls(
+        &mut self,
+        solved: &SolvedHeader,
+        clip: LogicalRect,
+        owner: SurfaceHitOwner,
+        buttons: Vec<(HeaderActionId, Control)>,
+        id: &str,
+    ) {
+        for slot in &solved.trailing_actions {
+            if let Some(bounds) = solved.visible_action_bounds(slot.id, clip) {
+                self.frame.controls.push(LayerHit { bounds, owner });
+                if slot.id == DIRTY_STATUS {
+                    self.draw(dirty_dot(&self.style), slot.bounds, bounds);
+                }
+            }
+        }
+        for (action, button) in buttons {
+            if let Some(bounds) = solved.action_bounds(action) {
+                self.header_button(format!("{id}-{action:?}"), button, bounds, clip);
+            }
+        }
+    }
+
+    pub(super) fn header_toolbar(
+        &mut self,
+        id: String,
+        element: AnyElement,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+    ) {
+        if let Some((rect, clip)) = control_bounds(bounds, clip) {
+            self.draw(
+                div()
+                    .id(SharedString::from(id))
+                    .size_full()
+                    .overflow_hidden()
+                    .child(element)
+                    .into_any_element(),
+                rect,
+                clip,
+            );
+        }
+    }
+
+    pub(super) fn header_button(
+        &mut self,
+        id: String,
+        control: Control,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+    ) {
+        if let Some((rect, clip)) = control_bounds(bounds, clip) {
+            let (icon, label, enabled, mut action) = control;
+            if let Action::Menu(kind, _) = action {
+                let hit = self.hitbox(clip, HitboxBehavior::Normal);
+                self.frame.menu_anchors.push((kind, clip, hit));
+                action = Action::Menu(kind, clip);
+            }
+            let el = self.button(
+                id.into(),
+                Some(label),
+                self.skin.render_control(icon, enabled, &self.style),
+                enabled,
+                action,
+            );
+            self.draw(el, rect, clip);
+        }
+    }
+
+    pub(super) fn button(
+        &self,
+        id: SharedString,
+        label: Option<SharedString>,
+        element: AnyElement,
+        enabled: bool,
+        action: Action,
+    ) -> AnyElement {
+        let ws = self.workspace.clone();
+        let session = self.session;
+        self.click_button(id, label, element, enabled, move |window, cx| {
+            ws.update(cx, |ws, cx| action.run(session, ws, window, cx));
+        })
+    }
+
+    pub(super) fn click_button(
+        &self,
+        id: SharedString,
+        label: Option<SharedString>,
+        element: AnyElement,
+        enabled: bool,
+        activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let style = self.style.clone();
+        let ring = style.theme.surfaces.focus_ring;
+        let mut control = div()
+            .id(id)
+            .role(Role::Button)
+            .size_full()
+            .overflow_hidden()
+            .child(element)
+            .when_some(label.clone(), gpui::StatefulInteractiveElement::aria_label);
+        if enabled {
+            control = control
+                .when(label.is_some(), |el| {
+                    el.focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |style| style.bg(ring.opacity(0.18)))
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    activate(window, cx);
+                    cx.stop_propagation();
+                });
+        }
+        control
+            .when_some(label, |el, label| {
+                el.tooltip(move |_, cx| {
+                    cx.new(|_| Tip {
+                        label: label.clone(),
+                        style: style.clone(),
+                    })
+                    .into()
+                })
+            })
+            .into_any_element()
+    }
+}

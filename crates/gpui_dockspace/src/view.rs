@@ -213,7 +213,7 @@ impl Render for ProvisionalDragView {
         let Some(slot) = ws
             .windows
             .get(self.stamp)
-            .filter(|slot| slot.handle == Some(window.window_handle()) && !slot.closing)
+            .filter(|slot| slot.handle == Some(window.window_handle()) && !slot.closing())
         else {
             return div().size_full();
         };
@@ -223,18 +223,36 @@ impl Render for ProvisionalDragView {
         let skin = ws.skin.clone();
         let style = ws.style.clone();
         let title = slot.title.clone();
-        let item = ghost.item;
+        let item = ghost.mount.borrow().omit_source();
         let direction = ghost.direction;
         let panel = item
             .filter(|&item| ghost.visible && !ws.windows.panel_is_mounted(item))
             .and_then(|item| ws.panel(item));
-        let body = if let Some(panel) = panel {
-            panel
-                .render_drag_preview(window, cx)
-                .unwrap_or_else(|| panel.view().into_any_element())
-        } else {
-            skin.render_hint(DockHint::DraggingOut, &style)
-        };
+        let body = panel
+            .and_then(|panel| {
+                if let Some(preview) = panel.render_drag_preview(window, cx) {
+                    return Some(preview);
+                }
+                // Only lease the live entity after a frame has removed it from the source.
+                let ws = self.workspace.read(cx);
+                let ghost = ws.windows.get(self.stamp)?.ghost.as_ref()?;
+                let item = item?;
+                if ws.windows.panel_is_mounted(item) {
+                    return None;
+                }
+                let mut mount = ghost.mount.borrow_mut();
+                if mount.live_item() != Some(item) {
+                    let source = ws.core.active_drag_source()?;
+                    if ws.core.single_visible_source_item(source) != Some(item) {
+                        return None;
+                    }
+                    mount.release();
+                    mount.acquire(&ws.core, source, None);
+                    mount.source_unmounted(item);
+                }
+                mount.live_item().map(|_| panel.view().into_any_element())
+            })
+            .unwrap_or_else(|| skin.render_hint(DockHint::DraggingOut, &style));
         div().size_full().p(px(2.0)).child(
             div()
                 .size_full()

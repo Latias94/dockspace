@@ -148,7 +148,9 @@ impl Painter<'_> {
         else {
             return;
         };
-        let strip = &bar.strip;
+        let Some(strip) = self.frame.chrome.strip(bar.node) else {
+            return;
+        };
         let viewport = strip.viewport;
         let mark = strip.gap_bounds(gap.index, 6.0, 3.0);
         let Some(clip) = viewport

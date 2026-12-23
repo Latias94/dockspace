@@ -274,3 +274,93 @@ fn same_center_with_changed_drop_preview_cancels_drop(cx: &mut TestAppContext) {
     work.ui.run_until_parked();
     assert_eq!(calls.get(), 0);
 }
+
+#[gpui::test]
+fn reinstall_cancels_unfinished_primary_batch_and_queued_prompt(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(B));
+    let (_, panel) = work.panel(B, "Draft");
+    work.update(|ws, window, cx| {
+        assert!(!ws.request_primary_window_close(window, cx));
+        let token = ws.pending_close_plans()[0].pending_items[0].token;
+        let mut controller = new_core(tabs_layout());
+        ws.edit(cx, |core| std::mem::swap(core, &mut controller));
+        ws.replace_dockspace(controller, cx).unwrap();
+        assert_eq!(ws.dockspace().pending_close_plans(), []);
+        assert_eq!(
+            ws.resolve_close(token, CloseDecision::Approve, cx),
+            CloseResolution::Stale
+        );
+        assert!(ws.dockspace().is_item_open(B));
+    });
+    work.ui.run_until_parked();
+    assert!(panel.close_requests.borrow().is_empty());
+}
+
+fn independent_workspace(cx: &mut TestAppContext) -> Fixture {
+    let core = Dockspace::from_layout(detached(A, B), confirm_policy(A)).unwrap();
+    let ws = cx.new(|cx| {
+        DockWorkspace::new_with_close_behavior(
+            core,
+            gpui_dockspace::PopOutCloseBehavior::KeepIndependent,
+            cx,
+        )
+    });
+    Fixture::mount(cx, ws)
+}
+
+#[gpui::test]
+fn application_exit_keeps_independent_children_retired_on_reset(cx: &mut TestAppContext) {
+    let mut work = independent_workspace(cx);
+    let child = get_handle(&mut work, POP_OUT);
+    work.update(|ws, _, cx| {
+        ws.shutdown_pop_out_windows(cx);
+        ws.reset_layout(detached(A, B), cx).unwrap();
+    });
+    work.ui.run_until_parked();
+    assert!(!cx.windows().contains(&child));
+    assert!(work.read(|ws| ws.surface_instance_id(POP_OUT)).is_none());
+    assert_eq!(
+        work.read(|ws| ws.dockspace().item_location(B).unwrap().surface),
+        POP_OUT
+    );
+}
+
+#[gpui::test]
+fn independent_pop_out_survives_async_primary_close(cx: &mut TestAppContext) {
+    let mut work = independent_workspace(cx);
+    let child = get_handle(&mut work, POP_OUT);
+    let (_, panel) = work.panel(A, "Draft");
+    assert!(!work.update(DockWorkspace::request_primary_window_close));
+    work.ui.run_until_parked();
+    let token = panel.close_requests.borrow()[0];
+    work.update(|ws, window, cx| {
+        assert_eq!(
+            ws.request_close(CloseScope::Item(B), window, cx).unwrap(),
+            CloseOutcome::Vetoed
+        );
+        assert!(matches!(
+            ws.resolve_close(token, CloseDecision::Approve, cx),
+            CloseResolution::Completed { .. }
+        ));
+    });
+    work.ui.run_until_parked();
+    assert_eq!(cx.windows(), [child]);
+    assert!(cx.read(|cx| work.ws.read(cx).dockspace().is_item_open(B)));
+}
+
+#[gpui::test]
+fn distant_reorder_invalidates_gap_with_unchanged_neighbors(cx: &mut TestAppContext) {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B, C, D, E, F]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (accepted, calls) = release_over_second_tab(&mut work, |ws, cx| {
+        let node = ws.dockspace().item_location(F).unwrap().node;
+        assert!(
+            ws.edit(cx, |core| core.reorder_tab(node, F.into(), 4))
+                .unwrap()
+        );
+    });
+    assert!(accepted.tab_index.unwrap() <= 2);
+    let node = work.tabs(A);
+    assert_eq!(work.order(node), [A, B, C, D, F, E]);
+    assert_eq!(calls, []);
+}

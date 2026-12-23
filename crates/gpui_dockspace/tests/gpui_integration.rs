@@ -341,6 +341,10 @@ impl Fixture {
     fn new(cx: &mut TestAppContext, layout: DockLayout, policy: DockPolicy) -> Self {
         let ws =
             cx.new(|cx| DockWorkspace::new(Dockspace::from_layout(layout, policy).unwrap(), cx));
+        Self::mount(cx, ws)
+    }
+
+    fn mount(cx: &mut TestAppContext, ws: Entity<DockWorkspace>) -> Self {
         #[cfg(feature = "motion")]
         ws.update(cx, |ws, cx| ws.set_motion(None, cx));
         let window = cx.open_window(size(px(1000.0), px(740.0)), |_, cx| Root {

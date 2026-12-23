@@ -272,3 +272,29 @@ fn narrow_tab_list_click_selects_a_closable_row(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui::test]
+fn tab_list_close_cannot_move_to_a_different_row_during_press(cx: &mut TestAppContext) {
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut work = overflowing_tabs(cx, direction);
+        let probe = ChromeProbe::default();
+        work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
+        work.frame();
+        let node = work.tabs(A);
+        work.click(probe.control(DockIcon::ChevronsUpDown));
+        let close = probe.control(DockIcon::Close);
+        work.ui
+            .simulate_mouse_down(close, MouseButton::Left, Modifiers::none());
+        work.update(|ws, _, cx| {
+            ws.edit(cx, |core| core.reorder_tab(node, F.into(), 4))
+                .unwrap()
+        });
+        work.frame();
+        work.ui
+            .simulate_mouse_up(close, MouseButton::Left, Modifiers::none());
+        work.frame();
+        assert_eq!(work.order(node), [A, B, C, D, F, E]);
+        work.click(close);
+        assert_eq!(work.order(node), [A, B, C, D, F]);
+    }
+}
