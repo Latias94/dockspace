@@ -260,18 +260,7 @@ impl EguiDockWorkspace {
                 } else {
                     style.labels.docking.clone()
                 };
-                paint_drag_pill(
-                    &pill,
-                    clip,
-                    pointer,
-                    &style
-                        .labels
-                        .drag_hint
-                        .replace("{hint}", &hint)
-                        .replace("{title}", title),
-                    false,
-                    style,
-                );
+                paint_drag_pill(&pill, clip, pointer, &hint, Some(title), false, style);
             } else {
                 let hint = match state {
                     DragHoverState::OutsideWorkspace => style.labels.outside_workspace.clone(),
@@ -287,6 +276,7 @@ impl EguiDockWorkspace {
                     clip,
                     pointer,
                     &hint,
+                    None,
                     cursor == CursorIcon::NoDrop,
                     style,
                 );
@@ -592,7 +582,8 @@ fn paint_drag_pill(
     painter: &Painter,
     clip: Rect,
     cursor: Pos2,
-    label: &str,
+    hint: &str,
+    title: Option<&str>,
     invalid: bool,
     style: &EguiDockStyle,
 ) {
@@ -611,10 +602,37 @@ fn paint_drag_pill(
         )
     };
     let font = FontId::proportional(12.0);
-    let text = painter.layout_no_wrap(label.to_owned(), font, ink);
     let icon_width = if invalid { 16.0 } else { 0.0 };
+    let available = (clip.width() - 20.0 - icon_width).max(0.0);
+    let layout = |s: &str| painter.layout_no_wrap(s.to_owned(), font.clone(), ink);
+    let mut parts = Vec::with_capacity(3);
+    if let Some(title) = title {
+        let template = style.labels.drag_hint.replace("{hint}", hint);
+        if let Some((before, after)) = template.split_once("{title}") {
+            let prefix = layout(before);
+            let suffix = layout(after);
+            let remaining = available - prefix.size().x - suffix.size().x;
+            if remaining >= layout("…").size().x {
+                let mut job =
+                    egui::text::LayoutJob::simple_singleline(title.to_owned(), font.clone(), ink);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(remaining);
+                let truncated = painter.layout_job(job);
+                if truncated.elided {
+                    parts.extend([prefix, truncated, suffix]);
+                } else {
+                    parts.push(layout(&template.replace("{title}", title)));
+                }
+            }
+        } else {
+            parts.push(layout(&template));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(layout(hint));
+    }
+    let width: f32 = parts.iter().map(|part| part.size().x).sum();
     let size = Vec2::new(
-        (text.size().x + 20.0 + icon_width).min(clip.width()),
+        (width + 20.0 + icon_width).min(clip.width()),
         25.0_f32.min(clip.height()),
     );
     let x = (cursor.x + 15.0).min(clip.max.x - size.x).max(clip.min.x);
@@ -643,16 +661,13 @@ fn paint_drag_pill(
             border,
         );
     }
-    painter
-        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
-        .galley(
-            Pos2::new(
-                rect.min.x + 10.0 + icon_width,
-                rect.center().y - text.size().y * 0.5,
-            ),
-            text,
-            ink,
-        );
+    let painter = painter.with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)));
+    let mut x = rect.min.x + 10.0 + icon_width;
+    for text in parts {
+        let size = text.size();
+        painter.galley(Pos2::new(x, rect.center().y - size.y * 0.5), text, ink);
+        x += size.x;
+    }
 }
 
 fn paint_guide_button(
@@ -755,11 +770,17 @@ pub(super) fn action_button(
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
     let painter = ui.painter_at(rect);
-    let color = if enabled && (response.hovered() || response.has_focus()) {
+    let pressed = response.is_pointer_button_down_on();
+    let color = if enabled && (pressed || response.hovered() || response.has_focus()) {
+        let hover = style.theme.tabs.control_hover_bg;
         painter.rect_filled(
             rect.shrink(2.0),
             CornerRadius::same(4),
-            style.theme.tabs.control_hover_bg,
+            if pressed {
+                hover.lerp_to_gamma(style.theme.tabs.hover_ink, 0.14)
+            } else {
+                hover
+            },
         );
         style.theme.tabs.hover_ink
     } else if !enabled {
@@ -1068,4 +1089,33 @@ pub(super) fn paint_action_icon(painter: &Painter, c: Pos2, icon: ActionIcon, co
             );
         }
     }
+}
+
+#[test]
+fn drag_pill_elides_the_title_before_the_action_hint() {
+    let style = EguiDockStyle::default();
+    let title = "very_long_filename_".repeat(15);
+    let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::new(190.0, 80.0));
+        paint_drag_pill(
+            ui.painter(),
+            clip,
+            clip.center(),
+            "Shift: Float",
+            Some(&title),
+            false,
+            &style,
+        );
+    });
+    output.textures_delta.clear();
+    let mut text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) => Some((t, shape.clip_rect)),
+        _ => None,
+    });
+    assert!(text.any(|(t, _)| t.galley.elided));
+    let (hint, clip) = text
+        .find(|(t, _)| t.galley.text().contains("Shift: Float"))
+        .unwrap();
+    assert!(!hint.galley.elided);
+    assert!(clip.contains_rect(Rect::from_min_size(hint.pos, hint.galley.size())));
 }

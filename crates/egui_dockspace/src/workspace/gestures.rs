@@ -405,6 +405,7 @@ impl EguiDockWorkspace {
         }
 
         if matches!(self.gesture, Gesture::Drag { .. }) {
+            let excluded = self.dockspace.active_drag_source();
             let drag_modifiers = DragModifiers::from_keys(
                 pointer.modifiers.shift,
                 pointer.modifiers.alt,
@@ -492,7 +493,8 @@ impl EguiDockWorkspace {
                             && matches!(status.target, Some(dockspace::DragTarget::TabGap { .. }))
                             && let Some(slot) = tab_slot
                             && let Some(bar) = tab_bars.get_mut(&slot.tabs_node)
-                            && let Some(clip) = frame.layout().visible_header_bounds(slot.tabs_node)
+                            && let Some(clip) =
+                                drag_header_clip(frame.layout(), slot.tabs_node, excluded)
                             && scroll_tabs_during_drag(point, bar, clip, ui, now)
                         {
                             // Projection is synchronous. Resample the gap before publishing a verdict.
@@ -807,23 +809,29 @@ impl EguiDockWorkspace {
             return Ok(None);
         };
         let avail = self.surface_mounts[&surface].rect;
-        if !matches!(
-            layout.topmost_hit_owner(local),
-            Some(dockspace::SurfaceHitOwner::Floating(_))
-        ) && layout.edge_docks.iter().any(|dock| {
-            self.drawer_toggle_rect(surface, dock, avail)
-                .is_some_and(|r| r.contains(to_egui_pos(local, avail)))
-                || (dock.is_island()
-                    && dock.open
-                    && !dock.auto_collapsed
-                    && dock.resize_handle.is_some_and(|r| r.contains(local)))
-        }) {
+        let owner = self.hit_owner(layout, local);
+        if !matches!(owner, Some(dockspace::SurfaceHitOwner::Floating(_)))
+            && layout.edge_docks.iter().any(|dock| {
+                self.drawer_toggle_rect(surface, dock, avail)
+                    .is_some_and(|r| r.contains(to_egui_pos(local, avail)))
+                    || (dock.is_island()
+                        && dock.open
+                        && !dock.auto_collapsed
+                        && dock.resize_handle.is_some_and(|r| r.contains(local)))
+            })
+        {
             return Err(Blocked);
         }
-        let Some(tree) = self.hit_tree(layout, local) else {
+        let Some(tree) = owner.and_then(|owner| layout.owner_tree(owner)) else {
             return Ok(None);
         };
         for tabs in tree.tabs.iter().rev() {
+            if !tabs
+                .header_bounds
+                .is_some_and(|header| header.contains(local))
+            {
+                continue;
+            }
             let Some(strip) = self.last_tab_strips.get(&(surface, tabs.node)) else {
                 continue;
             };
@@ -834,7 +842,8 @@ impl EguiDockWorkspace {
             {
                 return Err(Blocked);
             }
-            if let Some(clip) = layout.visible_header_bounds(tabs.node)
+            if let Some(clip) =
+                drag_header_clip(layout, tabs.node, self.dockspace.active_drag_source())
                 && clip.contains(local)
             {
                 let Some(slot) = strip.drop_hit_at_clipped(local, clip) else {
@@ -917,6 +926,23 @@ impl EguiDockWorkspace {
         );
         (grab, (w, h))
     }
+}
+
+fn drag_header_clip(
+    layout: &dockspace::SurfaceLayout,
+    node: NodeId,
+    excluded: Option<DragSource>,
+) -> Option<LogicalRect> {
+    layout.visible_header_bounds(node).or_else(|| {
+        // Match the chrome hit test when lifting the top layer exposes a hidden header.
+        if !layout.has_visible_tab_header_excluding(node, excluded?) {
+            return None;
+        }
+        layout
+            .tabs(node)?
+            .header_bounds?
+            .intersect(layout.layer_for_node(node)?.clip_bounds)
+    })
 }
 
 fn scroll_tabs_during_drag(

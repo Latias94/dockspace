@@ -2,7 +2,7 @@
 //! work effortlessly outside GPU UI toolkits with `#![forbid(unsafe_code)]`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use dockspace::{
@@ -409,6 +409,13 @@ impl RatatuiDockApp {
         self.last_strips.take();
         self.chrome
             .prune_nodes(|node| self.dockspace.has_tabs(node));
+        let presented: HashSet<_> = solved
+            .all_tabs()
+            .filter(|tabs| tabs.header_bounds.is_some())
+            .map(|tabs| tabs.node)
+            .collect();
+        self.chrome
+            .retain_presented_strips(|node| presented.contains(&node));
         for tabs in solved.all_tabs() {
             if let Some(header) = tabs.header_bounds {
                 let measured: MeasuredTabStrip = TabStripRequest::new(header, &tabs.members)
@@ -417,7 +424,13 @@ impl RatatuiDockApp {
                         TabMeasurement::new(
                             label_width(&self.member_title(member)) as f64 * CELL_WIDTH,
                         )
-                        .with_closable(self.dockspace.can_close_tab(tabs.node, member.key))
+                        .with_closable(
+                            !self.dockspace.policy().locked
+                                && self
+                                    .dockspace
+                                    .can_close_scope(member.key.close_scope())
+                                    .is_ok(),
+                        )
                     });
                 self.chrome.set_measured(tabs.node, measured);
                 self.chrome
@@ -701,22 +714,6 @@ impl RatatuiDockApp {
         } else {
             None
         };
-        // Repeated presses of action buttons are independent clicks.
-        let event = match event {
-            ChromeEvent::Down(Button::Primary, p, None)
-                if !matches!(
-                    pressed,
-                    Some(
-                        Hit::Junction(_)
-                            | Hit::Splitter(_)
-                            | Hit::TabStrip(_, TabStripHit::TabBody(_))
-                    )
-                ) =>
-            {
-                ChromeEvent::Down(Button::Primary, p, Some(1))
-            }
-            _ => event,
-        };
         let mut intents = Vec::new();
         self.input.handle(
             stamp,
@@ -844,7 +841,9 @@ impl RatatuiDockApp {
         tabs_node: NodeId,
         scroll_offset: Option<f64>,
     ) -> Option<SolvedPopupMenu> {
-        let tabs = layout.tabs(tabs_node)?;
+        let tabs = layout
+            .tabs(tabs_node)
+            .filter(|tabs| tabs.header_bounds.is_some())?;
         let anchor = self.chrome.strip(tabs_node)?.overflow_menu?;
         let label_columns = tabs
             .visible_members()
@@ -1126,7 +1125,9 @@ impl RatatuiDockApp {
 
     fn render_tree(&self, frame: &mut Frame<'_>, clip: Rect, tree: &SolvedTree) {
         for tabs in &tree.tabs {
-            if let Some(strip) = self.chrome.strip(tabs.node) {
+            if tabs.header_bounds.is_some()
+                && let Some(strip) = self.chrome.strip(tabs.node)
+            {
                 self.render_tab_strip(frame, clip, strip, &tabs.members);
             }
         }

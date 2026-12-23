@@ -24,15 +24,23 @@ pub(super) struct FocusTarget {
 }
 
 impl EguiDockWorkspace {
+    pub(super) fn hit_owner(
+        &self,
+        solved: &SurfaceLayout,
+        point: LogicalPoint,
+    ) -> Option<dockspace::SurfaceHitOwner> {
+        match self.dockspace.active_drag_source() {
+            Some(source) => solved.hit_owner_excluding(point, source),
+            None => solved.topmost_hit_owner(point),
+        }
+    }
+
     pub(super) fn hit_tree<'a>(
         &self,
         solved: &'a SurfaceLayout,
         point: LogicalPoint,
     ) -> Option<&'a SolvedTree> {
-        let owner = match self.dockspace.active_drag_source() {
-            Some(source) => solved.hit_owner_excluding(point, source),
-            None => solved.topmost_hit_owner(point),
-        }?;
+        let owner = self.hit_owner(solved, point)?;
         solved.owner_tree(owner)
     }
 

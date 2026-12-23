@@ -237,17 +237,14 @@ impl EguiDockWorkspace {
 
     fn begin_primary_close(&mut self, ctx: &Context, viewer: &mut impl PaneViewer) -> bool {
         let context = self.shutdown_context(viewer, true);
-        if !context.allowed
-            && self.closes.shutdown() != dockspace_host::session::ShutdownMode::Accepted
-        {
-            return false;
-        }
+        // A denied attempt must still invalidate any one-shot resume authorization.
+        let allowed = context.allowed;
         let plans = match self.closes.primary(&mut self.dockspace, context) {
             Ok(PrimaryCommand::Accept(children)) => {
                 self.finish_primary_close(ctx, children);
                 return true;
             }
-            Ok(PrimaryCommand::CancelAndWake(plans)) => plans,
+            Ok(PrimaryCommand::CancelAndWake(plans)) if allowed => plans,
             _ => return false,
         };
         self.primary_close = Some(PrimaryClose {

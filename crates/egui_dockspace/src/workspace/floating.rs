@@ -166,6 +166,7 @@ impl EguiDockWorkspace {
                 .layer_id(layer_id)
                 .max_rect(outer),
         );
+        let shadow_painter = ui.painter_at(ui.clip_rect()).with_layer_id(layer_id);
         fl_ui.set_clip_rect(clip);
         let title_rect = to_egui_rect(fl.title_bounds, avail);
         let title = fl
@@ -329,11 +330,9 @@ impl EguiDockWorkspace {
             }
         }
 
-        let float_painter = fl_ui
-            .painter()
-            .with_clip_rect(avail.intersect(ui.clip_rect()));
+        let float_painter = fl_ui.painter();
         paint_floating_shadow(
-            &float_painter,
+            &shadow_painter,
             outer,
             fl.is_frontmost,
             style.metrics.floating_radius,

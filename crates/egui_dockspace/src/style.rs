@@ -176,9 +176,18 @@ impl EguiDockPalette {
             let [red, green, blue] = if visuals.dark_mode { dark } else { light };
             Color32::from_rgb(red, green, blue)
         };
+        let surface = rgb([24, 27, 34], [250, 251, 253]);
+        let guide = egui::Rgba::from(surface.blend(translucent(accent, GUIDE_ALPHA)));
+        let luminance = 0.2126 * guide.r() + 0.7152 * guide.g() + 0.0722 * guide.b();
+        // Choose the larger WCAG contrast ratio against the composited guide.
+        let on_accent = if (luminance + 0.05) / 0.05 > 1.05 / (luminance + 0.05) {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
         Self {
             backdrop: rgb([18, 20, 26], [232, 236, 243]),
-            surface: rgb([24, 27, 34], [250, 251, 253]),
+            surface,
             chrome: rgb([20, 23, 30], [238, 241, 247]),
             elevated: rgb([34, 38, 49], [233, 237, 245]),
             selected: rgb([31, 35, 45], [255, 255, 255]),
@@ -187,7 +196,7 @@ impl EguiDockPalette {
             muted: rgb([154, 163, 180], [95, 105, 124]),
             border: rgb([44, 49, 62], [206, 213, 226]),
             accent,
-            on_accent: Color32::WHITE,
+            on_accent,
             warning: rgb([248, 184, 81], [170, 98, 23]),
             danger: visuals.error_fg_color,
         }
@@ -206,6 +215,8 @@ fn is_dark(color: Color32) -> bool {
     let [red, green, blue, _] = color.to_srgba_unmultiplied();
     299 * u32::from(red) + 587 * u32::from(green) + 114 * u32::from(blue) < 128_000
 }
+const GUIDE_ALPHA: u8 = 230;
+
 fn translucent(color: Color32, alpha: u8) -> Color32 {
     let [red, green, blue, _] = color.to_srgba_unmultiplied();
     Color32::from_rgba_unmultiplied(red, green, blue, alpha)
@@ -323,7 +334,7 @@ tokens!(
         guide_bg: translucent(palette.elevated, 230),
         guide_ink: palette.accent,
         guide_border: palette.border,
-        guide_active_bg: translucent(palette.accent, 230),
+        guide_active_bg: translucent(palette.accent, GUIDE_ALPHA),
         guide_active_ink: palette.on_accent,
         guide_active_border: palette.on_accent,
         guide_outer_bg: palette.elevated,
@@ -523,4 +534,18 @@ labels! {
     cannot_float: "Cannot float · {hint}",
     drop_rejected: "Drop rejected by policy",
     float: "Float",
+}
+
+#[cfg(test)]
+#[test]
+fn active_guide_ink_contrasts_with_host_selection() {
+    let mut visuals = Visuals::dark();
+    visuals.selection.bg_fill = Color32::WHITE;
+    let theme = EguiDockTheme::from_visuals(&visuals);
+    assert_eq!(theme.overlays.guide_active_ink, Color32::BLACK);
+    visuals.selection.bg_fill = Color32::BLACK;
+    assert_eq!(
+        EguiDockPalette::from_visuals(&visuals).on_accent,
+        Color32::WHITE
+    );
 }

@@ -794,7 +794,7 @@ fn only_the_focused_container_paints_a_bright_selected_indicator() {
 }
 
 #[test]
-fn dirty_dot_morphs_to_close_on_hover_without_changing_tab_geometry() {
+fn dirty_dot_swaps_to_close_on_first_hover_without_changing_tab_geometry() {
     let active = ItemId::const_new::<1>();
     let clean = ItemId::const_new::<2>();
     let dirty = ItemId::const_new::<3>();
@@ -839,14 +839,13 @@ fn dirty_dot_morphs_to_close_on_hover_without_changing_tab_geometry() {
     assert!(dirty_dot(&first));
     let before = ws.last_tab_strip(MAIN_SURFACE, tabs).unwrap().clone();
 
-    harness.step(
+    let hovered = harness.step(
         &mut ws,
         &mut viewer,
         vec![Event::PointerMoved(dirty_close)],
         Modifiers::NONE,
         0.016,
     );
-    let hovered = harness.step(&mut ws, &mut viewer, Vec::new(), Modifiers::NONE, 0.2);
     assert!(!dirty_dot(&hovered));
     assert_eq!(close_lines(&hovered, dirty_close), 2);
     assert_eq!(
@@ -956,10 +955,13 @@ fn regression_dirty_selected_tab_requires_a_previously_painted_close() {
         Modifiers::NONE,
         0.016,
     );
-    for _ in 0..10 {
-        h.step_idle(&mut ws, &mut viewer);
-    }
-    h.click(&mut ws, &mut viewer, dot);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(dot, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.001,
+    );
     assert!(!ws.dockspace().is_item_open(dirty));
 }
 

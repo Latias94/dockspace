@@ -451,11 +451,12 @@ impl EguiDockWorkspace {
         }
         // The source pass has completed without mounting the leased pane, including
         // when the source tree is clipped or the dragged floating layer is omitted.
-        if let Gesture::Drag {
-            surface: source, ..
-        } = self.gesture
-            && source == surface
-            && let Some(item) = self.preview.omit_source()
+        if let Some(item) = self.preview.omit_source()
+            && let Some(source) = self.dockspace.active_drag_source()
+            && self
+                .dockspace
+                .drag_source_surface(source)
+                .is_ok_and(|id| id == surface)
         {
             self.preview.source_unmounted(item);
         }

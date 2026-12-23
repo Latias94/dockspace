@@ -367,6 +367,70 @@ fn modal_occludes_a_real_splitter_cell_and_cancels_resize_on_release() {
 }
 
 #[test]
+fn auto_hidden_floating_strip_is_retired_before_the_next_draw() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let a = ItemId::const_new::<1>();
+    let b = ItemId::const_new::<2>();
+    let main = DockRoot::new(
+        MAIN_ROOT,
+        DockNode::central_tabs([ItemId::const_new::<3>()]),
+    );
+    let float = FloatingSpec::new(
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([a, b])).with_title("Tools"),
+        LogicalRect::new(0.0, 0.0, CELL_WIDTH * 40.0, CELL_HEIGHT * 12.0).unwrap(),
+    );
+    let layout =
+        DockLayout::new([DockSurface::new(MAIN_SURFACE, main).with_floating(float)]).unwrap();
+    let mut app = RatatuiDockApp::from_layout(layout, BTreeMap::new()).unwrap();
+    render(&mut terminal, &mut app);
+    let node = app.dockspace().item_location(a).unwrap().node;
+    assert_eq!(app.last_strips()[&node].tabs.len(), 2);
+    app.dockspace_mut()
+        .request_close(dockspace::CloseScope::Item(b))
+        .unwrap();
+    let screen = render(&mut terminal, &mut app);
+    assert!(screen.contains("Tools"));
+    assert!(app.dockspace().has_tabs(node));
+    assert!(!app.last_strips().contains_key(&node));
+    assert!(app.overflow_popup().is_none());
+}
+
+#[test]
+fn rapid_scroll_presses_each_advance_the_strip() {
+    let area = Rect::new(0, 0, 32, 20);
+    let ids = (1..=20).map(|id| ItemId::try_from(id).unwrap());
+    let mut app = RatatuiDockApp::from_layout(
+        DockLayout::single(DockNode::central_tabs(ids)),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let node = app.solve(area).unwrap().main.unwrap().tabs[0].node;
+    for ms in [0, 80, 160] {
+        let strip = &app.last_strips()[&node];
+        let point = strip.scroll_forward.unwrap().center();
+        let before = strip.scroll_offset;
+        for (dt, kind) in [
+            (0, MouseEventKind::Down(MouseButton::Left)),
+            (25, MouseEventKind::Up(MouseButton::Left)),
+        ] {
+            app.handle_mouse_at(mouse(kind, point), Duration::from_millis(ms + dt))
+                .unwrap();
+        }
+        app.solve(area).unwrap();
+        assert!(app.last_strips()[&node].scroll_offset > before);
+    }
+    app.dockspace_mut().policy_mut().locked = true;
+    app.solve(area).unwrap();
+    assert!(
+        app.last_strips()[&node]
+            .tabs
+            .iter()
+            .all(|tab| tab.close_slot().is_none())
+    );
+}
+
+#[test]
 fn contained_float_z_order_occludes_background_drawing_and_clicks() {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("term");
     let bg_a = ItemId::const_new::<1>();

@@ -584,3 +584,223 @@ fn pure_egui_zoom_roundtrips_desktop_bounds_across_reopen() {
         assert_eq!(ws.dockspace().surface_viewport_placement(pop), Some(saved));
     }
 }
+
+#[test]
+fn long_first_press_on_overflow_body_cannot_close_the_revealed_tab() {
+    let (mut ws, mut viewer, mut h) = tabs(LayoutDirection::Ltr);
+    let bar = strip(&ws);
+    let tab = bar.tabs.last().unwrap();
+    let key = tab.key;
+    let shift = bar.ensure_tab_visible(key) - bar.scroll_offset;
+    assert!(shift > 0.0);
+    let point = rect_center(tab.close_slot().unwrap().layout_bounds) - Vec2::X * shift as f32;
+    let local = dockspace::LogicalPoint::new(f64::from(point.x), f64::from(point.y)).unwrap();
+    assert_eq!(bar.hit_test(local), Some(TabStripHit::TabBody(key)));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(point),
+            primary_button(point, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(point, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.250,
+    );
+    assert_eq!(strip(&ws).hit_test(local), Some(TabStripHit::TabClose(key)));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(point, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.100,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(point, false, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert_eq!(main_tree(&ws).tabs[0].selected, Some(key));
+}
+
+#[test]
+fn lifted_float_exposes_covered_tab_gaps_and_edge_scroll() {
+    let items = (2..=20).map(|n| ItemId::try_new(n).unwrap());
+    let main = DockRoot::new(MAIN_ROOT, DockNode::central_tabs(items));
+    let float = FloatingSpec::new(
+        FloatingId::const_new::<1>(),
+        DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([A])).with_title("Tools"),
+        LogicalRect::new(0.0, 0.0, 480.0, 200.0).unwrap(),
+    );
+    let layout =
+        DockLayout::new([DockSurface::new(MAIN_SURFACE, main).with_floating(float)]).unwrap();
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut h = HeadlessHarness::new(480.0, 360.0);
+    let mut viewer = TestViewer::new(&[]);
+    h.step_idle(&mut ws, &mut viewer);
+    let node = main_tree(&ws).tabs[0].node;
+    assert!(
+        !ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .has_visible_tab_header(node)
+    );
+    let start = rect_center(visible_floating_title(&ws));
+    let view = strip(&ws).viewport;
+    let edge = Pos2::new((view.x() + view.width() - 5.0) as f32, rect_center(view).y);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(start)],
+        Modifiers::ALT,
+        0.016,
+    );
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(start, true, Modifiers::ALT)],
+        Modifiers::ALT,
+        0.016,
+    );
+    for _ in 0..4 {
+        h.step(
+            &mut ws,
+            &mut viewer,
+            vec![Event::PointerMoved(edge)],
+            Modifiers::ALT,
+            0.016,
+        );
+    }
+    assert!(ws.dockspace().is_dragging());
+    assert!(
+        ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .overlay
+            .as_ref()
+            .unwrap()
+            .tab_gap
+            .is_some()
+    );
+    assert!(strip(&ws).scroll_offset > 0.0);
+}
+
+#[test]
+fn locked_tabs_cannot_present_close_targets() {
+    let (mut ws, mut viewer, mut h) = tabs(LayoutDirection::Ltr);
+    assert!(strip(&ws).tabs[0].closable);
+    ws.dockspace_mut().policy_mut().locked = true;
+    h.step_idle(&mut ws, &mut viewer);
+    assert!(strip(&ws).tabs.iter().all(|tab| !tab.closable));
+}
+
+#[test]
+fn floating_shadows_extend_beyond_the_window_inside_the_host_clip() {
+    let (mut ws, mut viewer, mut h) = floating_title_fixture(LayoutDirection::Ltr, false, 100.0);
+    let frame = h.step_idle(&mut ws, &mut viewer);
+    let shadows: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.blur_width > 0.0 => Some((rect.rect, shape.clip_rect)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shadows.len(), 3);
+    for (rect, clip) in shadows {
+        assert!(clip.contains_rect(rect) && h.screen.contains_rect(clip));
+    }
+}
+
+#[test]
+fn overflow_opens_opaque_and_only_highlights_navigation_with_inset_corners() {
+    let (mut ws, mut viewer, mut h) = tabs(LayoutDirection::Ltr);
+    let mut style = EguiDockStyle::default();
+    style.metrics.popup_radius = egui::CornerRadius::same(13);
+    style.theme.popups.bg = Color32::from_rgb(55, 66, 77);
+    style.theme.popups.item_selected_bg = Color32::from_rgb(7, 8, 9);
+    style.theme.popups.item_hover_bg = Color32::from_rgb(77, 88, 99);
+    let colors = style.theme.popups.clone();
+    ws.set_style(style);
+    h.ctx.all_styles_mut(|style| style.animation_time = 5.0);
+    h.step_idle(&mut ws, &mut viewer);
+    let at = rect_center(strip(&ws).overflow_menu.unwrap());
+    h.click(&mut ws, &mut viewer, at);
+    let open = h.step_idle(&mut ws, &mut viewer);
+    assert!(painted_rects(&open).any(|rect| rect.fill == colors.bg));
+    assert!(
+        !painted_rects(&open)
+            .any(|rect| rect.fill == colors.item_selected_bg || rect.fill == colors.item_hover_bg)
+    );
+    let next = h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::ArrowDown, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let row = painted_rects(&next)
+        .find(|rect| rect.fill == colors.item_hover_bg)
+        .unwrap();
+    assert_eq!(row.corner_radius, egui::CornerRadius::same(7));
+}
+
+#[test]
+fn pressed_scroll_button_has_distinct_immediate_feedback() {
+    let (mut ws, mut viewer, mut h) = tabs(LayoutDirection::Ltr);
+    let at = rect_center(strip(&ws).scroll_forward.unwrap());
+    let fill = |out: &FullOutput| {
+        painted_rects(out)
+            .find(|rect| rect.rect.center().distance(at) < 0.1)
+            .unwrap()
+            .fill
+    };
+    let hovered = h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(at)],
+        Modifiers::NONE,
+        0.016,
+    );
+    let down = h.step(
+        &mut ws,
+        &mut viewer,
+        vec![primary_button(at, true, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.001,
+    );
+    assert_ne!(fill(&hovered), fill(&down));
+}
+
+#[test]
+fn context_menu_keyboard_scroll_reveals_the_last_action_without_animation() {
+    let (mut ws, mut viewer, mut h) = tabs(LayoutDirection::Ltr);
+    h.screen.max.y = 150.0;
+    h.ctx.all_styles_mut(|style| style.animation_time = 5.0);
+    let mut style = EguiDockStyle::default();
+    let popup = Color32::from_rgb(31, 42, 53);
+    style.theme.popups.item_ink = popup;
+    ws.set_style(style);
+    h.step_idle(&mut ws, &mut viewer);
+    let at = tab_body_center(&ws, MAIN_SURFACE, main_tree(&ws).tabs[0].node, A.into());
+    h.right_click(&mut ws, &mut viewer, at);
+    let open = h.step_idle(&mut ws, &mut viewer);
+    assert!(open.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "Split Right" && t.fallback_color == popup && t.opacity_factor >= 1.0)));
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![key_press(Key::ArrowUp, Modifiers::NONE)],
+        Modifiers::NONE,
+        0.001,
+    );
+    let next = h.step(&mut ws, &mut viewer, vec![], Modifiers::NONE, 0.001);
+    assert!(next.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "Close All Tabs" && s.clip_rect.contains(t.pos + 0.5 * t.galley.size()))));
+}

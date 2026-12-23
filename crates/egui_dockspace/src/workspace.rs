@@ -279,7 +279,10 @@ impl EguiDockWorkspace {
                 "primary surface id does not match workspace main surface",
             ));
         }
+        // Retire the outgoing batch while its controller is still available.
+        self.closes.cancel_primary(&mut self.dockspace);
         self.dockspace = dockspace;
+        self.closes.cancel_detached_for(&mut self.dockspace);
         self.drained_events.clear();
         self.rebind_core();
         Ok(())
@@ -459,6 +462,9 @@ impl EguiDockWorkspace {
 
     fn reconcile_core_identity(&mut self) {
         if !self.core_is_current() {
+            // A raw swap has already detached the old controller. The coordinator
+            // records its requests and vetoes any belonging to the incoming one.
+            self.closes.cancel_primary(&mut self.dockspace);
             self.rebind_core();
         }
     }
@@ -469,7 +475,6 @@ impl EguiDockWorkspace {
             self.drained_events.clear();
         }
         self.bound_core = CoreBinding::capture(&self.dockspace);
-        self.closes.cancel_primary(&mut self.dockspace);
         self.dockspace.cancel_all_gestures();
         self.gesture = Gesture::Idle;
         self.preview.release();

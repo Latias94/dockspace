@@ -399,6 +399,7 @@ fn custom_host_closes_the_ghost_before_reusing_its_surface_id() {
         DockPolicy::default(),
     )
     .unwrap();
+    ws.dockspace_mut().activate_item(B).unwrap();
     let tabs = ws.dockspace().item_location(B).unwrap().node;
     ws.dockspace_mut()
         .begin_drag(
@@ -423,6 +424,21 @@ fn custom_host_closes_the_ghost_before_reusing_its_surface_id() {
         })
         .unwrap();
     let preview = ws.viewport_id(ghost);
+    let mut viewer = TestViewer::new(&[(A, "First"), (B, "Preview")]);
+    let mut h = HeadlessHarness::new(640.0, 400.0);
+    h.step_surface(ghost, &mut ws, &mut viewer, vec![], Modifiers::NONE, 0.016);
+    assert_eq!(viewer.rendered_items, []);
+    h.step_surface(
+        MAIN_SURFACE,
+        &mut ws,
+        &mut viewer,
+        vec![],
+        Modifiers::NONE,
+        0.016,
+    );
+    assert!(!viewer.rendered_items.contains(&B));
+    h.step_surface(ghost, &mut ws, &mut viewer, vec![], Modifiers::NONE, 0.016);
+    assert_eq!(viewer.rendered_items, [B]);
     let mut layout = pop_out_placement_layout(None);
     layout.surfaces[1].id = ghost;
     *ws.dockspace_mut() = core(layout);
@@ -784,6 +800,57 @@ fn cross_viewport_release_requires_the_measured_gap_on_the_confirming_pass() {
             }
         }
     }
+}
+
+#[test]
+fn delayed_primary_close_rechecks_replacement_permission_and_confirmation() {
+    for denied_first in [false, true] {
+        let (mut ws, mut viewer, token) = pending_primary_close_with_immediate_main(A, B);
+        assert!(matches!(
+            ws.resolve_close(token, CloseDecision::Approve, &viewer),
+            CloseResolution::Completed { .. }
+        ));
+        let replacement = Dockspace::from_layout(
+            DockLayout::single(DockNode::central_tabs([B])),
+            DockPolicy::default().with_item_rule(
+                B,
+                ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+            ),
+        )
+        .unwrap();
+        ws.replace_dockspace(replacement).unwrap();
+        let mut h = HeadlessHarness::new(640.0, 400.0);
+        viewer.pending_tokens.clear();
+        if denied_first {
+            viewer.non_closable.insert(B);
+            assert!(!primary_close_logic(&mut h, &mut ws, &mut viewer, true).0);
+            assert_eq!(ws.pending_close_plans(), []);
+            assert_eq!(viewer.pending_tokens, []);
+            viewer.non_closable.clear();
+        }
+        assert!(!primary_close_logic(&mut h, &mut ws, &mut viewer, true).0);
+        let &[(B, fresh)] = viewer.pending_tokens.as_slice() else {
+            panic!("expected a fresh confirmation")
+        };
+        assert_ne!(token, fresh);
+        assert!(ws.dockspace().is_item_open(B));
+    }
+}
+
+#[test]
+fn reinstalling_after_placeholder_reconciliation_vetoes_detached_tokens() {
+    let (mut ws, viewer, token) = pending_primary_close_with_immediate_main(A, B);
+    let temporary = core(DockLayout::single(DockNode::central_tabs([C])));
+    let original = std::mem::replace(ws.dockspace_mut(), temporary);
+    ws.drain_host_effects();
+    assert!(original.is_close_token_valid(token));
+    ws.replace_dockspace(original).unwrap();
+    assert!(!ws.dockspace().has_pending_closes());
+    assert_eq!(
+        ws.resolve_close(token, CloseDecision::Approve, &viewer),
+        CloseResolution::Stale
+    );
+    assert!(ws.dockspace().is_item_open(A) && ws.dockspace().is_item_open(B));
 }
 
 #[test]

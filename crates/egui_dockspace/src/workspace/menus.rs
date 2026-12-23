@@ -17,8 +17,8 @@ use dockspace_chrome::{
 };
 use dockspace_host::actions::{DockAction, TabCloseCandidates};
 use egui::{
-    Align2, Context, CornerRadius, CursorIcon, FontId, Id, Key, LayerId, Modifiers, Order, Pos2,
-    Rect, Role, Sense, StrokeKind, Ui, Vec2, WidgetInfo,
+    Align2, Context, CursorIcon, FontId, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Role,
+    Sense, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use std::hash::Hash;
 
@@ -240,6 +240,7 @@ impl EguiDockWorkspace {
         let mut clicked_close = None;
         let layer = self.popup_layer(surface, "overflow");
         egui::Area::new(layer.id)
+            .fade_in(false)
             .order(layer.order)
             .fixed_pos(bounds.min)
             .constrain(false)
@@ -284,13 +285,19 @@ impl EguiDockWorkspace {
                     let row_painter = popup_ui.painter_at(visible);
                     let highlight =
                         row_hovered || state.nav.highlighted().copied() == Some(row.key);
-                    if (highlight || row.selected) && rect.width() > 4.0 {
-                        let fill = if highlight {
-                            style.theme.popups.item_hover_bg
-                        } else {
-                            style.theme.popups.item_selected_bg
-                        };
-                        row_painter.rect_filled(rect.shrink(2.0), CornerRadius::same(4), fill);
+                    if highlight && rect.width() > 4.0 {
+                        let inset = rect.left() - bounds.left() + 2.0;
+                        let radius = crate::ResolvedMetrics::radius(
+                            style.metrics.popup_radius,
+                            bounds,
+                            inset,
+                        );
+                        let radius = crate::ResolvedMetrics::radius(radius, rect.shrink(2.0), 0.0);
+                        row_painter.rect_filled(
+                            rect.shrink(2.0),
+                            radius,
+                            style.theme.popups.item_hover_bg,
+                        );
                     }
                     let paint_row_slot = |slot| paint_slot(&row_painter, slot, avail);
                     if row.selected
@@ -533,6 +540,7 @@ impl EguiDockWorkspace {
             ctx.input_mut(|input| input.smooth_scroll_delta.y = popup_wheel_y);
         }
         let area_resp = egui::Area::new(layer.id)
+            .fade_in(false)
             .order(layer.order)
             .pivot(menu.pivot)
             .fixed_pos(menu.pos)
@@ -551,6 +559,7 @@ impl EguiDockWorkspace {
                     ))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
+                            .animated(false)
                             .id_salt(row_id)
                             .max_height(max_height)
                             .show(ui, |ui| {
@@ -849,7 +858,7 @@ fn panel_menu_row(
     if highlighted || response.hovered() || response.has_focus() {
         painter.rect_filled(
             rect,
-            CornerRadius::same(4),
+            crate::ResolvedMetrics::radius(style.metrics.popup_radius, rect, 4.0),
             style.theme.popups.item_hover_bg,
         );
     }
