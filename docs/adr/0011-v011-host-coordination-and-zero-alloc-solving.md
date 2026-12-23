@@ -42,7 +42,7 @@ By `v0.10.0`, `dockspace` and `dockspace_chrome` handled layout math and individ
    - Add lock-free `MonitorCache` (250ms TTL, monotonic refresh sequence, never caching empty off-thread AppKit results), `DesktopSampler` (separating identity and geometry probing and normalizing surface-local coordinates once), and ordered retryable `apply_provisional_delta` (applying passthrough and placement before first show).
 
 5. **Migrate all four adapters and decompose oversized modules.**
-   - Migrate `gpui_dockspace`, `gpui_kit_dockspace` (both `gpui-pre` and `gpui-fast`), `egui_dockspace`, and `ratatui-demo` onto `dockspace_host` and the new `dockspace`/`dockspace_chrome`/`dockspace_os` primitives, eliminating duplicated state machines, `policy_mut()` workarounds, and `>= 1,500` LOC god files across the repository.
+   - Migrate `gpui_dockspace`, `gpui_kit_dockspace` (both `gpui-pre` and `gpui-fast`), `egui_dockspace`, and `ratatui-demo` onto `dockspace_host` and the new `dockspace`/`dockspace_chrome`/`dockspace_os` primitives, eliminating duplicated state machines, `policy_mut()` workarounds, and monolithic adapter files (`element.rs`, `multiview_bridge.rs`).
    - Publish a single host-perspective onboarding & invariant reference ([`docs/HOST_INTEGRATION_GUIDE.md`](../HOST_INTEGRATION_GUIDE.md)).
 
 ## Consequences
