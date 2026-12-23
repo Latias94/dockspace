@@ -66,10 +66,8 @@ impl TabBinding {
                     .any(|member| member.visible && member.key == key)
             })
             && core
-                .items_in_node(self.node)
-                .first()
-                .and_then(|&item| core.item_location(item))
-                .is_some_and(|location| location.surface == self.instance.surface())
+                .node_location(self.node)
+                .is_some_and(|(surface, _)| surface == self.instance.surface())
     }
 }
 

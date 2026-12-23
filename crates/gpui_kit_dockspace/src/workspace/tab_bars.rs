@@ -8,7 +8,7 @@ use gpui::{App, Bounds, Context, Hitbox, Pixels, ScrollHandle, Window, point, px
 
 use crate::multiview_bridge::logical_to_bounds;
 
-use super::{DockWorkspace, SurfaceInstance};
+use super::{DockWorkspace, ExternalDragPointer, SurfaceInstance};
 
 use dockspace_chrome::{
     AutoScrollConfig, AutoScrollStep, NativeTabSlot, NativeTabStrip, NativeTabStripInput,
@@ -403,6 +403,39 @@ impl DockWorkspace {
             bar.needs_slot_resample = true;
         }
         changed
+    }
+
+    // A custom header may supply a more accurate gap than the estimated caret.
+    // Never override measured slots, occluding controls, or a pending resample.
+    pub(super) fn external_tab_slot_at(
+        &self,
+        pointer: ExternalDragPointer,
+        local: LogicalPoint,
+    ) -> TabSlotHit {
+        let surface = pointer.instance.surface();
+        let hit = self.tab_slot_at(surface, local, None);
+        let Some(slot) = pointer.tab_slot.filter(|slot| slot.surface == surface) else {
+            return hit;
+        };
+        match (&hit, self.measured_tab_bar(surface, slot.tabs_node)) {
+            (TabSlotHit::Gap(gap), Some(bar))
+                if gap.tabs_node == slot.tabs_node && bar.estimated.is_some() => {}
+            (TabSlotHit::Outside, None) => {}
+            _ => return hit,
+        }
+        if let Some(layout) = self.last_layout(surface)
+            && let Some(tabs) = layout.tabs(slot.tabs_node)
+            && slot.index <= tabs.members.len()
+            && let Some(owner) = layout.owner_for_root(tabs.root)
+            && layout.topmost_hit_owner(local) == Some(owner)
+            && layout
+                .visible_header_bounds(tabs.node)
+                .is_some_and(|header| header.contains(local))
+        {
+            TabSlotHit::Gap(slot)
+        } else {
+            hit
+        }
     }
 
     pub(super) fn tab_slot_at(

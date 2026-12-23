@@ -156,9 +156,8 @@ impl DockWorkspace {
             TabKey::Item(item) => self.dockspace.item_location(item).map(|loc| loc.surface),
             TabKey::Layout(sub) => self
                 .dockspace
-                .items_in_node(sub)
-                .first()
-                .and_then(|&item| self.dockspace.item_location(item).map(|loc| loc.surface)),
+                .node_location(sub)
+                .map(|(surface, _)| surface),
         };
         if let Some(surface) = surface {
             self.focused_nodes.entry(surface).or_default().node = Some(tabs_node);

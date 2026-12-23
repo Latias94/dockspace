@@ -76,7 +76,7 @@ impl DockWorkspace {
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(pointer.position, origin);
         let mut slot_hit = if hit {
-            self.tab_slot_at(surface, local, None)
+            self.external_tab_slot_at(pointer, local)
         } else {
             TabSlotHit::Blocked
         };
@@ -90,30 +90,7 @@ impl DockWorkspace {
         }
         let slot = match slot_hit {
             TabSlotHit::Gap(slot) => Some(slot),
-            TabSlotHit::Outside => pointer.tab_slot.filter(|slot| {
-                let Some(layout) = self.last_layouts.get(&surface) else {
-                    return false;
-                };
-                let Some(tabs) = layout.tabs(slot.tabs_node) else {
-                    return false;
-                };
-                let Some(owner) = layout.owner_for_root(tabs.root) else {
-                    return false;
-                };
-                // Prefer measured bar geometry when present; otherwise verify pointer sits inside
-                // that container's visible header on the topmost hit layer with a valid gap index.
-                let has_measured_bar = self
-                    .measured_tab_bars
-                    .get(&surface)
-                    .is_some_and(|bars| bars.iter().any(|bar| bar.node == slot.tabs_node));
-                !has_measured_bar
-                    && slot.surface == surface
-                    && slot.index <= tabs.members.len()
-                    && layout.topmost_hit_owner(local) == Some(owner)
-                    && layout
-                        .visible_header_bounds(tabs.node)
-                        .is_some_and(|header| header.contains(local))
-            }),
+            TabSlotHit::Outside => None,
             TabSlotHit::Blocked | TabSlotHit::NeedsResample => {
                 self.dockspace.clear_external_drag();
                 return Ok(ExternalDragPreview {
@@ -146,7 +123,7 @@ impl DockWorkspace {
     }
 
     /// Re-samples the last external drag position and commits only a currently reachable target.
-    /// The external drop handler runs outside the workspace borrow.
+    /// The external drop handler runs in the target window outside the workspace borrow.
     pub fn finish_external_drag(
         &mut self,
         commit: bool,
@@ -157,58 +134,52 @@ impl DockWorkspace {
         let pointer = self.external_drag_pointer.take();
         self.scroll_sample = None;
         self.scroll_demand = FrameDemand::default();
-        let mut accepted = None;
-        if commit {
-            if let Some(pointer) = pointer {
-                let hit = self.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
-                    == Some(true);
-                match self.refresh_external_drag(pointer, hit, cx) {
-                    Ok(preview) => accepted = Some(preview),
-                    Err(_) => {
-                        self.dockspace.clear_external_drag();
-                    }
-                }
+        let release = pointer.filter(|_| commit).and_then(|pointer| {
+            let handle = self.surface_window_handle(pointer.instance.surface())?;
+            let sample = if handle == window.window_handle() {
+                self.drop_sample(pointer, window, cx)
             } else {
-                self.dockspace.clear_external_drag();
-            }
-        }
+                handle
+                    .update(cx, |_, window, cx| self.drop_sample(pointer, window, cx))
+                    .ok()?
+            }?;
+            let preview = self.refresh_external_drag(pointer, true, cx).ok()?;
+            Some((pointer, handle, sample, preview))
+        });
         let target = self.dockspace.clear_external_drag();
-        if commit
-            && let Some(preview) = accepted
-            && let (Some(pointer), Some(target), Some(handler)) =
-                (pointer, target, self.external_drop_handler.clone())
-            && let Some((frame, update)) = self.drop_sample(pointer, window, cx)
-            && let Some(guard) =
-                PendingDropGuard::external(&self.dockspace, frame, &update, &preview)
-        {
+        self.sync_and_notify(cx);
+        if !commit {
+            return target;
+        }
+        let (pointer, handle, (frame, update), preview) = release?;
+        let target = target?;
+        if let Some(handler) = self.external_drop_handler.clone() {
+            let guard = PendingDropGuard::external(&self.dockspace, frame, &update, &preview)?;
             let weak = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
+            cx.defer(move |cx| {
                 let Some(workspace) = weak.upgrade() else {
                     return;
                 };
-                if !workspace.update(cx, |ws, cx| {
-                    ws.surface_hit_at(pointer.instance, pointer.position, Some(window), cx)
-                        == Some(true)
-                }) {
-                    return;
-                }
-                let ws = workspace.read(cx);
-                let Some((frame, update)) = ws.drop_sample(pointer, window, cx) else {
-                    return;
-                };
-                let metrics = WorkspaceMetrics {
-                    panels: &ws.panels,
-                    skin: &ws.skin,
-                    cx,
-                    detached: ws.live_preview_mount.as_ref(),
-                };
-                if guard.verify_external(&ws.dockspace, &frame, &update, &metrics) == Some(target) {
-                    handler(target, window, cx);
-                }
+                let _ = handle.update(cx, |_, window, cx| {
+                    let ws = workspace.read(cx);
+                    let Some((frame, update)) = ws.drop_sample(pointer, window, cx) else {
+                        return;
+                    };
+                    let metrics = WorkspaceMetrics {
+                        panels: &ws.panels,
+                        skin: &ws.skin,
+                        cx,
+                        detached: ws.live_preview_mount.as_ref(),
+                    };
+                    if guard.verify_external(&ws.dockspace, &frame, &update, &metrics)
+                        == Some(target)
+                    {
+                        handler(target, window, cx);
+                    }
+                });
             });
         }
-        self.sync_and_notify(cx);
-        target
+        Some(target)
     }
 
     fn drop_sample(
@@ -219,14 +190,16 @@ impl DockWorkspace {
     ) -> Option<DropSample> {
         let instance = pointer.instance;
         let surface = instance.surface();
-        if !self.matches_window(instance, window) {
+        if !self.matches_window(instance, window)
+            || !self.surface_hit_in_window(surface, pointer.position, window)
+        {
             return None;
         }
         self.last_layout(surface)?;
         let (bounds, origin) = self.surface_logical_bounds(surface);
         let local = point_to_logical(pointer.position, origin);
         let mut update = DragUpdate::local(surface, local, bounds, self.direction, self.now(cx));
-        let hit = self.tab_slot_at(surface, local, None);
+        let hit = self.external_tab_slot_at(pointer, local);
         update.tab_slot = match hit {
             TabSlotHit::Gap(slot) => Some(slot),
             TabSlotHit::Outside | TabSlotHit::Blocked | TabSlotHit::NeedsResample => None,
@@ -455,17 +428,26 @@ impl DockWorkspace {
             return Some(false);
         }
         let record = self.window_record(instance.surface())?;
-        let hit = |window: &Window| {
-            record
-                .drop_hitboxes
-                .iter()
-                .any(|hitbox| hitbox.is_hovered_at(pos, window))
-        };
+        let hit = |window: &Window| self.surface_hit_in_window(instance.surface(), pos, window);
         if let Some(window) = current.filter(|window| self.matches_window(instance, window)) {
             Some(hit(window))
         } else {
             record.handle.update(cx, |_, window, _| hit(window)).ok()
         }
+    }
+
+    fn surface_hit_in_window(
+        &self,
+        surface: SurfaceId,
+        pos: Point<Pixels>,
+        window: &Window,
+    ) -> bool {
+        self.window_record(surface).is_some_and(|record| {
+            record
+                .drop_hitboxes
+                .iter()
+                .any(|hitbox| hitbox.is_hovered_at(pos, window))
+        })
     }
 
     pub(super) fn is_dragged_floating(&self, floating: FloatingId) -> bool {

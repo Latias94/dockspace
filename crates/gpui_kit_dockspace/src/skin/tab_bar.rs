@@ -1,13 +1,11 @@
 //! Native tab chrome and the prepaint bridge for measuring its slots.
 
-use std::time::Duration;
-
 use dockspace::{DockSide, DragSource, ItemId, TabKey, TabMemberInfo, ZoomTarget};
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, CursorStyle, Element, ElementId,
-    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
-    MouseButton, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled,
-    Window, div, point, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, Bounds, CursorStyle, Element, ElementId, GlobalElementId, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, MouseButton, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, point,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
@@ -280,20 +278,7 @@ pub(super) fn render(
                                 }),
                         )
                     });
-                if is_dirty && *can_close {
-                    let phase = if show_dirty_dot {
-                        "dockspace-dirty-dot"
-                    } else {
-                        "dockspace-dirty-close"
-                    };
-                    this.child(slot.with_animation(
-                        (phase, item_uid),
-                        Animation::new(Duration::from_millis(100)),
-                        |slot, progress| slot.opacity(0.45 + 0.55 * progress),
-                    ))
-                } else {
-                    this.child(slot)
-                }
+                this.child(slot)
             })
             .when_some(dwell, |tab, dwell| {
                 let progress = if cx.reduce_motion() {

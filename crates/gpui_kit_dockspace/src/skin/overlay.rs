@@ -57,6 +57,8 @@ pub(super) fn render(
         } else {
             ctx.drag_title.clone()
         };
+        let radius = skin.floating_radius(preview);
+        let border = px(2.0);
         let title_height =
             px(skin.metrics.floating_title_height).min(px(preview.height() as f32).max(px(0.0)));
         root = root.child(
@@ -67,12 +69,8 @@ pub(super) fn render(
                 .top(px(preview.y() as f32))
                 .w(px(preview.width() as f32))
                 .h(px(preview.height() as f32))
-                .rounded(ResolvedMetrics::radius_for(
-                    skin.metrics.floating_radius,
-                    px(preview.width() as f32),
-                    px(preview.height() as f32),
-                ))
-                .border_2()
+                .rounded(radius)
+                .border(border)
                 .border_color(colors.floating_preview_border)
                 .bg(colors.floating_preview_fill)
                 .when(use_shadow, gpui::Styled::shadow_lg)
@@ -83,6 +81,7 @@ pub(super) fn render(
                         h_flex()
                             .when(rtl, gpui::Styled::flex_row_reverse)
                             .id("dockspace-floating-preview-title")
+                            .rounded_t((radius - border).max(px(0.0)))
                             .w_full()
                             .h(title_height)
                             .flex_shrink_0()
@@ -119,6 +118,9 @@ pub(super) fn render(
                             )
                             .child(
                                 div()
+                                    .id("dockspace-floating-preview-badge")
+                                    .test_support()
+                                    .flex_shrink_0()
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(skin.radius)
@@ -295,41 +297,47 @@ pub(super) fn render(
             )
         };
         let viewport = ctx.surface_bounds.size;
-        let mut pill =
-            h_flex()
-                .id("dockspace-drag-pill")
-                .max_w(viewport.width)
-                .max_h(viewport.height)
-                .overflow_hidden()
-                .px_2()
-                .py_1()
-                .gap_1p5()
-                .items_center()
-                .rounded(skin.radius)
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .when(use_shadow, gpui::Styled::shadow_md)
-                .test_support()
-                .when(!ctx.drag_title.is_empty(), |pill| {
-                    pill.child(
-                        div()
-                            .min_w_0()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(ink)
-                            .truncate()
-                            .child(ctx.drag_title.clone()),
-                    )
-                })
-                .child(div().text_xs().text_color(ink).truncate().child(
-                    if ctx.drag_title.is_empty() {
+        let mut pill = h_flex()
+            .id("dockspace-drag-pill")
+            .max_w(viewport.width)
+            .max_h(viewport.height)
+            .overflow_hidden()
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded(skin.radius)
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .when(use_shadow, gpui::Styled::shadow_md)
+            .test_support()
+            .when(!ctx.drag_title.is_empty(), |pill| {
+                pill.child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(ink)
+                        .truncate()
+                        .child(ctx.drag_title.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id("dockspace-drag-hint")
+                    .test_support()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(ink)
+                    .truncate()
+                    .child(if ctx.drag_title.is_empty() {
                         mode_hint.to_owned()
                     } else {
                         format!("· {mode_hint}")
-                    },
-                ))
-                .into_any_element();
+                    }),
+            )
+            .into_any_element();
         root = root.child(
             canvas(
                 move |bounds, window, cx| {
