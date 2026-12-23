@@ -666,6 +666,79 @@ impl Dockspace {
         true
     }
 
+    pub(super) fn cancel_resize_on_surface(&mut self, surface: SurfaceId) -> bool {
+        if self
+            .active_resize
+            .as_ref()
+            .is_some_and(|resize| resize.surface() == surface)
+        {
+            return self.cancel_resize();
+        }
+        false
+    }
+
+    pub(super) fn cancel_resize_in_root(
+        &mut self,
+        surface: SurfaceId,
+        root: crate::RootId,
+    ) -> bool {
+        let conflicts = match &self.active_resize {
+            Some(ActiveResize::Splitter {
+                surface: owner,
+                splitter,
+                ..
+            }) if *owner == surface => {
+                let node = match *splitter {
+                    SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+                };
+                self.tree.find_surface_and_root_of_node(node) == Some((surface, root))
+            }
+            Some(ActiveResize::Junction {
+                surface: owner,
+                junction,
+                ..
+            }) if *owner == surface => junction.root == root,
+            _ => false,
+        };
+        if conflicts {
+            return self.cancel_resize();
+        }
+        false
+    }
+
+    pub(super) fn cancel_inactive_tree_resize(&mut self, surface: SurfaceId) -> bool {
+        let target_node = match &self.active_resize {
+            Some(ActiveResize::Splitter {
+                surface: owner,
+                splitter,
+                ..
+            }) if *owner == surface => match *splitter {
+                SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => Some(node),
+            },
+            Some(ActiveResize::Junction {
+                surface: owner,
+                junction,
+                ..
+            }) if *owner == surface => junction.arms.first().map(|arm| match *arm {
+                SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+            }),
+            _ => None,
+        };
+        let Some(node) = target_node else {
+            return false;
+        };
+        let is_active = self
+            .tree
+            .find_surface_and_root_of_node(node)
+            .and_then(|(s, root)| (s == surface).then_some(root))
+            .and_then(|root| self.tree.roots.get(&root))
+            .is_some_and(|root| self.tree.is_node_active_in_root(root.node, node));
+        if !is_active {
+            return self.cancel_resize();
+        }
+        false
+    }
+
     pub(super) fn active_frozen_layout(&self, surface: SurfaceId) -> Option<&FrozenLayout> {
         match &self.active_resize {
             Some(

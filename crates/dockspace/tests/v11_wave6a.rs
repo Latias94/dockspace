@@ -1711,9 +1711,18 @@ fn focusable_regions_updates_raise_floating_against_live_z_order_same_frame() {
     );
 
     // Raise F1 in the same frame before re-solving `stale_layout`: now live Z-order has F1 frontmost,
-    // so querying against `stale_layout` must mark F2 as needing `raise_floating: Some(f2)`.
+    // so querying against `stale_layout` must mark F2 as needing `raise_floating: Some(f2)` and
+    // F1 as `raise_floating: None` (and list F2 before F1 in live Z-order).
     ds.bring_floating_to_front(S, f1).unwrap();
     ds.focusable_regions_into(&stale_layout, &mut regions);
+    assert_eq!(
+        regions
+            .iter()
+            .find(|r| r.owner == SurfaceHitOwner::Floating(f1))
+            .unwrap()
+            .raise_floating,
+        None
+    );
     assert_eq!(
         regions
             .iter()
@@ -1722,4 +1731,334 @@ fn focusable_regions_updates_raise_floating_against_live_z_order_same_frame() {
             .raise_floating,
         Some(f2)
     );
+
+    // Dock F2 back (removing it from live contained floats) without re-solving: dead F2 must NOT
+    // be emitted at all, and remaining F1 must have `raise_floating: None`.
+    ds.dock_floating_back(S, f2, None).unwrap();
+    ds.focusable_regions_into(&stale_layout, &mut regions);
+    assert!(
+        regions
+            .iter()
+            .all(|r| r.owner != SurfaceHitOwner::Floating(f2)),
+        "removed floating frame must not be emitted from stale layout"
+    );
+    assert_eq!(
+        regions
+            .iter()
+            .find(|r| r.owner == SurfaceHitOwner::Floating(f1))
+            .unwrap()
+            .raise_floating,
+        None
+    );
+
+    // Identical overlapping floats: raising occluded bottom float F1 in the same frame makes F1
+    // focusable and skips now-occluded F2.
+    let overlap_surface =
+        DockSurface::new(S, DockRoot::new(MAIN_ROOT, DockNode::central_tabs([A])))
+            .with_floating(FloatingSpec::new(
+                f1,
+                DockRoot::new(r1, DockNode::tabs([B])),
+                rect(100.0, 100.0, 260.0, 200.0),
+            ))
+            .with_floating(FloatingSpec::new(
+                f2,
+                DockRoot::new(r2, DockNode::tabs([C])),
+                rect(100.0, 100.0, 260.0, 200.0),
+            ));
+    let mut ds2 = Dockspace::from_layout(
+        DockLayout::new([overlap_surface]).unwrap(),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let stale_overlap = ds2
+        .solve(
+            S,
+            rect(0.0, 0.0, 1000.0, 700.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    ds2.bring_floating_to_front(S, f1).unwrap();
+    ds2.focusable_regions_into(&stale_overlap, &mut regions);
+    assert!(
+        regions
+            .iter()
+            .any(|r| r.owner == SurfaceHitOwner::Floating(f1) && r.raise_floating.is_none()),
+        "newly raised F1 must be focusable even though stale layout had F2 above it"
+    );
+    assert!(
+        regions
+            .iter()
+            .all(|r| r.owner != SurfaceHitOwner::Floating(f2)),
+        "now-occluded F2 must be skipped against live Z-order"
+    );
+}
+
+#[test]
+fn can_zoom_with_zoom_tab_and_needs_surface_unzoom_fallback() {
+    let split =
+        DockNode::equal_split(Axis::Horizontal, [DockNode::pane(C), DockNode::pane(D)]).unwrap();
+    let tabs_decl =
+        DockNode::composed_tabs([TabDecl::Item(A), TabDecl::Item(B), split.named_tab("Sub")])
+            .with_selected(0);
+    let fl_id = FloatingId::const_new::<30>();
+    let fl_root = RootId::const_new::<300>();
+    let surface =
+        DockSurface::new(S, DockRoot::new(MAIN_ROOT, tabs_decl)).with_floating(FloatingSpec::new(
+            fl_id,
+            DockRoot::new(fl_root, DockNode::pane(E)),
+            rect(40.0, 40.0, 300.0, 220.0),
+        ));
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let tabs_node = ds.item_location(A).unwrap().node;
+    let layout_key = ds
+        .tabs_members(tabs_node)
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m.key, TabKey::Layout(_)))
+        .unwrap()
+        .key;
+
+    // 1. Inactive sibling B non-zoomable must NOT block zooming active A.
+    assert!(
+        ds.can_zoom_with(S, ZoomTarget::Node(tabs_node), None, |item| item != B)
+            .is_ok()
+    );
+    // 2. Explicit unselected key B rejected when host says B is non-zoomable, allowed when zoomable.
+    assert!(
+        ds.can_zoom_with(
+            S,
+            ZoomTarget::Node(tabs_node),
+            Some(TabKey::Item(B)),
+            |item| item != B
+        )
+        .is_err()
+    );
+    assert!(
+        ds.can_zoom_with(
+            S,
+            ZoomTarget::Node(tabs_node),
+            Some(TabKey::Item(B)),
+            |item| item == B
+        )
+        .is_ok()
+    );
+    // 3. Hidden non-zoomable D inside layout tab must NOT block zooming layout tab when C is zoomable.
+    ds.set_item_visibility(D, false).unwrap();
+    assert!(
+        ds.can_zoom_with(S, ZoomTarget::Node(tabs_node), Some(layout_key), |item| {
+            item != D
+        })
+        .is_ok()
+    );
+
+    // 4. zoom_tab atomically selects and zooms, and leaves selection untouched on core policy rejection.
+    ds.set_policy(DockPolicy::default().with_item_rule(
+        B,
+        ItemPolicyRule {
+            zoomable: Some(false),
+            ..ItemPolicyRule::default()
+        },
+    ));
+    assert!(ds.zoom_tab(S, tabs_node, TabKey::Item(B)).is_err());
+    assert_eq!(ds.selected_tab(tabs_node), Some(TabKey::Item(A)));
+    assert_eq!(ds.zoomed(S), None);
+
+    ds.set_policy(DockPolicy::default());
+    ds.zoom_tab(S, tabs_node, TabKey::Item(B)).unwrap();
+    assert_eq!(ds.selected_tab(tabs_node), Some(TabKey::Item(B)));
+    assert_eq!(ds.zoomed(S), Some(ZoomTarget::Node(tabs_node)));
+
+    // 5. needs_surface_unzoom_fallback is false when zoomed Tabs has a header, true when zooming bare pane E.
+    let bounds = rect(0.0, 0.0, 900.0, 600.0);
+    let zoomed_tabs_layout = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    assert!(!zoomed_tabs_layout.needs_surface_unzoom_fallback());
+
+    ds.unzoom(S).unwrap();
+    ds.zoom(S, ZoomTarget::Item(E)).unwrap();
+    let zoomed_bare_layout = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    assert!(zoomed_bare_layout.needs_surface_unzoom_fallback());
+}
+
+#[test]
+fn active_resize_cancelled_symmetrically_on_zoom_drawer_tab_and_floating_mutations() {
+    let left_root = RootId::const_new::<50>();
+    let fl_id = FloatingId::const_new::<60>();
+    let fl_root = RootId::const_new::<61>();
+    let main_split =
+        DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([A]), DockNode::tabs([B])])
+            .unwrap();
+    let drawer_split =
+        DockNode::equal_split(Axis::Vertical, [DockNode::tabs([C]), DockNode::tabs([D])]).unwrap();
+    let fl_split =
+        DockNode::equal_split(Axis::Horizontal, [DockNode::tabs([E]), DockNode::tabs([F])])
+            .unwrap();
+    let surface = DockSurface::new(S, DockRoot::new(MAIN_ROOT, main_split))
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Left,
+                DockRoot::new(left_root, drawer_split),
+                200.0,
+            )
+            .with_open(true),
+        )
+        .with_floating(FloatingSpec::new(
+            fl_id,
+            DockRoot::new(fl_root, fl_split),
+            rect(260.0, 60.0, 420.0, 280.0),
+        ));
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let bounds = rect(0.0, 0.0, 1000.0, 700.0);
+    let solved = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+
+    // 1. zoom cancels active main splitter resize.
+    let main_splitter = *solved.main.as_ref().unwrap().splitters.first().unwrap();
+    ds.begin_splitter_resize(
+        S,
+        main_splitter.id,
+        main_splitter.hit_bounds.center(),
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    assert!(ds.is_resizing());
+    ds.zoom(S, ZoomTarget::Item(A)).unwrap();
+    assert!(!ds.is_resizing());
+    ds.unzoom(S).unwrap();
+
+    // 2. set_edge_dock_open / set_edge_dock_size cancel active splitter resize inside drawer / surface.
+    let drawer_splitter = *solved.edge_docks[0]
+        .tree
+        .as_ref()
+        .unwrap()
+        .splitters
+        .first()
+        .unwrap();
+    ds.begin_splitter_resize(
+        S,
+        drawer_splitter.id,
+        drawer_splitter.hit_bounds.center(),
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    assert!(ds.is_resizing());
+    ds.set_edge_dock_size(S, DockSide::Left, 260.0).unwrap();
+    assert!(!ds.is_resizing());
+
+    let solved2 = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let drawer_splitter2 = *solved2.edge_docks[0]
+        .tree
+        .as_ref()
+        .unwrap()
+        .splitters
+        .first()
+        .unwrap();
+    ds.begin_splitter_resize(
+        S,
+        drawer_splitter2.id,
+        drawer_splitter2.hit_bounds.center(),
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    assert!(ds.is_resizing());
+    ds.set_edge_dock_open(S, DockSide::Left, false).unwrap();
+    assert!(!ds.is_resizing());
+
+    // 3. set_floating_bounds cancels active splitter resize inside that floating frame.
+    let fl_splitter = *solved2
+        .floating(fl_id)
+        .unwrap()
+        .tree
+        .splitters
+        .first()
+        .unwrap();
+    ds.begin_splitter_resize(
+        S,
+        fl_splitter.id,
+        fl_splitter.hit_bounds.center(),
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    assert!(ds.is_resizing());
+    ds.set_floating_bounds(S, fl_id, rect(300.0, 90.0, 420.0, 280.0))
+        .unwrap();
+    assert!(!ds.is_resizing());
+
+    // 4. select_tab hiding a TabKey::Layout split cancels active splitter resize inside it.
+    let nested_split =
+        DockNode::equal_split(Axis::Horizontal, [DockNode::pane(A), DockNode::pane(B)]).unwrap();
+    let tabs = DockNode::composed_tabs([nested_split.named_tab("Split"), TabDecl::Item(C)])
+        .with_selected(0);
+    let mut ds_tabs =
+        Dockspace::from_layout(DockLayout::single(tabs), DockPolicy::default()).unwrap();
+    let tabs_node = ds_tabs.item_location(C).unwrap().node;
+    let solved_tabs = ds_tabs
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let nested_splitter = *solved_tabs
+        .main
+        .as_ref()
+        .unwrap()
+        .splitters
+        .first()
+        .unwrap();
+    ds_tabs
+        .begin_splitter_resize(
+            S,
+            nested_splitter.id,
+            nested_splitter.hit_bounds.center(),
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(ds_tabs.is_resizing());
+    ds_tabs.select_tab(tabs_node, TabKey::Item(C)).unwrap();
+    assert!(!ds_tabs.is_resizing());
+}
+
+#[cfg(feature = "motion")]
+#[test]
+fn animated_zoom_ignores_invalid_island_inset_when_no_islands() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    ds.config_mut().island_inset = EdgeInsets::uniform(-10.0);
+    ds.zoom(S, ZoomTarget::Item(A)).unwrap();
+    let mut buffers = SolveBuffers::default();
+    let motion = MotionFrame {
+        now: std::time::Duration::from_millis(16),
+        settings: MotionSettings::default(),
+        preference: MotionPreference::Full,
+    };
+    let solved = ds
+        .solve_frame_animated_into(
+            S,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            motion,
+            &mut buffers,
+        )
+        .unwrap();
+    assert_eq!(solved.zoomed, Some(ZoomTarget::Item(A)));
 }

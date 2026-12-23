@@ -518,3 +518,42 @@ fn native_preview_effects_retain_both_queues() {
         }
     });
 }
+
+#[test]
+fn can_zoom_with_and_reordered_focusable_regions_do_not_allocate() {
+    let mut ds = fixture();
+    let bounds = bounds();
+    let layout = ds
+        .solve(MAIN_SURFACE, bounds, DIR, &DefaultMetrics)
+        .unwrap();
+    let tabs = ds.item_location(id(1)).unwrap().node;
+    let first_float = layout.contained[0].id;
+    let mut regions = Vec::with_capacity(8);
+    // Warm thread-local COVERS + regions buffer.
+    ds.focusable_regions_into(&layout, &mut regions);
+    // Reorder live floating Z-order so `focusable_regions_into` takes the live-reordered path!
+    ds.bring_floating_to_front(MAIN_SURFACE, first_float)
+        .unwrap();
+    ds.focusable_regions_into(&layout, &mut regions);
+
+    zero(|| {
+        for _ in 0..8 {
+            ds.focusable_regions_into(&layout, &mut regions);
+            assert!(!regions.is_empty());
+            assert!(
+                ds.can_zoom_with(MAIN_SURFACE, ZoomTarget::Node(tabs), None, |_| true)
+                    .is_ok()
+            );
+            assert!(
+                ds.can_zoom_with(
+                    MAIN_SURFACE,
+                    ZoomTarget::Node(tabs),
+                    Some(TabKey::Item(id(1))),
+                    |_| true,
+                )
+                .is_ok()
+            );
+            let _ = layout.needs_surface_unzoom_fallback();
+        }
+    });
+}

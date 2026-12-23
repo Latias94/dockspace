@@ -407,18 +407,15 @@ impl ChromeSurfaceState {
             return Some(Hit::Splitter(s.id));
         }
         for tabs in tree.tabs.iter().rev() {
-            let Some(header) = tabs.header_bounds.filter(|r| r.contains(point)) else {
+            if !tabs.header_bounds.is_some_and(|r| r.contains(point)) {
                 continue;
-            };
-            let clip = layout.visible_header_bounds(tabs.node).or_else(|| {
-                // A fully occluded header may reappear after removing the covering layer.
-                let root = excluded?;
-                if layout.has_visible_tab_header_excluding(tabs.node, DragSource::Root(root)) {
-                    header.intersect(layer.clip_bounds)
-                } else {
-                    None
+            }
+            let clip = match excluded {
+                Some(root) => {
+                    layout.visible_header_bounds_excluding(tabs.node, DragSource::Root(root))
                 }
-            });
+                None => layout.visible_header_bounds(tabs.node),
+            };
             if let Some(clip) = clip.filter(|r| r.contains(point)) {
                 let target = self
                     .strip(tabs.node)

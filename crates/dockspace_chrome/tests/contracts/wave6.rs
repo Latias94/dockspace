@@ -947,4 +947,103 @@ fn a11y_round2_floating_action_clip_stale_popup_and_non_collapsible_edge_handle(
         .unwrap();
     assert!(tree.nodes[h].state.disabled);
     assert!(!tree.nodes[h].state.focusable);
+    let strip = tree
+        .find(A11yIdentity::EdgeDockCollapsedStrip(DockSide::Right))
+        .unwrap();
+    assert!(tree.nodes[strip].state.disabled);
+    assert!(!tree.nodes[strip].state.focusable);
+
+    // Off-surface, overhanging-covered, and zero-width edge dock actions are marked occluded,
+    // and zero-strip closed drawers do not project registered edge_dock_actions at all.
+    let left_root = RootId::const_new::<30>();
+    let fl_cover = FloatingId::const_new::<31>();
+    let fl_cover_root = RootId::const_new::<32>();
+    let surface3 = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1)])),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Right,
+            DockRoot::new(right_root, DockNode::tabs([item(2)])),
+            160.0,
+        )
+        .with_open(true),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(left_root, DockNode::tabs([item(3)])),
+            160.0,
+        )
+        .with_open(false)
+        .with_collapsed_strip(0.0),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_cover,
+        DockRoot::new(fl_cover_root, DockNode::pane(item(4))),
+        rect(780.0, 0.0, 180.0, 600.0),
+    ));
+    let ds3 = Dockspace::from_layout(DockLayout::new([surface3]).unwrap(), DockPolicy::default())
+        .unwrap();
+    let solved3 = ds3
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 960.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let mut chrome3 = ChromeSurfaceState::default();
+    chrome3.register_edge_dock_action(
+        right_root,
+        SolvedHeaderAction {
+            id: HeaderActionId::Pin,
+            bounds: rect(970.0, 10.0, 24.0, 24.0),
+        },
+    );
+    chrome3.register_edge_dock_action(
+        right_root,
+        SolvedHeaderAction {
+            id: HeaderActionId::Zoom,
+            bounds: rect(948.0, 10.0, 24.0, 24.0),
+        },
+    );
+    chrome3.register_edge_dock_action(
+        right_root,
+        SolvedHeaderAction {
+            id: HeaderActionId::Close,
+            bounds: rect(850.0, 10.0, 0.0, 24.0),
+        },
+    );
+    chrome3.register_edge_dock_action(
+        left_root,
+        SolvedHeaderAction {
+            id: HeaderActionId::Pin,
+            bounds: rect(4.0, 10.0, 24.0, 24.0),
+        },
+    );
+    tree.project_into(&ds3, &solved3, Some(&chrome3));
+    for action_id in [
+        HeaderActionId::Pin,
+        HeaderActionId::Zoom,
+        HeaderActionId::Close,
+    ] {
+        let idx = tree
+            .find(A11yIdentity::HeaderAction(
+                A11yActionOwner::EdgeDock(DockSide::Right),
+                action_id,
+            ))
+            .unwrap();
+        assert!(tree.nodes[idx].state.occluded);
+        assert!(!tree.nodes[idx].state.focusable);
+    }
+    assert!(
+        tree.find(A11yIdentity::HeaderAction(
+            A11yActionOwner::EdgeDock(DockSide::Left),
+            HeaderActionId::Pin,
+        ))
+        .is_none(),
+        "zero-strip closed drawer must not project edge_dock_actions"
+    );
 }

@@ -86,10 +86,20 @@ impl MonitorCache {
     /// Returns live or cached work areas, or an empty vector if none are trusted.
     #[must_use]
     pub fn get_or_refresh(&self) -> Vec<MonitorWorkArea> {
-        self.get_or_refresh_with(Instant::now(), || {
-            MonitorProbeResult::Available(crate::monitor_work_areas())
-        })
-        .into_monitors()
+        #[cfg(target_arch = "wasm32")]
+        {
+            Vec::new()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !crate::capabilities().monitor_work_areas {
+                return Vec::new();
+            }
+            self.get_or_refresh_with(Instant::now(), || {
+                MonitorProbeResult::Available(crate::monitor_work_areas())
+            })
+            .into_monitors()
+        }
     }
 
     /// Probes outside the lock on expiry. Failed or empty probes never extend the TTL.

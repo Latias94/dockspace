@@ -1026,6 +1026,111 @@ fn menu_tab_context_layout_tab_in_zoomed_floating_preserves_floating_id() {
     );
 }
 
+#[test]
+fn round3_toggle_edge_dock_live_policy_focus_live_selected_and_zoom_tab_menu() {
+    struct OnlyItem3Zoomable;
+    impl MenuHostPolicy for OnlyItem3Zoomable {
+        fn can_zoom(&self, core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
+            core.can_zoom_with(surface, target, None, |id| id == item(3))
+                .is_ok()
+        }
+        fn can_zoom_tab(
+            &self,
+            core: &Dockspace,
+            surface: SurfaceId,
+            tabs: NodeId,
+            key: TabKey,
+        ) -> bool {
+            core.can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |id| {
+                id == item(3)
+            })
+            .is_ok()
+        }
+    }
+
+    let left_root = RootId::const_new::<80>();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::central_tabs([item(1), item(2), item(3)]),
+        ),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(left_root, DockNode::tabs([item(4)])),
+            200.0,
+        )
+        .with_open(true),
+    );
+    let mut core =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let solved = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    let tabs = core.item_location(item(1)).unwrap().node;
+
+    // 1. ToggleEdgeDock::eligible consults live policy and live edge-dock existence.
+    assert!(
+        DockAction::ToggleEdgeDock(MAIN_SURFACE, DockSide::Left).eligible(&core, Some(&solved))
+    );
+    core.policy_mut().allow_edge_dock_toggle = false;
+    assert!(
+        !DockAction::ToggleEdgeDock(MAIN_SURFACE, DockSide::Left).eligible(&core, Some(&solved))
+    );
+    core.policy_mut().allow_edge_dock_toggle = true;
+
+    // 2. FocusNavigator consecutive same-frame FocusTabRight/Left/First reads live core.selected_tab.
+    let nav = FocusNavigator {
+        core: &core,
+        layout: &solved,
+    };
+    assert_eq!(
+        nav.resolve(Some(tabs), FocusCommand::FocusTabRight),
+        Some(FocusIntent::Action(DockAction::SelectTab(tabs, key(2))))
+    );
+    core.select_tab(tabs, key(2)).unwrap();
+    // Without re-solving `solved` (whose `tabs.selected` is still `key(1)`), FocusTabRight must advance to key(3)!
+    let nav2 = FocusNavigator {
+        core: &core,
+        layout: &solved,
+    };
+    assert_eq!(
+        nav2.resolve(Some(tabs), FocusCommand::FocusTabRight),
+        Some(FocusIntent::Action(DockAction::SelectTab(tabs, key(3))))
+    );
+    assert_eq!(
+        nav2.resolve(Some(tabs), FocusCommand::FocusTabLeft),
+        Some(FocusIntent::Action(DockAction::SelectTab(tabs, key(1))))
+    );
+    assert_eq!(
+        nav2.resolve(Some(tabs), FocusCommand::FocusFirstTab),
+        Some(FocusIntent::Action(DockAction::SelectTab(tabs, key(1))))
+    );
+
+    // 3. MenuTarget::TabContext emits DockAction::ZoomTab and consults policy.can_zoom_tab for unselected key.
+    let sections = build_menu(
+        &core,
+        &solved,
+        MenuTarget::TabContext { tabs, key: key(3) },
+        MenuOptions::default(),
+        &OnlyItem3Zoomable,
+    );
+    let zoom_item = sections
+        .iter()
+        .filter_map(|s| match s {
+            MenuSection::Layout(items) => Some(items.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .find(|i| i.role == MenuItemRole::Zoom)
+        .expect("Zoom item in TabContext");
+    assert_eq!(
+        zoom_item.action,
+        DockAction::ZoomTab(MAIN_SURFACE, tabs, key(3))
+    );
+    assert!(zoom_item.enabled);
+}
+
 #[cfg(feature = "chrome")]
 #[test]
 fn host_reexports_a11y_module_when_chrome_enabled() {

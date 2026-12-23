@@ -30,6 +30,8 @@ pub enum DockAction {
     DockFloatingBack(SurfaceId, FloatingId),
     /// Maximize a target within the surface.
     Zoom(SurfaceId, ZoomTarget),
+    /// Select a specific tab member and maximize its enclosing `Tabs` container within the surface.
+    ZoomTab(SurfaceId, NodeId, TabKey),
     /// Restore the surface layout.
     Unzoom(SurfaceId),
     /// Split off a direct member.
@@ -62,14 +64,21 @@ impl DockAction {
             Self::DockPopOutBack(s) => core.can_dock_back(s).is_ok(),
             Self::DockFloatingBack(s, f) => core.can_dock_floating_back(s, f).is_ok(),
             Self::Zoom(s, t) => core.can_zoom(s, t).is_ok(),
+            Self::ZoomTab(s, tabs, key) => core
+                .can_zoom_with(s, ZoomTarget::Node(tabs), Some(key), |_| true)
+                .is_ok(),
             Self::Unzoom(s) => core.can_unzoom(s),
             Self::Split(n, k, z) => z != DropZone::Center && core.can_split_tab(n, k).is_ok(),
-            Self::ToggleEdgeDock(s, side) => layout.is_some_and(|l| {
-                l.surface == s
-                    && l.edge_docks
-                        .iter()
-                        .any(|d| d.side == side && !d.auto_collapsed && d.can_toggle())
-            }),
+            Self::ToggleEdgeDock(s, side) => {
+                core.policy().allow_edge_dock_toggle
+                    && core.edge_dock_mode(s, side).is_some()
+                    && layout.is_some_and(|l| {
+                        l.surface == s
+                            && l.edge_docks
+                                .iter()
+                                .any(|d| d.side == side && !d.auto_collapsed && d.can_toggle())
+                    })
+            }
             Self::SetEdgeDockMode(s, side, mode) => {
                 core.can_change_edge_dock_mode(s, side)
                     && core.edge_dock_mode(s, side) != Some(mode)

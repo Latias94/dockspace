@@ -15,12 +15,22 @@ pub enum SlopMetric {
 
 impl SlopMetric {
     /// Whether the pointer has crossed the drag threshold.
+    ///
+    /// Zero or negative thresholds require strictly positive pointer movement so stationary
+    /// clicks never misclassify as drags; `NaN` falls back to the default 5pt threshold.
     pub fn crossed(self, start: LogicalPoint, end: LogicalPoint) -> bool {
         let dx = (end.x() - start.x()).abs();
         let dy = (end.y() - start.y()).abs();
-        match self {
-            Self::Chebyshev(d) => dx.max(dy) >= d,
-            Self::Euclidean(d) => dx.hypot(dy) >= d,
+        let (dist, threshold) = match self {
+            Self::Chebyshev(d) => (dx.max(dy), d),
+            Self::Euclidean(d) => (dx.hypot(dy), d),
+        };
+        if threshold.is_nan() {
+            dist >= 5.0
+        } else if threshold <= 0.0 {
+            dist > 0.0
+        } else {
+            dist >= threshold
         }
     }
 }
@@ -153,6 +163,28 @@ impl<T: PartialEq + Clone> PressTracker<T> {
     /// The next press consumes this history for double-click recognition.
     pub fn last_release(&self) -> Option<(&T, PointerSample)> {
         self.last.as_ref().map(|(target, sample)| (target, *sample))
+    }
+
+    /// Whether a primary press at `sample` on `target` would qualify as a double click
+    /// against the currently retained click history (covering both native and synthetic counts).
+    #[must_use]
+    pub fn would_double_click(
+        &self,
+        target: &T,
+        sample: PointerSample,
+        click_count: Option<u32>,
+    ) -> bool {
+        let repeated = self.last.as_ref().is_some_and(|(old, p)| {
+            old == target
+                && !self.policy.slop.crossed(p.point, sample.point)
+                && sample
+                    .now
+                    .checked_sub(p.now)
+                    .is_some_and(|d| d < self.policy.double_click_interval)
+        });
+        click_count.map_or(repeated, |n| {
+            n == 2 && self.last.as_ref().is_none_or(|(old, _)| old == target)
+        })
     }
 
     /// Supply native click count when available. Otherwise use synthetic timing.

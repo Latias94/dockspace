@@ -94,6 +94,24 @@ pub trait MenuHostPolicy {
         core.can_zoom(surface, target).is_ok()
     }
 
+    /// Additional host check for selecting and zooming a specific tab `key` inside `tabs`.
+    fn can_zoom_tab(
+        &self,
+        core: &Dockspace,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> bool {
+        if core.selected_tab(tabs) == Some(key) {
+            self.can_zoom(core, surface, ZoomTarget::Node(tabs))
+        } else {
+            match key {
+                TabKey::Item(item) => self.can_zoom(core, surface, ZoomTarget::Item(item)),
+                TabKey::Layout(sub) => self.can_zoom(core, surface, ZoomTarget::Node(sub)),
+            }
+        }
+    }
+
     /// Additional host check for moving `source` into a contained floating frame.
     fn can_float(&self, core: &Dockspace, source: DragSource) -> bool {
         core.can_float(source).is_ok()
@@ -517,6 +535,15 @@ pub fn build_menu(
                     role: MenuItemRole::Unzoom,
                     action: DockAction::Unzoom(surface),
                     enabled: true,
+                });
+            } else if matches!(target, MenuTarget::TabContext { .. }) {
+                layout_items.push(MenuItem {
+                    role: MenuItemRole::Zoom,
+                    action: DockAction::ZoomTab(surface, node, key),
+                    enabled: core
+                        .can_zoom_with(surface, ZoomTarget::Node(node), Some(key), |_| true)
+                        .is_ok()
+                        && policy.can_zoom_tab(core, surface, node, key),
                 });
             } else {
                 let zoom_target = if solved_tabs.is_some() {

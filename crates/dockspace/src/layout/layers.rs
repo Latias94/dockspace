@@ -89,6 +89,65 @@ impl SurfaceLayout {
             .filter(|_| self.has_visible_tab_header(node))
     }
 
+    /// Clipped header if it is visible after excluding `excluded` from upper-layer occlusion.
+    pub fn visible_header_bounds_excluding(
+        &self,
+        node: NodeId,
+        excluded: crate::DragSource,
+    ) -> Option<LogicalRect> {
+        self.tabs(node)?
+            .header_clip_bounds
+            .filter(|_| self.has_visible_tab_header_excluding(node, excluded))
+    }
+
+    /// Whether this surface is zoomed with no visible tab-strip header anywhere on the surface,
+    /// so hosts should render a surface-level fallback Restore/Unzoom control.
+    #[must_use]
+    pub fn needs_surface_unzoom_fallback(&self) -> bool {
+        self.zoomed.is_some() && self.all_tabs().all(|tabs| tabs.header_bounds.is_none())
+    }
+
+    pub(crate) fn rect_fully_covered_by(
+        rect: LogicalRect,
+        covers_iter: impl Iterator<Item = LogicalRect>,
+    ) -> bool {
+        if rect.width() <= 0. || rect.height() <= 0. {
+            return false;
+        }
+        // This read-only query also runs outside a solve. Keep its scratch local to
+        // the calling thread so shared layouts stay immutable and Sync.
+        thread_local! {
+            static COVERS: std::cell::RefCell<Vec<LogicalRect>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        COVERS.with_borrow_mut(|covers| {
+            covers.clear();
+            covers.extend(covers_iter.filter_map(|r| rect.intersect(r)));
+            // Every slab uses the same Y ordering. Merge its active intervals in one pass.
+            covers.sort_unstable_by(|a, b| a.y().total_cmp(&b.y()));
+            let mut x = rect.x();
+            while x < rect.max().x() {
+                let mut next = rect.max().x();
+                let mut y = rect.y();
+                for cover in covers.iter() {
+                    if cover.x() > x {
+                        next = next.min(cover.x());
+                    } else if cover.max().x() > x {
+                        if cover.y() > y {
+                            return false;
+                        }
+                        next = next.min(cover.max().x());
+                        y = y.max(cover.max().y());
+                    }
+                }
+                if y < rect.max().y() {
+                    return false;
+                }
+                x = next;
+            }
+            true
+        })
+    }
+
     /// Drawer presenting the specified root.
     pub fn edge_dock_for_root(&self, root: RootId) -> Option<&SolvedEdgeDock> {
         self.edge_docks.iter().find(|d| d.root == root)

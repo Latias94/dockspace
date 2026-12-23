@@ -323,12 +323,16 @@ impl Animator<'_> {
                 .edge_docks
                 .sort_unstable_by_key(|dock| (dock.is_island(), dock.side));
         }
-        let stage = main_bounds.inset(self.config.island_inset)?;
+        let mut stage: Option<LogicalRect> = None;
         for dock in layout.edge_docks.iter().filter(|dock| dock.is_island()) {
             let clip = if self.motion.edge_docks[&(dock.side, dock.root)].switching {
                 layout.padded_bounds
+            } else if let Some(rect) = stage {
+                rect
             } else {
-                stage
+                let rect = main_bounds.inset(self.config.island_inset)?;
+                stage = Some(rect);
+                rect
             };
             regions.insert(dock.side, (samples[&dock.side].1.clamp_to(clip), clip));
         }

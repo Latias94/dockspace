@@ -104,12 +104,15 @@ impl FocusNavigator<'_> {
             | FocusCommand::FocusTabRight
             | FocusCommand::FocusFirstTab
             | FocusCommand::FocusLastTab => {
-                if matches!(l.zoomed, Some(ZoomTarget::Item(_))) {
+                if matches!(
+                    self.core.zoomed(l.surface).or(l.zoomed),
+                    Some(ZoomTarget::Item(_))
+                ) {
                     return None;
                 }
                 let node = self.target(focused)?;
                 let tabs = l.tabs(node)?;
-                let current = tabs.selected?;
+                let current = self.core.selected_tab(node).or(tabs.selected)?;
                 let next = match command {
                     FocusCommand::FocusTabLeft => {
                         tabs.visual_adjacent_visible_key(current, -1, l.direction)?
@@ -164,14 +167,15 @@ impl FocusNavigator<'_> {
                         .map(|p| p.item)
                 };
                 let action = if command == FocusCommand::ToggleZoom {
-                    if l.zoomed.is_some() {
+                    if self.core.can_unzoom(l.surface) {
                         DockAction::Unzoom(l.surface)
                     } else if l.tabs(node).is_some() {
                         DockAction::Zoom(l.surface, ZoomTarget::Node(node))
                     } else {
                         DockAction::Zoom(l.surface, ZoomTarget::Item(item()?))
                     }
-                } else if let Some(ZoomTarget::Item(id)) = l.zoomed {
+                } else if let Some(ZoomTarget::Item(id)) = self.core.zoomed(l.surface).or(l.zoomed)
+                {
                     DockAction::Close(CloseScope::Item(id))
                 } else if l.tabs(node).is_some() {
                     DockAction::CloseTab(node, self.core.selected_tab(node)?)

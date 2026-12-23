@@ -384,3 +384,163 @@ fn drawer_resize_slop_modal_takeover_and_middle_on_press() {
     assert_eq!(stream.out, []);
     assert_eq!(stream.send(drag(p)), []);
 }
+
+#[test]
+fn round3_hover_excluded_root_slop_zero_synthetic_double_click_and_junction_switch() {
+    // 1. Hover with options.excluded_root uncovers a floating-occluded tab strip header.
+    let fl_id = FloatingId::const_new::<41>();
+    let fl_root = RootId::const_new::<42>();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1), item(2)])),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, DockNode::pane(item(3))),
+        LogicalRect::new(0., 0., 1200., 300.).unwrap(),
+    ));
+    let core =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let solved = solve(&core);
+    let main_tabs = core.item_location(item(1)).unwrap().node;
+    assert!(solved.visible_header_bounds(main_tabs).is_none());
+    let mut stream = Stream::new(&solved);
+    let tab_pt = stream.state.strip(main_tabs).unwrap().tabs[0]
+        .visible_bounds
+        .center();
+    stream.out.clear();
+    stream.input.handle(
+        stamp(),
+        &mut stream.state,
+        &solved,
+        SurfaceHitOptions {
+            excluded_root: Some(fl_root),
+            modal_blocked: false,
+        },
+        Event::Hover(at(tab_pt)),
+        &mut stream.out,
+    );
+    assert!(
+        matches!(
+            stream.out.as_slice(),
+            [Intent::Hover(_, TabDropHit::Gap(_))]
+        ),
+        "hover with excluded_root must resolve Gap, got {:?}",
+        stream.out
+    );
+
+    // 2. Zero/negative slop keeps stationary clicks working while any movement starts drag; NaN uses 5pt default.
+    assert!(!SlopMetric::Euclidean(0.0).crossed(point(10., 10.), point(10., 10.)));
+    assert!(SlopMetric::Euclidean(0.0).crossed(point(10., 10.), point(10.5, 10.)));
+    assert!(!SlopMetric::Chebyshev(-2.0).crossed(point(10., 10.), point(10., 10.)));
+    assert!(!SlopMetric::Euclidean(f64::NAN).crossed(point(10., 10.), point(12., 10.)));
+    assert!(SlopMetric::Euclidean(f64::NAN).crossed(point(10., 10.), point(16., 10.)));
+
+    let mut zero_slop_tracker = PressTracker::new(PressPolicy {
+        slop: SlopMetric::Euclidean(0.0),
+        ..PressPolicy::default()
+    });
+    let ctx = PressContext {
+        stamp: stamp(),
+        popup: None,
+    };
+    assert_eq!(
+        zero_slop_tracker.press(
+            ctx,
+            1u8,
+            Button::Primary,
+            at(point(10., 10.)),
+            Some(1),
+            false
+        ),
+        PressOutcome::None
+    );
+    assert_eq!(
+        zero_slop_tracker.release(ctx, Some(&1u8), Button::Primary, at(point(10., 10.))),
+        PressOutcome::Click(1u8)
+    );
+
+    // 3. Synthetic double click (count == None) preserves TabBody identity when TabClose scrolls under cursor.
+    let core2 = model();
+    let solved2 = solve(&core2);
+    let tabs2 = core2.item_location(item(1)).unwrap().node;
+    let header2 = solved2.tabs(tabs2).unwrap().header_bounds.unwrap();
+    let wide_cfg = TabStripConfig {
+        min_tab_width: 260.0,
+        max_tab_width: 260.0,
+        ..TabStripConfig::default()
+    };
+    let unshifted_strip = SolvedTabStrip::solve(
+        header2,
+        &solved2.tabs(tabs2).unwrap().members,
+        0.,
+        solved2.direction,
+        wide_cfg,
+        |_| true,
+        |_| 240.,
+    );
+    let shifted_strip = SolvedTabStrip::solve(
+        header2,
+        &solved2.tabs(tabs2).unwrap().members,
+        40.,
+        solved2.direction,
+        wide_cfg,
+        |_| true,
+        |_| 240.,
+    );
+    assert!(shifted_strip.scroll_offset >= 30.0);
+    let shifted_close = shifted_strip.tabs[0].close_bounds().unwrap().center();
+    let p_first = PointerSample {
+        point: shifted_close,
+        now: Duration::from_millis(500),
+    };
+    let mut stream3 = Stream::new(&solved2);
+    stream3
+        .state
+        .set_strip(MAIN_SURFACE, tabs2, unshifted_strip);
+    assert!(matches!(
+        stream3
+            .state
+            .strip(tabs2)
+            .unwrap()
+            .hit_test_clipped(shifted_close, header2),
+        Some(TabStripHit::TabBody(k)) if k == key(1)
+    ));
+    let _ = stream3.send(Event::Down(Button::Primary, p_first, None));
+    let _ = stream3.send(Event::Up(Button::Primary, p_first));
+    // Now install scrolled strip where `shifted_close` hits TabClose(key(1)).
+    stream3.state.set_strip(MAIN_SURFACE, tabs2, shifted_strip);
+    let p_second = PointerSample {
+        point: shifted_close,
+        now: Duration::from_millis(600),
+    };
+    assert_eq!(
+        stream3.send(Event::Down(Button::Primary, p_second, None)),
+        [Intent::Zoom(tabs2, key(1))]
+    );
+
+    // 4. Cross-junction native count == Some(2) inside same root must NOT fire EqualizeJunction.
+    let grid3x3 = DockNode::grid(
+        GridShape::Fixed {
+            rows: std::num::NonZeroUsize::new(3).unwrap(),
+            columns: std::num::NonZeroUsize::new(3).unwrap(),
+        },
+        (1..=9).map(|i| DockNode::tabs([item(i)])),
+    )
+    .unwrap();
+    let core_grid =
+        Dockspace::from_layout(DockLayout::single(grid3x3), DockPolicy::default()).unwrap();
+    let solved_grid = solve(&core_grid);
+    let junctions: Vec<_> = solved_grid.all_junctions().collect();
+    assert!(junctions.len() >= 2);
+    let mut gstream = Stream::new(&solved_grid);
+    let j1 = junctions[0].hit_bounds.center();
+    let j2 = junctions[1].hit_bounds.center();
+    let _ = gstream.send(down(j1));
+    let _ = gstream.send(up(j1));
+    assert_eq!(
+        gstream.send(double(j2)),
+        [],
+        "native double-click count on a DIFFERENT junction must not trigger EqualizeJunction"
+    );
+}

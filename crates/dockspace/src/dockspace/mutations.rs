@@ -85,6 +85,7 @@ impl Dockspace {
     ) -> Result<bool, DockError> {
         let changed = self.tree.select_tab(tabs_node, key)?;
         if changed && let Some((surface, _)) = self.tree.find_surface_and_root_of_node(tabs_node) {
+            self.cancel_inactive_tree_resize(surface);
             if self
                 .zoomed(surface)
                 .is_some_and(|target| !self.tree.zoom_target_is_valid(surface, target))
@@ -143,6 +144,9 @@ impl Dockspace {
             .tree
             .item_location(item)
             .ok_or(DockError::UnknownItem(item))?;
+        if tree_changed {
+            self.cancel_inactive_tree_resize(loc.surface);
+        }
         let zoom_cleared = !loc.active && self.clear_zoom(loc.surface);
         let changed = tree_changed || zoom_cleared;
         if changed {
@@ -741,9 +745,7 @@ impl Dockspace {
         side: DockSide,
         open: bool,
     ) -> Result<(), DockError> {
-        if self.active_resize_target() == Some(ActiveResizeTarget::EdgeDock { surface, side }) {
-            self.cancel_resize();
-        }
+        self.cancel_resize_on_surface(surface);
         let dock = self
             .tree
             .surfaces
@@ -828,6 +830,7 @@ impl Dockspace {
         if committed_size == Some(clamped) {
             return Ok(());
         }
+        self.cancel_resize_on_surface(surface);
         let dock = self
             .tree
             .surfaces
@@ -866,6 +869,154 @@ impl Dockspace {
         Ok(())
     }
 
+    /// Checks whether `target` can be zoomed on `surface` under both core policy and a host-level
+    /// per-item `allow_item` predicate (zero allocations).
+    ///
+    /// - For [`ZoomTarget::Node`] pointing at a `Tabs` container, checks only `explicit_key`
+    ///   (when supplied, validating it is a visible member of that `Tabs` container) or the
+    ///   currently active tab — never rejecting due to inactive sibling tabs.
+    /// - For [`ZoomTarget::Root`], resolves the root's top node using the same rule (active tab
+    ///   only when the root is a `Tabs` container; all open items in the subtree for splits/grids).
+    /// - Hidden items are skipped when evaluating `allow_item`, and a target with zero open items
+    ///   is rejected.
+    pub fn can_zoom_with(
+        &self,
+        surface: SurfaceId,
+        target: ZoomTarget,
+        explicit_key: Option<TabKey>,
+        mut allow_item: impl FnMut(ItemId) -> bool,
+    ) -> Result<(), DockError> {
+        self.validate_zoom_enabled()?;
+        self.tree.persistent_surface(surface)?;
+
+        let check_subtree_open =
+            |subtree: NodeId, allow: &mut dyn FnMut(ItemId) -> bool| -> Result<(), DockError> {
+                let mut nonempty = false;
+                let flow = self.tree.visit_node_items(subtree, &mut |item| {
+                    if self.tree.is_item_hidden(item) {
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    nonempty = true;
+                    if allow(item) {
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        std::ops::ControlFlow::Break(())
+                    }
+                });
+                if !nonempty {
+                    return Err(DockError::InvalidLayout("zoom target has no open items"));
+                }
+                if flow.is_break() {
+                    return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                }
+                Ok(())
+            };
+
+        if let (ZoomTarget::Node(tabs_node), Some(key)) = (target, explicit_key) {
+            if self
+                .tree
+                .find_surface_and_root_of_node(tabs_node)
+                .is_none_or(|(s, _)| s != surface)
+            {
+                return Err(DockError::InvalidLayout(
+                    "zoom target does not exist on surface",
+                ));
+            }
+            let Some(NodeKind::Tabs { children, .. }) =
+                self.tree.nodes.get(&tabs_node).map(|node| &node.kind)
+            else {
+                return Err(DockError::InvalidLayout("zoom target is not a tabs node"));
+            };
+            if !children.iter().any(|m| m.key == key) || !self.tree.is_tab_key_visible(key) {
+                return Err(DockError::InvalidLayout(
+                    "tab key is not a visible member of tabs node",
+                ));
+            }
+            return match key {
+                TabKey::Item(item) => {
+                    self.validate_item_zoom(item)?;
+                    if !allow_item(item) {
+                        return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                    }
+                    Ok(())
+                }
+                TabKey::Layout(sub) => {
+                    if !self.policy.can_zoom_node(&self.tree, sub) {
+                        return Err(DockError::PolicyRejected("item policy forbids zoom"));
+                    }
+                    check_subtree_open(sub, &mut allow_item)
+                }
+            };
+        }
+
+        self.can_zoom(surface, target)?;
+        let node = match target {
+            ZoomTarget::Item(item) => {
+                if !allow_item(item) {
+                    return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                }
+                return Ok(());
+            }
+            ZoomTarget::Node(node) => node,
+            ZoomTarget::Root(root) => {
+                self.tree
+                    .roots
+                    .get(&root)
+                    .ok_or(DockError::UnknownRoot(root))?
+                    .node
+            }
+        };
+        let Some(kind) = self.tree.nodes.get(&node).map(|n| &n.kind) else {
+            return Err(DockError::InvalidLayout(
+                "zoom target does not exist on surface",
+            ));
+        };
+        match kind {
+            NodeKind::Pane { item } => {
+                if self.tree.is_item_hidden(*item) {
+                    return Err(DockError::InvalidLayout("zoom target has no open items"));
+                }
+                if !allow_item(*item) {
+                    return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                }
+                Ok(())
+            }
+            NodeKind::Tabs {
+                children, selected, ..
+            } => match self.tree.active_tab_key(children, *selected) {
+                Some(TabKey::Item(item)) => {
+                    if !allow_item(item) {
+                        return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                    }
+                    Ok(())
+                }
+                Some(TabKey::Layout(sub)) => check_subtree_open(sub, &mut allow_item),
+                None => Err(DockError::InvalidLayout("zoom target has no open items")),
+            },
+            NodeKind::Split { .. } | NodeKind::Grid { .. } => {
+                check_subtree_open(node, &mut allow_item)
+            }
+        }
+    }
+
+    /// Atomically selects `key` (if it is not already selected) inside `tabs` and zooms
+    /// [`ZoomTarget::Node`]`(tabs)` on `surface`.
+    ///
+    /// Validates `key`, `tabs`, `surface`, and core zoom policy before mutating selection so an
+    /// error never leaves selection partially changed.
+    pub fn zoom_tab(
+        &mut self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> Result<(), DockError> {
+        self.can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |_| true)?;
+        if self.selected_tab(tabs) != Some(key) {
+            let _ = self.select_tab_internal(tabs, key, false)?;
+        }
+        self.zoom(surface, ZoomTarget::Node(tabs))
+    }
+
     /// Returns whether `surface` currently has a zoom target that can be cleared.
     #[must_use]
     pub fn can_unzoom(&self, surface: SurfaceId) -> bool {
@@ -877,13 +1028,20 @@ impl Dockspace {
     /// Temporarily maximizes `target` across `surface`. Zoom is excluded from persistence.
     pub fn zoom(&mut self, surface: SurfaceId, target: ZoomTarget) -> Result<(), DockError> {
         self.can_zoom(surface, target)?;
-        let surf = self
+        let already_zoomed = self
             .tree
             .surfaces
-            .get_mut(&surface)
-            .ok_or(DockError::UnknownSurface(surface))?;
-        if surf.zoomed != Some(target) {
-            surf.zoomed = Some(target);
+            .get(&surface)
+            .ok_or(DockError::UnknownSurface(surface))?
+            .zoomed
+            == Some(target);
+        if !already_zoomed {
+            self.cancel_resize_on_surface(surface);
+            self.tree
+                .surfaces
+                .get_mut(&surface)
+                .ok_or(DockError::UnknownSurface(surface))?
+                .zoomed = Some(target);
             self.discard_drop_target(surface);
             self.events.push(DockEvent::ZoomChanged {
                 surface,
@@ -905,6 +1063,15 @@ impl Dockspace {
     }
 
     fn clear_zoom(&mut self, surface: SurfaceId) -> bool {
+        let has_zoom = self
+            .tree
+            .surfaces
+            .get(&surface)
+            .is_some_and(|s| s.zoomed.is_some());
+        if !has_zoom {
+            return false;
+        }
+        self.cancel_resize_on_surface(surface);
         let changed = self
             .tree
             .surfaces

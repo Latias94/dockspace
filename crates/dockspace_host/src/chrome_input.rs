@@ -214,12 +214,21 @@ impl ChromeInputStateMachine {
             ChromeEvent::Hover(p) => {
                 let hit = state.hit_test(layout, p.point, options);
                 let slot = match hit.kind {
-                    Hit::TabStrip(n, _) => state
-                        .strip(n)
-                        .zip(layout.visible_header_bounds(n))
-                        .map_or(TabDropHit::Blocked, |(strip, clip)| {
-                            strip.drop_slot_at_clipped(layout.surface, n, p.point, clip)
-                        }),
+                    Hit::TabStrip(n, _) => {
+                        let clip = match options.excluded_root {
+                            Some(root) => layout.visible_header_bounds_excluding(
+                                n,
+                                dockspace::DragSource::Root(root),
+                            ),
+                            None => layout.visible_header_bounds(n),
+                        };
+                        state
+                            .strip(n)
+                            .zip(clip)
+                            .map_or(TabDropHit::Blocked, |(strip, clip)| {
+                                strip.drop_slot_at_clipped(layout.surface, n, p.point, clip)
+                            })
+                    }
                     Hit::Pane(_)
                     | Hit::EmptyArea
                     | Hit::FloatingBackground(_)
@@ -244,33 +253,44 @@ impl ChromeInputStateMachine {
                     self.press.cancel();
                     return;
                 };
+                let mut switched_junction = false;
                 if let Hit::Junction(j) = hit.kind
                     && self.arms != j.arms
                 {
+                    switched_junction = self.press.last_click() == Some(&Target::Junction(j.root));
                     self.press.cancel();
                     self.arms.clone_from(&j.arms);
                 }
                 // Selection can scroll the close button under a stationary second click.
-                // Keep the first body identity only for the same tab.
+                // Keep the first body identity only for the same tab (both native and synthetic).
                 let target = match (target, self.press.last_click()) {
                     (
                         Target::Strip(node, Strip::TabClose(key)),
                         Some(Target::Strip(old, Strip::TabBody(previous))),
                     ) if button == Button::Primary
-                        && count == Some(2)
                         && node == *old
-                        && key == *previous =>
+                        && key == *previous
+                        && self.press.would_double_click(
+                            &Target::Strip(node, Strip::TabBody(key)),
+                            p,
+                            count,
+                        ) =>
                     {
                         Target::Strip(node, Strip::TabBody(key))
                     }
                     _ => target,
                 };
-                // Force an independent capture for controls with no double-click action.
-                let count = match target {
-                    Target::Strip(_, Strip::TabBody(_))
-                    | Target::Splitter(_)
-                    | Target::Junction(_) => count,
-                    _ => Some(1),
+                // Force an independent capture for controls with no double-click action or
+                // after switching between distinct junctions inside the same root.
+                let count = if switched_junction {
+                    Some(1)
+                } else {
+                    match target {
+                        Target::Strip(_, Strip::TabBody(_))
+                        | Target::Splitter(_)
+                        | Target::Junction(_) => count,
+                        _ => Some(1),
+                    }
                 };
                 let outcome = self
                     .press

@@ -598,9 +598,10 @@ impl A11yTree {
                     strip_bounds,
                     A11yLabelHint::EdgeDock(dock.side),
                 );
+                let can_expand = dock.can_expand() && core.policy().allow_edge_dock_toggle;
                 strip_node.state.expanded = Some(false);
-                strip_node.state.disabled = !dock.can_expand();
-                strip_node.state.focusable = dock.can_expand() && !strip_occluded;
+                strip_node.state.disabled = !can_expand;
+                strip_node.state.focusable = can_expand && !strip_occluded;
                 strip_node.state.occluded = strip_occluded;
                 children.push(&mut self.nodes, strip_node);
             }
@@ -627,10 +628,13 @@ impl A11yTree {
                 children.push(&mut self.nodes, handle_node);
             }
 
-            if let Some(chrome) = chrome {
+            if (dock.open || dock.collapsed_strip_bounds.is_some())
+                && let Some(chrome) = chrome
+            {
                 for &(action_id, bounds) in chrome.edge_dock_actions(dock.root) {
-                    let action_occluded =
-                        layout.is_rect_fully_occluded_by_upper_layers(bounds, owner);
+                    let action_occluded = bounds.intersect(layout.bounds).is_none_or(|vis| {
+                        layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
+                    });
                     let mut action_node = A11yNode::new(
                         A11yIdentity::HeaderAction(A11yActionOwner::EdgeDock(dock.side), action_id),
                         A11yRole::Button,

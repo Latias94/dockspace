@@ -254,6 +254,30 @@ impl WorkspaceTree {
         }
     }
 
+    pub(crate) fn is_node_active_in_root(&self, current: NodeId, target: NodeId) -> bool {
+        if current == target {
+            return true;
+        }
+        let Some(node) = self.nodes.get(&current) else {
+            return false;
+        };
+        match &node.kind {
+            NodeKind::Pane { .. } => false,
+            NodeKind::Tabs {
+                children, selected, ..
+            } => match self.active_tab_key(children, *selected) {
+                Some(TabKey::Layout(sub)) => self.is_node_active_in_root(sub, target),
+                _ => false,
+            },
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .any(|child| self.is_node_active_in_root(child.node, target)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .any(|&child| self.is_node_active_in_root(child, target)),
+        }
+    }
+
     pub(crate) fn collect_focusable_tabs(&self, node_id: NodeId, out: &mut Vec<NodeId>) {
         let Some(node) = self.nodes.get(&node_id) else {
             return;

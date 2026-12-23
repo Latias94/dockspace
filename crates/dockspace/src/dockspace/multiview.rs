@@ -214,6 +214,7 @@ impl Dockspace {
             .find(|frame| frame.id == floating)
             .ok_or(DockError::UnknownFloating(floating))?;
         let previous = (frame.bounds, frame.work_rect);
+        let frame_root = frame.root;
         drop(committed);
         if self.active_resize_target() == Some(ActiveResizeTarget::Floating { surface, floating }) {
             self.cancel_resize();
@@ -222,6 +223,7 @@ impl Dockspace {
         if previous == (bounds, next_work_rect) {
             return Ok(());
         }
+        self.cancel_resize_in_root(surface, frame_root);
         self.write_floating_bounds(surface, floating, bounds);
         self.commit_floating_reference(surface, floating);
         self.discard_drop_target(surface);
@@ -269,8 +271,13 @@ impl Dockspace {
             }
         }
         drop(committed);
-        let cancelled_resize = matches!(self.active_resize_target(), Some(ActiveResizeTarget::Floating { surface: active, .. }) if active == surface)
+        let mut cancelled_resize = matches!(self.active_resize_target(), Some(ActiveResizeTarget::Floating { surface: active, .. }) if active == surface)
             && self.cancel_resize();
+        for &(floating, _) in &changes {
+            if let Some(root) = self.floating_root(surface, floating) {
+                cancelled_resize |= self.cancel_resize_in_root(surface, root);
+            }
+        }
         let previous_bounds = self.last_surface_bounds.insert(surface, new_work_rect);
         for &(floating, bounds) in &changes {
             self.write_floating_bounds(surface, floating, bounds);

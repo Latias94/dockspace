@@ -451,11 +451,14 @@ impl Dockspace {
     /// Populates `out` with focusable top-level regions on `layout`, reusing `out`'s allocation.
     ///
     /// When zoomed, emits at most a single [`SurfaceHitOwner::Main`] region. Otherwise emits
-    /// [`SurfaceHitOwner::Main`], open non-auto-collapsed edge docks, and contained floating
-    /// frames in order, skipping regions that are empty or fully occluded by upper layers.
-    /// Non-frontmost floating frames carry `raise_floating: Some(floating_id)`.
+    /// [`SurfaceHitOwner::Main`], open non-auto-collapsed edge docks, and live contained floating
+    /// frames in live Z-order, skipping regions that are empty, removed, or fully occluded by
+    /// upper layers. Non-frontmost floating frames carry `raise_floating: Some(floating_id)`.
     pub fn focusable_regions_into(&self, layout: &SurfaceLayout, out: &mut Vec<SurfaceRegion>) {
         out.clear();
+        let Some(live_surface) = self.tree.surfaces.get(&layout.surface) else {
+            return;
+        };
         if layout.zoomed.is_some() {
             if let Some(main) = &layout.main
                 && let Some(focus_node) = self.first_focusable_in_tree(layout, main)
@@ -468,10 +471,76 @@ impl Dockspace {
             }
             return;
         }
+        let live_contained = &live_surface.contained;
+        let live_matches_layout = live_contained.len() == layout.contained.len()
+            && live_contained
+                .iter()
+                .zip(&layout.contained)
+                .all(|(live, solved)| live.id == solved.id);
+        if live_matches_layout {
+            if let Some(main) = &layout.main
+                && !layout.is_rect_fully_occluded_by_upper_layers(
+                    layout.main_bounds,
+                    SurfaceHitOwner::Main,
+                )
+                && let Some(focus_node) = self.first_focusable_in_tree(layout, main)
+            {
+                out.push(SurfaceRegion {
+                    owner: SurfaceHitOwner::Main,
+                    focus_node,
+                    raise_floating: None,
+                });
+            }
+            for dock in &layout.edge_docks {
+                if !dock.open || dock.auto_collapsed {
+                    continue;
+                }
+                let owner = dock.owner();
+                if layout.is_rect_fully_occluded_by_upper_layers(dock.bounds, owner) {
+                    continue;
+                }
+                if let Some(tree) = &dock.tree
+                    && let Some(focus_node) = self.first_focusable_in_tree(layout, tree)
+                {
+                    out.push(SurfaceRegion {
+                        owner,
+                        focus_node,
+                        raise_floating: None,
+                    });
+                }
+            }
+            for frame in &layout.contained {
+                let owner = SurfaceHitOwner::Floating(frame.id);
+                if layout.is_rect_fully_occluded_by_upper_layers(frame.clip_bounds, owner) {
+                    continue;
+                }
+                if let Some(focus_node) = self.first_focusable_in_tree(layout, &frame.tree) {
+                    out.push(SurfaceRegion {
+                        owner,
+                        focus_node,
+                        raise_floating: (!frame.is_frontmost).then_some(frame.id),
+                    });
+                }
+            }
+            return;
+        }
+
+        // Same-frame Z-order or floating removal diverged from `layout.contained`:
+        // evaluate occlusion and frontmost status against live `contained` order with zero allocs.
         if let Some(main) = &layout.main
-            && !layout
-                .is_rect_fully_occluded_by_upper_layers(layout.main_bounds, SurfaceHitOwner::Main)
-            && let Some(focus_node) = self.first_focusable_in_tree(layout, main)
+            && !Self::is_rect_occluded_live(
+                layout,
+                live_contained,
+                layout.main_bounds,
+                SurfaceHitOwner::Main,
+            )
+            && let Some(focus_node) = Self::first_focusable_in_tree_live(
+                layout,
+                live_contained,
+                SurfaceHitOwner::Main,
+                layout.main_bounds,
+                main,
+            )
         {
             out.push(SurfaceRegion {
                 owner: SurfaceHitOwner::Main,
@@ -484,11 +553,17 @@ impl Dockspace {
                 continue;
             }
             let owner = dock.owner();
-            if layout.is_rect_fully_occluded_by_upper_layers(dock.bounds, owner) {
+            if Self::is_rect_occluded_live(layout, live_contained, dock.bounds, owner) {
                 continue;
             }
             if let Some(tree) = &dock.tree
-                && let Some(focus_node) = self.first_focusable_in_tree(layout, tree)
+                && let Some(focus_node) = Self::first_focusable_in_tree_live(
+                    layout,
+                    live_contained,
+                    owner,
+                    dock.bounds,
+                    tree,
+                )
             {
                 out.push(SurfaceRegion {
                     owner,
@@ -497,27 +572,161 @@ impl Dockspace {
                 });
             }
         }
-        let live_frontmost = self
-            .tree
-            .surfaces
-            .get(&layout.surface)
-            .and_then(|surface| surface.contained.last())
-            .map(|frame| frame.id);
-        for frame in &layout.contained {
+        let live_frontmost = live_contained.last().map(|frame| frame.id);
+        for live_frame in live_contained {
+            let Some(frame) = layout.floating(live_frame.id) else {
+                continue;
+            };
             let owner = SurfaceHitOwner::Floating(frame.id);
-            if layout.is_rect_fully_occluded_by_upper_layers(frame.clip_bounds, owner) {
+            if Self::is_rect_occluded_live(layout, live_contained, frame.clip_bounds, owner) {
                 continue;
             }
-            if let Some(focus_node) = self.first_focusable_in_tree(layout, &frame.tree) {
+            if let Some(focus_node) = Self::first_focusable_in_tree_live(
+                layout,
+                live_contained,
+                owner,
+                frame.clip_bounds,
+                &frame.tree,
+            ) {
                 out.push(SurfaceRegion {
                     owner,
                     focus_node,
-                    raise_floating: (!frame.is_frontmost
-                        || live_frontmost.is_some_and(|front| front != frame.id))
-                    .then_some(frame.id),
+                    raise_floating: (live_frontmost != Some(frame.id)).then_some(frame.id),
                 });
             }
         }
+    }
+
+    fn is_rect_occluded_live(
+        layout: &SurfaceLayout,
+        live_contained: &[crate::tree::ContainedFloating],
+        rect: LogicalRect,
+        owner: SurfaceHitOwner,
+    ) -> bool {
+        match owner {
+            SurfaceHitOwner::Floating(id) => {
+                let Some(live_idx) = live_contained.iter().position(|frame| frame.id == id) else {
+                    return true;
+                };
+                let covers = live_contained[live_idx + 1..]
+                    .iter()
+                    .filter_map(|upper| layout.floating(upper.id).map(|f| f.clip_bounds));
+                SurfaceLayout::rect_fully_covered_by(rect, covers)
+            }
+            SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_) => {
+                let islands = layout
+                    .edge_docks
+                    .iter()
+                    .filter(|dock| {
+                        dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some())
+                    })
+                    .map(|dock| dock.bounds);
+                let floats = live_contained
+                    .iter()
+                    .filter_map(|frame| layout.floating(frame.id).map(|f| f.clip_bounds));
+                SurfaceLayout::rect_fully_covered_by(rect, islands.chain(floats))
+            }
+            SurfaceHitOwner::IslandEdge(root) => {
+                let mut above = false;
+                let islands = layout
+                    .edge_docks
+                    .iter()
+                    .filter(|dock| {
+                        dock.is_island() && (dock.open || dock.collapsed_strip_bounds.is_some())
+                    })
+                    .filter_map(move |dock| {
+                        let cover = above.then_some(dock.bounds);
+                        above |= dock.root == root;
+                        cover
+                    });
+                let floats = live_contained
+                    .iter()
+                    .filter_map(|frame| layout.floating(frame.id).map(|f| f.clip_bounds));
+                SurfaceLayout::rect_fully_covered_by(rect, islands.chain(floats))
+            }
+        }
+    }
+
+    fn rect_visible_live(
+        layout: &SurfaceLayout,
+        live_contained: &[crate::tree::ContainedFloating],
+        owner: SurfaceHitOwner,
+        owner_clip: LogicalRect,
+        rect: LogicalRect,
+    ) -> bool {
+        rect.intersect(owner_clip).is_some_and(|visible| {
+            visible.width() > 0.5
+                && visible.height() > 0.5
+                && !Self::is_rect_occluded_live(layout, live_contained, visible, owner)
+        })
+    }
+
+    fn first_focusable_in_tree_live(
+        layout: &SurfaceLayout,
+        live_contained: &[crate::tree::ContainedFloating],
+        owner: SurfaceHitOwner,
+        owner_clip: LogicalRect,
+        tree: &crate::SolvedTree,
+    ) -> Option<NodeId> {
+        let tabs_focusable = |tabs: &crate::SolvedTabs| {
+            tabs.selected.is_some()
+                && (tabs.header_clip_bounds.is_some_and(|header| {
+                    Self::rect_visible_live(layout, live_contained, owner, owner_clip, header)
+                }) || Self::rect_visible_live(
+                    layout,
+                    live_contained,
+                    owner,
+                    owner_clip,
+                    tabs.content_clip,
+                ))
+        };
+        if let Some(ZoomTarget::Item(item)) = layout.zoomed {
+            return tree
+                .panes
+                .iter()
+                .find(|pane| {
+                    pane.item == item
+                        && match pane.tabs_node {
+                            Some(node) => tree
+                                .tabs
+                                .iter()
+                                .find(|t| t.node == node)
+                                .is_some_and(&tabs_focusable),
+                            None => Self::rect_visible_live(
+                                layout,
+                                live_contained,
+                                owner,
+                                owner_clip,
+                                pane.clip_bounds,
+                            ),
+                        }
+                })
+                .map(|pane| pane.node);
+        }
+        tree.tabs
+            .iter()
+            .filter(|tabs| tabs_focusable(tabs))
+            .find(|tabs| tabs.is_central)
+            .or_else(|| tree.tabs.iter().find(|tabs| tabs_focusable(tabs)))
+            .map(|tabs| tabs.node)
+            .or_else(|| {
+                tree.panes.iter().find_map(|pane| match pane.tabs_node {
+                    Some(node) => tree
+                        .tabs
+                        .iter()
+                        .find(|t| t.node == node)
+                        .is_some_and(&tabs_focusable)
+                        .then_some(node),
+                    None => Self::rect_visible_live(
+                        layout,
+                        live_contained,
+                        owner,
+                        owner_clip,
+                        pane.clip_bounds,
+                    )
+                    .then_some(pane.node),
+                })
+            })
     }
 
     /// Records both immediate neighbors and the entire visible order.

@@ -924,44 +924,7 @@ impl SurfaceLayout {
         owner: SurfaceHitOwner,
         excluded_source: Option<DragSource>,
     ) -> bool {
-        if rect.width() <= 0. || rect.height() <= 0. {
-            return false;
-        }
-        // This read-only query also runs outside a solve. Keep its scratch local to
-        // the calling thread so shared layouts stay immutable and Sync.
-        thread_local! {
-            static COVERS: std::cell::RefCell<Vec<LogicalRect>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        COVERS.with_borrow_mut(|covers| {
-            covers.clear();
-            covers.extend(
-                self.upper_layer_bounds(owner, excluded_source)
-                    .filter_map(|r| rect.intersect(r)),
-            );
-            // Every slab uses the same Y ordering. Merge its active intervals in one pass.
-            covers.sort_unstable_by(|a, b| a.y().total_cmp(&b.y()));
-            let mut x = rect.x();
-            while x < rect.max().x() {
-                let mut next = rect.max().x();
-                let mut y = rect.y();
-                for cover in covers.iter() {
-                    if cover.x() > x {
-                        next = next.min(cover.x());
-                    } else if cover.max().x() > x {
-                        if cover.y() > y {
-                            return false;
-                        }
-                        next = next.min(cover.max().x());
-                        y = y.max(cover.max().y());
-                    }
-                }
-                if y < rect.max().y() {
-                    return false;
-                }
-                x = next;
-            }
-            true
-        })
+        Self::rect_fully_covered_by(rect, self.upper_layer_bounds(owner, excluded_source))
     }
 
     /// Iterates every active [`SolvedPane`] across edge docks, main tree, and contained floats in paint order.
