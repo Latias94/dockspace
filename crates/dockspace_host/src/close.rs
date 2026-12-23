@@ -90,6 +90,12 @@ pub struct CloseCoordinator {
     shutdown: ShutdownMode,
 }
 
+impl Default for CloseCoordinator {
+    fn default() -> Self {
+        Self::single_window()
+    }
+}
+
 impl CloseCoordinator {
     /// Configure the host's close contract.
     pub fn new(
@@ -106,6 +112,18 @@ impl CloseCoordinator {
             resume_primary: None,
             shutdown: ShutdownMode::Running,
         }
+    }
+
+    /// Convenience preset for single-window (or standard main-closes-children) hosts:
+    /// [`PopOutCloseBehavior::CloseWithMain`], [`CloseConflictPolicy::BlockAll`], and
+    /// [`ExplicitMainRootClosePolicy::Forbid`].
+    #[must_use]
+    pub fn single_window() -> Self {
+        Self::new(
+            PopOutCloseBehavior::CloseWithMain,
+            CloseConflictPolicy::BlockAll,
+            ExplicitMainRootClosePolicy::Forbid,
+        )
     }
 
     /// Child shutdown is sticky across installations and grants no primary close permission.

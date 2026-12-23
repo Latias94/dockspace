@@ -869,12 +869,38 @@ impl Dockspace {
         Ok(())
     }
 
+    fn check_subtree_open_zoom(
+        &self,
+        subtree: NodeId,
+        allow_item: &mut impl FnMut(ItemId) -> bool,
+    ) -> Result<(), DockError> {
+        let mut nonempty = false;
+        let flow = self.tree.visit_node_items(subtree, &mut |item| {
+            if self.tree.is_item_hidden(item) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            nonempty = true;
+            if allow_item(item) {
+                std::ops::ControlFlow::Continue(())
+            } else {
+                std::ops::ControlFlow::Break(())
+            }
+        });
+        if !nonempty {
+            return Err(DockError::InvalidLayout("zoom target has no open items"));
+        }
+        if flow.is_break() {
+            return Err(DockError::PolicyRejected("host panel forbids zoom"));
+        }
+        Ok(())
+    }
+
     /// Checks whether `target` can be zoomed on `surface` under both core policy and a host-level
     /// per-item `allow_item` predicate (zero allocations).
     ///
-    /// - For [`ZoomTarget::Node`] pointing at a `Tabs` container, checks only `explicit_key`
-    ///   (when supplied, validating it is a visible member of that `Tabs` container) or the
-    ///   currently active tab — never rejecting due to inactive sibling tabs.
+    /// - For [`ZoomTarget::Node`] pointing at a `Tabs` container, checks only the currently active
+    ///   tab — never rejecting due to inactive sibling tabs. To check a specific (possibly
+    ///   unselected) tab before [`Self::zoom_tab`], use [`Self::can_zoom_tab_with`].
     /// - For [`ZoomTarget::Root`], resolves the root's top node using the same rule (active tab
     ///   only when the root is a `Tabs` container; all open items in the subtree for splits/grids).
     /// - Hidden items are skipped when evaluating `allow_item`, and a target with zero open items
@@ -883,72 +909,8 @@ impl Dockspace {
         &self,
         surface: SurfaceId,
         target: ZoomTarget,
-        explicit_key: Option<TabKey>,
         mut allow_item: impl FnMut(ItemId) -> bool,
     ) -> Result<(), DockError> {
-        self.validate_zoom_enabled()?;
-        self.tree.persistent_surface(surface)?;
-
-        let check_subtree_open =
-            |subtree: NodeId, allow: &mut dyn FnMut(ItemId) -> bool| -> Result<(), DockError> {
-                let mut nonempty = false;
-                let flow = self.tree.visit_node_items(subtree, &mut |item| {
-                    if self.tree.is_item_hidden(item) {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                    nonempty = true;
-                    if allow(item) {
-                        std::ops::ControlFlow::Continue(())
-                    } else {
-                        std::ops::ControlFlow::Break(())
-                    }
-                });
-                if !nonempty {
-                    return Err(DockError::InvalidLayout("zoom target has no open items"));
-                }
-                if flow.is_break() {
-                    return Err(DockError::PolicyRejected("host panel forbids zoom"));
-                }
-                Ok(())
-            };
-
-        if let (ZoomTarget::Node(tabs_node), Some(key)) = (target, explicit_key) {
-            if self
-                .tree
-                .find_surface_and_root_of_node(tabs_node)
-                .is_none_or(|(s, _)| s != surface)
-            {
-                return Err(DockError::InvalidLayout(
-                    "zoom target does not exist on surface",
-                ));
-            }
-            let Some(NodeKind::Tabs { children, .. }) =
-                self.tree.nodes.get(&tabs_node).map(|node| &node.kind)
-            else {
-                return Err(DockError::InvalidLayout("zoom target is not a tabs node"));
-            };
-            if !children.iter().any(|m| m.key == key) || !self.tree.is_tab_key_visible(key) {
-                return Err(DockError::InvalidLayout(
-                    "tab key is not a visible member of tabs node",
-                ));
-            }
-            return match key {
-                TabKey::Item(item) => {
-                    self.validate_item_zoom(item)?;
-                    if !allow_item(item) {
-                        return Err(DockError::PolicyRejected("host panel forbids zoom"));
-                    }
-                    Ok(())
-                }
-                TabKey::Layout(sub) => {
-                    if !self.policy.can_zoom_node(&self.tree, sub) {
-                        return Err(DockError::PolicyRejected("item policy forbids zoom"));
-                    }
-                    check_subtree_open(sub, &mut allow_item)
-                }
-            };
-        }
-
         self.can_zoom(surface, target)?;
         let node = match target {
             ZoomTarget::Item(item) => {
@@ -990,11 +952,70 @@ impl Dockspace {
                     }
                     Ok(())
                 }
-                Some(TabKey::Layout(sub)) => check_subtree_open(sub, &mut allow_item),
+                Some(TabKey::Layout(sub)) => self.check_subtree_open_zoom(sub, &mut allow_item),
                 None => Err(DockError::InvalidLayout("zoom target has no open items")),
             },
             NodeKind::Split { .. } | NodeKind::Grid { .. } => {
-                check_subtree_open(node, &mut allow_item)
+                self.check_subtree_open_zoom(node, &mut allow_item)
+            }
+        }
+    }
+
+    /// Checks whether a specific visible tab `key` inside `tabs` can be selected and zoomed on
+    /// `surface` under the current layout and core policy (zero allocations).
+    pub fn can_zoom_tab(
+        &self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> Result<(), DockError> {
+        self.can_zoom_tab_with(surface, tabs, key, |_| true)
+    }
+
+    /// Checks whether a specific visible tab `key` inside `tabs` can be selected and zoomed on
+    /// `surface` under both core policy and a host-level per-item `allow_item` predicate (zero
+    /// allocations, skipping hidden items inside layout tabs).
+    pub fn can_zoom_tab_with(
+        &self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+        mut allow_item: impl FnMut(ItemId) -> bool,
+    ) -> Result<(), DockError> {
+        self.validate_zoom_enabled()?;
+        self.tree.persistent_surface(surface)?;
+        if self
+            .tree
+            .find_surface_and_root_of_node(tabs)
+            .is_none_or(|(s, _)| s != surface)
+        {
+            return Err(DockError::InvalidLayout(
+                "zoom target does not exist on surface",
+            ));
+        }
+        let Some(NodeKind::Tabs { children, .. }) =
+            self.tree.nodes.get(&tabs).map(|node| &node.kind)
+        else {
+            return Err(DockError::InvalidLayout("zoom target is not a tabs node"));
+        };
+        if !children.iter().any(|m| m.key == key) || !self.tree.is_tab_key_visible(key) {
+            return Err(DockError::InvalidLayout(
+                "tab key is not a visible member of tabs node",
+            ));
+        }
+        match key {
+            TabKey::Item(item) => {
+                self.validate_item_zoom(item)?;
+                if !allow_item(item) {
+                    return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                }
+                Ok(())
+            }
+            TabKey::Layout(sub) => {
+                if !self.policy.can_zoom_node(&self.tree, sub) {
+                    return Err(DockError::PolicyRejected("item policy forbids zoom"));
+                }
+                self.check_subtree_open_zoom(sub, &mut allow_item)
             }
         }
     }
@@ -1010,7 +1031,7 @@ impl Dockspace {
         tabs: NodeId,
         key: TabKey,
     ) -> Result<(), DockError> {
-        self.can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |_| true)?;
+        self.can_zoom_tab(surface, tabs, key)?;
         if self.selected_tab(tabs) != Some(key) {
             let _ = self.select_tab_internal(tabs, key, false)?;
         }

@@ -540,9 +540,7 @@ pub fn build_menu(
                 layout_items.push(MenuItem {
                     role: MenuItemRole::Zoom,
                     action: DockAction::ZoomTab(surface, node, key),
-                    enabled: core
-                        .can_zoom_with(surface, ZoomTarget::Node(node), Some(key), |_| true)
-                        .is_ok()
+                    enabled: core.can_zoom_tab(surface, node, key).is_ok()
                         && policy.can_zoom_tab(core, surface, node, key),
                 });
             } else {

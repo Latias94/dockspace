@@ -883,8 +883,13 @@ pub(super) fn viewer_allows_zoom(
     explicit_key: Option<TabKey>,
     viewer: &impl PaneViewer,
 ) -> bool {
-    core.can_zoom_with(surface, target, explicit_key, |item| viewer.zoomable(item))
-        .is_ok()
+    match (target, explicit_key) {
+        (ZoomTarget::Node(tabs), Some(key)) => {
+            core.can_zoom_tab_with(surface, tabs, key, |item| viewer.zoomable(item))
+        }
+        _ => core.can_zoom_with(surface, target, |item| viewer.zoomable(item)),
+    }
+    .is_ok()
 }
 
 #[cfg(test)]

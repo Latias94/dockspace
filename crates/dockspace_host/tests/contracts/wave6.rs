@@ -1031,7 +1031,7 @@ fn round3_toggle_edge_dock_live_policy_focus_live_selected_and_zoom_tab_menu() {
     struct OnlyItem3Zoomable;
     impl MenuHostPolicy for OnlyItem3Zoomable {
         fn can_zoom(&self, core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
-            core.can_zoom_with(surface, target, None, |id| id == item(3))
+            core.can_zoom_with(surface, target, |id| id == item(3))
                 .is_ok()
         }
         fn can_zoom_tab(
@@ -1041,10 +1041,8 @@ fn round3_toggle_edge_dock_live_policy_focus_live_selected_and_zoom_tab_menu() {
             tabs: NodeId,
             key: TabKey,
         ) -> bool {
-            core.can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |id| {
-                id == item(3)
-            })
-            .is_ok()
+            core.can_zoom_tab_with(surface, tabs, key, |id| id == item(3))
+                .is_ok()
         }
     }
 
@@ -1468,4 +1466,305 @@ mod multiview_placement {
         );
         assert_eq!(ZoomedScale::fallback_monitor_rect(None, None), None);
     }
+}
+
+#[cfg(feature = "chrome")]
+#[test]
+fn host_integration_guide_blueprints_compile_and_execute() {
+    use dockspace::{
+        CloseScope, DefaultMetrics, DockEffect, DockEvent, DockLayout, DockNode, DockPolicy,
+        Dockspace, DragSource, ItemId, LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId,
+        SolveBuffers, SurfaceId, TabKey, ZoomTarget,
+    };
+    use dockspace_chrome::{
+        ChromeSurfaceState, SurfaceHitOptions, TabMeasurement, TabStripConfig, TabStripRequest,
+        color::{Srgba8, composite_srgb_over, prefer_dark_ink_on_srgb, relative_luminance_srgb},
+    };
+    use dockspace_host::prelude::*;
+    use std::time::Duration;
+
+    struct GuideViewer {
+        closable: bool,
+        unzoomable: ItemId,
+    }
+    impl GuideViewer {
+        fn closable(&self, _id: ItemId) -> bool {
+            self.closable
+        }
+        fn zoomable(&self, id: ItemId) -> bool {
+            id != self.unzoomable
+        }
+    }
+
+    struct MyMenuPolicy<'a> {
+        viewer: &'a GuideViewer,
+    }
+    impl MenuHostPolicy for MyMenuPolicy<'_> {
+        fn can_close_scope(&self, core: &Dockspace, scope: CloseScope) -> bool {
+            core.can_close_scope(scope).is_ok()
+                && core
+                    .all_in_scope(scope, |id| self.viewer.closable(id))
+                    .unwrap_or(false)
+        }
+        fn can_zoom(&self, core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
+            core.can_zoom_with(surface, target, |id| self.viewer.zoomable(id))
+                .is_ok()
+        }
+        fn can_zoom_tab(
+            &self,
+            core: &Dockspace,
+            surface: SurfaceId,
+            tabs: NodeId,
+            key: TabKey,
+        ) -> bool {
+            core.can_zoom_tab_with(surface, tabs, key, |id| self.viewer.zoomable(id))
+                .is_ok()
+        }
+        fn can_pop_out(&self, core: &Dockspace, surface: SurfaceId, source: DragSource) -> bool {
+            pop_out_leaves_open_item(core, surface, source)
+        }
+    }
+
+    struct SingleWindowHost {
+        core: Dockspace,
+        session: SessionState,
+        close: CloseCoordinator,
+        buffers: SolveBuffers,
+        chrome: ChromeSurfaceState,
+        input: ChromeInputStateMachine,
+        hover_reveal: HoverRevealTimer<u32>,
+        events: Vec<DockEvent>,
+        effects: Vec<DockEffect>,
+    }
+
+    impl SingleWindowHost {
+        fn new() -> Result<Self, dockspace::DockError> {
+            let layout = DockLayout::single(DockNode::central_tabs([
+                ItemId::const_new::<1>(),
+                ItemId::const_new::<2>(),
+            ]));
+            let core = Dockspace::from_layout(layout, DockPolicy::default())?;
+            let session = SessionState::new(&core);
+            Ok(Self {
+                core,
+                session,
+                close: CloseCoordinator::single_window(),
+                buffers: SolveBuffers::default(),
+                chrome: ChromeSurfaceState::default(),
+                input: ChromeInputStateMachine::new(ChromeInputConfig::default()),
+                hover_reveal: HoverRevealTimer::default(),
+                events: Vec::new(),
+                effects: Vec::new(),
+            })
+        }
+
+        fn frame(
+            &mut self,
+            bounds: LogicalRect,
+            direction: LayoutDirection,
+            now: Duration,
+            events: &[ChromeEvent],
+        ) -> Result<FrameDemand, dockspace::DockError> {
+            let stamp = SessionStamp {
+                session: self.session.session(),
+                instance: SurfaceInstance(MAIN_SURFACE, 1),
+            };
+            {
+                let mut intents = Vec::new();
+                let prev = self.core.solve_frame_into(
+                    MAIN_SURFACE,
+                    bounds,
+                    direction,
+                    &DefaultMetrics,
+                    &mut self.buffers,
+                )?;
+                for &ev in events {
+                    self.input.handle(
+                        stamp,
+                        &mut self.chrome,
+                        prev,
+                        SurfaceHitOptions::default(),
+                        ev,
+                        &mut intents,
+                    );
+                }
+                for intent in intents.drain(..) {
+                    match intent {
+                        ChromeIntent::Raise(id) => {
+                            let _ = self.core.bring_floating_to_front(MAIN_SURFACE, id);
+                        }
+                        ChromeIntent::Select(tabs, key) => {
+                            let _ = self.core.select_tab(tabs, key);
+                        }
+                        ChromeIntent::Close(_tabs, key) => {
+                            let _ = self.close.request(
+                                &mut self.core,
+                                key.close_scope(),
+                                CloseAuthority::Interactive,
+                                true,
+                            );
+                        }
+                        ChromeIntent::Zoom(tabs, key) => {
+                            if self.core.can_unzoom(MAIN_SURFACE) {
+                                let _ = self.core.unzoom(MAIN_SURFACE);
+                            } else {
+                                let _ = self.core.zoom_tab(MAIN_SURFACE, tabs, key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.core.drain_events_into(&mut self.events);
+            self.core.drain_effects_into(&mut self.effects);
+
+            let layout = self.core.solve_frame_into(
+                MAIN_SURFACE,
+                bounds,
+                direction,
+                &DefaultMetrics,
+                &mut self.buffers,
+            )?;
+            self.chrome.clear_actions();
+            self.chrome.prune_nodes(|node| self.core.has_tabs(node));
+            for tabs in layout.all_tabs() {
+                let Some(header) = tabs.header_bounds else {
+                    continue;
+                };
+                let strip = TabStripRequest::new(header, &tabs.members)
+                    .direction(direction)
+                    .config(TabStripConfig::default())
+                    .scroll_offset(self.chrome.scroll_offset(tabs.node))
+                    .solve(|m| {
+                        TabMeasurement::new(84.0)
+                            .with_closable(self.core.can_close_tab(tabs.node, m.key))
+                    });
+                self.chrome.set_strip(MAIN_SURFACE, tabs.node, strip);
+            }
+            Ok(FrameDemand::from_frame(&self.core, layout)
+                .merge(self.hover_reveal.into_frame_demand(now)))
+        }
+    }
+
+    // Verify dockspace_chrome::color WCAG re-exports work cleanly from the submodule.
+    let bg = Srgba8::rgb(24, 24, 28);
+    let blended = composite_srgb_over([255, 255, 255, 128], [bg.r, bg.g, bg.b]);
+    assert!(
+        relative_luminance_srgb(blended[0], blended[1], blended[2])
+            > relative_luminance_srgb(bg.r, bg.g, bg.b)
+    );
+    assert!(!prefer_dark_ink_on_srgb(bg.r, bg.g, bg.b));
+
+    // Verify Level 1 SingleWindowHost blueprint + CloseCoordinator::single_window() / Default.
+    let mut host = SingleWindowHost::new().unwrap();
+    assert_eq!(
+        host.close.shutdown(),
+        CloseCoordinator::default().shutdown()
+    );
+    let bounds = LogicalRect::new(0.0, 0.0, 960.0, 600.0).unwrap();
+
+    // First frame populates chrome strips.
+    let demand = host
+        .frame(bounds, LayoutDirection::Ltr, Duration::from_millis(0), &[])
+        .unwrap();
+    assert!(!demand.animate);
+
+    // Verify MyMenuPolicy with unselected zoomable tab 2 while selected tab 1 is non-zoomable.
+    let tabs_node = host
+        .core
+        .item_location(ItemId::const_new::<1>())
+        .unwrap()
+        .node;
+    let solved = host
+        .core
+        .solve_frame_into(
+            MAIN_SURFACE,
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            &mut host.buffers,
+        )
+        .unwrap();
+    let viewer = GuideViewer {
+        closable: true,
+        unzoomable: ItemId::const_new::<1>(),
+    };
+    let policy = MyMenuPolicy { viewer: &viewer };
+    let sections = build_menu(
+        &host.core,
+        solved,
+        MenuTarget::TabContext {
+            tabs: tabs_node,
+            key: TabKey::Item(ItemId::const_new::<2>()),
+        },
+        MenuOptions::default(),
+        &policy,
+    );
+    let zoom_action = sections
+        .iter()
+        .filter_map(|s| match s {
+            MenuSection::Layout(items) => Some(items.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .find(|item| item.role == MenuItemRole::Zoom)
+        .unwrap();
+    assert!(zoom_action.enabled);
+    assert_eq!(
+        zoom_action.action,
+        DockAction::ZoomTab(
+            MAIN_SURFACE,
+            tabs_node,
+            TabKey::Item(ItemId::const_new::<2>())
+        )
+    );
+
+    // Dispatch click on second tab through SingleWindowHost::frame.
+    let tab2_pt = host.chrome.strip(tabs_node).unwrap().tabs[1]
+        .visible_bounds
+        .center();
+    let sample = PointerSample {
+        point: tab2_pt,
+        now: Duration::from_millis(16),
+    };
+    let demand = host
+        .frame(
+            bounds,
+            LayoutDirection::Ltr,
+            sample.now,
+            &[ChromeEvent::Down(Button::Primary, sample, Some(1))],
+        )
+        .unwrap();
+    assert!(!demand.animate);
+    assert_eq!(
+        host.core.selected_tab(tabs_node),
+        Some(TabKey::Item(ItemId::const_new::<2>()))
+    );
+
+    // Execute ZoomTab and verify DragPillOptions default cleanly compiles.
+    host.core
+        .zoom_tab(
+            MAIN_SURFACE,
+            tabs_node,
+            TabKey::Item(ItemId::const_new::<2>()),
+        )
+        .unwrap();
+    let _ = host.close.request(
+        &mut host.core,
+        CloseScope::Item(ItemId::const_new::<1>()),
+        CloseAuthority::Interactive,
+        true,
+    );
+    host.core.drain_events_into(&mut host.events);
+    host.core.drain_effects_into(&mut host.effects);
+    assert!(host.core.can_unzoom(MAIN_SURFACE));
+    assert!(host.core.item_location(ItemId::const_new::<1>()).is_none());
+    assert_ne!(host.events.len(), 0);
+    assert_eq!(
+        DragPillOptions::default(),
+        DragPillOptions {
+            docking_with_shift: false,
+            supports_tear_off: false,
+        }
+    );
 }

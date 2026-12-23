@@ -118,7 +118,7 @@ impl DockWorkspace {
 
     pub(crate) fn can_zoom_target(&self, surface: SurfaceId, target: ZoomTarget, cx: &App) -> bool {
         self.core
-            .can_zoom_with(surface, target, None, |item| {
+            .can_zoom_with(surface, target, |item| {
                 self.panels
                     .get(&item)
                     .is_none_or(|panel| panel.zoomable(cx))

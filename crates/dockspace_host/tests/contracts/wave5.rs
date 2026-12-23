@@ -70,8 +70,10 @@ fn drag_pill_and_external_slot_resolver_cover_modifiers_and_rejection() {
         &docked_target,
         source,
         DragModifiers::default(),
-        false,
-        true,
+        DragPillOptions {
+            docking_with_shift: false,
+            supports_tear_off: true,
+        },
     );
     assert_eq!(pill.item_count, 1);
     assert_eq!(pill.title, Some(TitleSource::Item(item(1))));
@@ -94,8 +96,10 @@ fn drag_pill_and_external_slot_resolver_cover_modifiers_and_rejection() {
             suppress_docking: true,
             preserve_group_as_layout_tab: false,
         },
-        true,
-        true,
+        DragPillOptions {
+            docking_with_shift: true,
+            supports_tear_off: true,
+        },
     );
     assert_eq!(shift_dock_pill.hint, Some(DragHintKind::HoldShiftToDock));
     assert!(!shift_dock_pill.rejected);
@@ -107,8 +111,10 @@ fn drag_pill_and_external_slot_resolver_cover_modifiers_and_rejection() {
         &docked_target,
         source,
         DragModifiers::default(),
-        true,
-        true,
+        DragPillOptions {
+            docking_with_shift: true,
+            supports_tear_off: true,
+        },
     );
     assert_eq!(
         release_shift_pill.hint,
@@ -121,8 +127,10 @@ fn drag_pill_and_external_slot_resolver_cover_modifiers_and_rejection() {
         &float_target,
         source,
         DragModifiers::default(),
-        false,
-        true,
+        DragPillOptions {
+            docking_with_shift: false,
+            supports_tear_off: true,
+        },
     );
     assert_eq!(float_release_pill.hint, Some(DragHintKind::ReleaseToFloat));
     assert!(!float_release_pill.rejected);
@@ -136,8 +144,10 @@ fn drag_pill_and_external_slot_resolver_cover_modifiers_and_rejection() {
         },
         source,
         DragModifiers::default(),
-        false,
-        true,
+        DragPillOptions {
+            docking_with_shift: false,
+            supports_tear_off: true,
+        },
     );
     assert!(rejected.rejected);
     assert_eq!(rejected.hint, Some(DragHintKind::DropRejected));

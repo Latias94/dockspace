@@ -3,7 +3,7 @@ use dockspace::{
     FloatingId, LogicalPoint, SplitterAdjustment, TabDropSlot,
 };
 use dockspace_host::{
-    drag::{DragPillDescriptor, resolve_drag_pill},
+    drag::{DragPillDescriptor, DragPillOptions, resolve_drag_pill},
     press::PressOutcome,
 };
 use gpui::{
@@ -58,8 +58,10 @@ impl DockWorkspace {
             status,
             source,
             modifiers,
-            self.docking_with_shift,
-            self.supports_live_tear_off(window),
+            DragPillOptions {
+                docking_with_shift: self.docking_with_shift,
+                supports_tear_off: self.supports_live_tear_off(window),
+            },
         );
         Some((hover.local, source, pill))
     }

@@ -37,6 +37,15 @@ pub struct DragPillDescriptor<'a> {
     pub rejected: bool,
 }
 
+/// Host drag-mode options for [`resolve_drag_pill`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DragPillOptions {
+    /// Whether holding `Shift` enables docking (inverted polarity) instead of suppressing it.
+    pub docking_with_shift: bool,
+    /// Whether the active platform/host supports live native OS tear-off windows.
+    pub supports_tear_off: bool,
+}
+
 /// Resolves a sampled target before offering modifier hints. Host chrome and empty
 /// desktop space do not advertise a drop until the core resolves a concrete target.
 pub fn resolve_drag_pill<'a>(
@@ -44,8 +53,7 @@ pub fn resolve_drag_pill<'a>(
     status: &DragStatus,
     source: DragSource,
     modifiers: DragModifiers,
-    docking_with_shift: bool,
-    supports_tear_off: bool,
+    options: DragPillOptions,
 ) -> DragPillDescriptor<'a> {
     use DragHintKind::{
         AltToRedock, DropRejected, HoldShiftToDock, HoldShiftToFloat, ReleaseShiftToFloat,
@@ -64,7 +72,7 @@ pub fn resolve_drag_pill<'a>(
         DragHoverState::Target => match status.target {
             None => Some(DropRejected),
             Some(_) if !valid => Some(DropRejected),
-            Some(target) if target.is_native_tear_off() => Some(if supports_tear_off {
+            Some(target) if target.is_native_tear_off() => Some(if options.supports_tear_off {
                 ReleaseToPopOut
             } else {
                 DropRejected
@@ -75,11 +83,13 @@ pub fn resolve_drag_pill<'a>(
             {
                 Some(AltToRedock)
             }
-            Some(_) if modifiers.suppress_docking && docking_with_shift => Some(HoldShiftToDock),
+            Some(_) if modifiers.suppress_docking && options.docking_with_shift => {
+                Some(HoldShiftToDock)
+            }
             Some(DragTarget::ContainedFloat { .. }) => Some(ReleaseToFloat),
             Some(_) if modifiers.suppress_docking => Some(ReleaseToFloat),
             Some(_) if core.can_float(source).is_err() => None,
-            Some(_) if docking_with_shift => Some(ReleaseShiftToFloat),
+            Some(_) if options.docking_with_shift => Some(ReleaseShiftToFloat),
             Some(_) => Some(HoldShiftToFloat),
         },
     };

@@ -541,17 +541,12 @@ fn can_zoom_with_and_reordered_focusable_regions_do_not_allocate() {
             ds.focusable_regions_into(&layout, &mut regions);
             assert!(!regions.is_empty());
             assert!(
-                ds.can_zoom_with(MAIN_SURFACE, ZoomTarget::Node(tabs), None, |_| true)
+                ds.can_zoom_with(MAIN_SURFACE, ZoomTarget::Node(tabs), |_| true)
                     .is_ok()
             );
             assert!(
-                ds.can_zoom_with(
-                    MAIN_SURFACE,
-                    ZoomTarget::Node(tabs),
-                    Some(TabKey::Item(id(1))),
-                    |_| true,
-                )
-                .is_ok()
+                ds.can_zoom_tab_with(MAIN_SURFACE, tabs, TabKey::Item(id(1)), |_| true)
+                    .is_ok()
             );
             let _ = layout.needs_surface_unzoom_fallback();
         }

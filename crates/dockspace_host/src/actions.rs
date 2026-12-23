@@ -64,9 +64,7 @@ impl DockAction {
             Self::DockPopOutBack(s) => core.can_dock_back(s).is_ok(),
             Self::DockFloatingBack(s, f) => core.can_dock_floating_back(s, f).is_ok(),
             Self::Zoom(s, t) => core.can_zoom(s, t).is_ok(),
-            Self::ZoomTab(s, tabs, key) => core
-                .can_zoom_with(s, ZoomTarget::Node(tabs), Some(key), |_| true)
-                .is_ok(),
+            Self::ZoomTab(s, tabs, key) => core.can_zoom_tab(s, tabs, key).is_ok(),
             Self::Unzoom(s) => core.can_unzoom(s),
             Self::Split(n, k, z) => z != DropZone::Center && core.can_split_tab(n, k).is_ok(),
             Self::ToggleEdgeDock(s, side) => {

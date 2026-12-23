@@ -1822,35 +1822,23 @@ fn can_zoom_with_zoom_tab_and_needs_surface_unzoom_fallback() {
 
     // 1. Inactive sibling B non-zoomable must NOT block zooming active A.
     assert!(
-        ds.can_zoom_with(S, ZoomTarget::Node(tabs_node), None, |item| item != B)
+        ds.can_zoom_with(S, ZoomTarget::Node(tabs_node), |item| item != B)
             .is_ok()
     );
     // 2. Explicit unselected key B rejected when host says B is non-zoomable, allowed when zoomable.
     assert!(
-        ds.can_zoom_with(
-            S,
-            ZoomTarget::Node(tabs_node),
-            Some(TabKey::Item(B)),
-            |item| item != B
-        )
-        .is_err()
+        ds.can_zoom_tab_with(S, tabs_node, TabKey::Item(B), |item| item != B)
+            .is_err()
     );
     assert!(
-        ds.can_zoom_with(
-            S,
-            ZoomTarget::Node(tabs_node),
-            Some(TabKey::Item(B)),
-            |item| item == B
-        )
-        .is_ok()
+        ds.can_zoom_tab_with(S, tabs_node, TabKey::Item(B), |item| item == B)
+            .is_ok()
     );
     // 3. Hidden non-zoomable D inside layout tab must NOT block zooming layout tab when C is zoomable.
     ds.set_item_visibility(D, false).unwrap();
     assert!(
-        ds.can_zoom_with(S, ZoomTarget::Node(tabs_node), Some(layout_key), |item| {
-            item != D
-        })
-        .is_ok()
+        ds.can_zoom_tab_with(S, tabs_node, layout_key, |item| item != D)
+            .is_ok()
     );
 
     // 4. zoom_tab atomically selects and zooms, and leaves selection untouched on core policy rejection.

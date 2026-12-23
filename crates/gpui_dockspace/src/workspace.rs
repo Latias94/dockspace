@@ -1005,7 +1005,7 @@ impl DockWorkspace {
         cx: &App,
     ) -> bool {
         self.core
-            .can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |item| {
+            .can_zoom_tab_with(surface, tabs, key, |item| {
                 self.panels
                     .get(&item)
                     .is_none_or(|panel| panel.zoomable(cx))

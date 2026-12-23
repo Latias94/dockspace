@@ -78,9 +78,7 @@ impl DockWorkspace {
         cx: &App,
     ) -> bool {
         self.dockspace
-            .can_zoom_with(surface, target, None, |item| {
-                self.panel_allows_zoom(item, cx)
-            })
+            .can_zoom_with(surface, target, |item| self.panel_allows_zoom(item, cx))
             .is_ok()
     }
 
@@ -110,9 +108,7 @@ impl DockWorkspace {
         cx: &App,
     ) -> bool {
         self.dockspace
-            .can_zoom_with(surface, ZoomTarget::Node(node), Some(key), |item| {
-                self.panel_allows_zoom(item, cx)
-            })
+            .can_zoom_tab_with(surface, node, key, |item| self.panel_allows_zoom(item, cx))
             .is_ok()
     }
 
@@ -277,9 +273,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         self.dockspace
-            .can_zoom_with(surface, target, None, |item| {
-                self.panel_allows_zoom(item, cx)
-            })?;
+            .can_zoom_with(surface, target, |item| self.panel_allows_zoom(item, cx))?;
         self.dockspace.zoom(surface, target)?;
         self.sync_and_notify(cx);
         Ok(())
@@ -295,9 +289,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         self.dockspace
-            .can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |item| {
-                self.panel_allows_zoom(item, cx)
-            })?;
+            .can_zoom_tab_with(surface, tabs, key, |item| self.panel_allows_zoom(item, cx))?;
         self.dockspace.zoom_tab(surface, tabs, key)?;
         self.note_tabs_focused(tabs, key);
         self.reveal_tab_in_scroll(tabs, key);

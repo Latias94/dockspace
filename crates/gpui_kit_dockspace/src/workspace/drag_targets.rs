@@ -8,7 +8,7 @@ use dockspace::{
     SolvedOverlay, SurfaceId, SurfaceLayout, TabDropSlot, TabKey, TitleSource,
 };
 use dockspace_host::{
-    drag::{DragPillDescriptor, resolve_drag_pill, resolve_external_tab_slot},
+    drag::{DragPillDescriptor, DragPillOptions, resolve_drag_pill, resolve_external_tab_slot},
     drop_guard::{DropFrame, PendingDropGuard},
     gesture::GesturePhase,
     timing::FrameDemand,
@@ -294,8 +294,10 @@ impl DockWorkspace {
             &status,
             source,
             self.active_drag_modifiers,
-            self.docking_with_shift,
-            self.supports_live_tear_off(),
+            DragPillOptions {
+                docking_with_shift: self.docking_with_shift,
+                supports_tear_off: self.supports_live_tear_off(),
+            },
         ))
     }
 

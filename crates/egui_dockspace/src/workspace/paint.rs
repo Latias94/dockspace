@@ -9,7 +9,7 @@ use dockspace::{
     LayoutDirection, LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner, SurfaceLayout,
 };
 use dockspace_chrome::{ContentSlotSpec, SolvedEdgeStrip, SolvedSlot, solve_content_slots};
-use dockspace_host::drag::{DragHintKind, resolve_drag_pill};
+use dockspace_host::drag::{DragHintKind, DragPillOptions, resolve_drag_pill};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
     Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
@@ -237,8 +237,10 @@ impl EguiDockWorkspace {
                 &status,
                 source,
                 modifiers,
-                self.docking_with_shift,
-                supports_tear_off,
+                DragPillOptions {
+                    docking_with_shift: self.docking_with_shift,
+                    supports_tear_off,
+                },
             );
             let cursor = if descriptor.rejected {
                 CursorIcon::NoDrop

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{composite_srgb_over, prefer_dark_ink_on_srgb};
+pub use crate::visual::{composite_srgb_over, prefer_dark_ink_on_srgb, relative_luminance_srgb};
 
 /// Straight-alpha 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
