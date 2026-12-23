@@ -1,8 +1,8 @@
-# Platform Support (`v0.10.0`)
+# Platform Support (`v0.11.0`)
 
-`dockspace` core (`crates/dockspace`) and `dockspace_chrome` (`crates/dockspace_chrome`) are 100% platform-independent (`#![forbid(unsafe_code)]`, zero GUI or OS dependencies) and build across Windows, macOS, Linux, and `wasm32-unknown-unknown`.
+`dockspace` core (`crates/dockspace`), `dockspace_chrome` (`crates/dockspace_chrome`), and `dockspace_host` (`crates/dockspace_host`) are 100% platform-independent (`#![forbid(unsafe_code)]`, zero GUI or OS dependencies) and build across Windows, macOS, Linux, and `wasm32-unknown-unknown`.
 
-For desktop multi-window live tear-off, `dockspace_os` (`crates/dockspace_os`) isolates minimal OS calls behind lifetime-bound `raw_window_handle::WindowHandle<'_>` APIs.
+For desktop multi-window live tear-off, `dockspace_os` (`crates/dockspace_os`) isolates minimal OS calls behind lifetime-bound `raw_window_handle::WindowHandle<'_>` APIs, along with lock-free `MonitorCache`, `DesktopSampler`, ordered retryable `apply_provisional_delta`, and X11 poison recovery with monotonic `x11_connection_generation()` tracking.
 
 ## OS capability matrix (`dockspace_os`)
 
@@ -46,7 +46,7 @@ All `dockspace_os` desktop coordinates use a **global top-left origin** (negativ
 
 ```toml
 [dependencies]
-gpui_kit_dockspace = { version = "0.10", default-features = false, features = ["gpui-fast", "motion", "serde"] }
+gpui_kit_dockspace = { version = "0.11", default-features = false, features = ["gpui-fast", "motion", "serde"] }
 ```
 
 - Enable `native-multiview` to turn on live desktop tear-off via `dockspace_os` (this automatically forwards the `x11` feature to both `dockspace_os` and `gpui-kit` on Linux while remaining a no-op on Windows and macOS).

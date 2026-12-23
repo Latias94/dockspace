@@ -8,7 +8,7 @@ Opt-in pure-math horizontal tab strip (`SolvedTabStrip`) and overflow popup menu
 
 ```toml
 [dependencies]
-dockspace_chrome = "0.10"
+dockspace_chrome = "0.11"
 ```
 
 ## Highlights
@@ -18,6 +18,7 @@ dockspace_chrome = "0.10"
 - **Deterministic tab strips, headers, edge strips & popups**: `TabStripRequest`, bidirectional drop-gap projection (`drop_slot_at`, `gap_x`, `gap_bounds`, `edge_scroll_factor_clipped`), standalone `SolvedHeader` action bands, `SolvedEdgeStrip` collapsed drawers, reusable `solve_popup_placement` / `PopupMenuRequest` (`hit_test`, `ensure_row_visible`), and shared `reveal_scroll_offset`.
 - **Retained measurements** let a host call `TabStripRequest::measure` once and `MeasuredTabStrip::reproject_into` after a scroll, reveal, direction change or resize. Rebuild measurements when membership, selection or intrinsic content changes.
 - **Native tab widgets** can supply `NativeTabStripInput` with the full member count, visible ordinals and mounted slot rectangles. After `AutoScrollStep::needs_slot_resample`, wait for fresh widget geometry before resolving drops.
+- **Visual craft & localization helpers**: `expand_hit_bounds_in_band` / `expand_hit_bounds_in_band_into` (plus `SolvedHeader::action_hit_bounds` and `SolvedTabItem::close_hit_bounds`) for disjoint midpoint-split click targets, `concentric_inner_radius`, WCAG sRGB luminance & ink contrast (`relative_luminance_srgb`, `composite_srgb_over`, `prefer_dark_ink_on_srgb`), and localizable `DockLabels`.
 - **Surface hit testing** uses `ChromeSurfaceState` for modal, popup, floating, island, docked and main targets. Clear and register action rectangles each frame. Prune node caches with `|node| dockspace.has_tabs(node)` so temporarily hidden nodes retain scroll positions.
 
 ## Clipped drops

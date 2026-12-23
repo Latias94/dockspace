@@ -1,25 +1,25 @@
-# UI Adapter Integration and Testing (`v0.10.0`)
+# UI Adapter Integration and Testing (`v0.11.0`)
 
-`dockspace` v0.10.0 separates pure docking math from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core carries `#![forbid(unsafe_code)]` with only `thiserror` (+ optional `serde`/`serde_json`) as dependencies.
+`dockspace` v0.11.0 separates pure docking math (`dockspace`), chrome geometry & front-to-back surface hit arbitration (`dockspace_chrome`), and toolkit-independent host coordination (`dockspace_host`) from toolkit rendering through a single synchronous controller (`dockspace::Dockspace`) and a zero-overhead `LayoutMetrics` trait. Core, chrome, and host carry `#![forbid(unsafe_code)]` with minimal dependencies. See [Host Integration Guide](HOST_INTEGRATION_GUIDE.md) for the complete onboarding blueprint and the 14 mandatory cross-adapter invariants.
 
 Four reference adapters live in this repository:
 
-- **`gpui_dockspace`** (`crates/gpui_dockspace`): Standalone `gpui 0.3` adapter over `dockspace` + `dockspace_chrome` with built-in vector icons, `DefaultGpuiDockSkin`, and native multi-window tear-off via `dockspace_os`.
-- **`gpui_kit_dockspace`** (`crates/gpui_kit_dockspace`): Retained GPU adapter over `gpui-kit` supporting both `gpui-pre` and `gpui-fast` backends, native `gpui-component` chrome, custom skins, and multi-window tear-off via `dockspace_os`.
-- **`egui_dockspace`** (`crates/egui_dockspace`): Immediate-mode `egui 0.38` / `eframe 0.38` adapter over `dockspace` + `dockspace_chrome`, supporting single-window docking + `show_viewport_immediate` OS pop-outs (`wasm32`-compatible) plus optional `NativeViewportHandles` live OS tear-off via `dockspace_os`.
-- **`dockspace-ratatui-demo`** (`integration/ratatui-demo`): Standalone character-cell terminal adapter built on `dockspace` + `dockspace_chrome`, proving the core stays 100% toolkit-agnostic.
+- **`gpui_dockspace`** (`crates/gpui_dockspace`): Standalone `gpui 0.3` adapter over `dockspace` + `dockspace_chrome` + `dockspace_host` with built-in vector icons, `DefaultGpuiDockSkin`, and native multi-window tear-off via `dockspace_os`.
+- **`gpui_kit_dockspace`** (`crates/gpui_kit_dockspace`): Retained GPU adapter over `gpui-kit` supporting both `gpui-pre` and `gpui-fast` backends, native `gpui-component` chrome (`NativeTabStrip`), `dockspace_host`, custom skins, and multi-window tear-off via `dockspace_os`.
+- **`egui_dockspace`** (`crates/egui_dockspace`): Immediate-mode `egui 0.38` / `eframe 0.38` adapter over `dockspace` + `dockspace_chrome` + `dockspace_host`, supporting single-window docking + `show_viewport_immediate` OS pop-outs (`wasm32`-compatible) plus optional `NativeViewportHandles` live OS tear-off via `dockspace_os`.
+- **`dockspace-ratatui-demo`** (`integration/ratatui-demo`): Standalone character-cell terminal adapter built on `dockspace` + `dockspace_chrome` + `dockspace_host`, proving the core and host layers stay 100% toolkit-agnostic.
 
 ## Adapter responsibilities
 
 | Boundary | Core (`dockspace`) supplies | Adapter supplies and verifies |
 | --- | --- | --- |
 | Sizing & chrome | `LayoutMetrics::pane_sizing` & `chrome_insets(ContainerChromeQuery, &LayoutConfig)` | Live pane min/max/preferred sizes and per-container header heights (`0px` frameless to custom headers) |
-| Layout solve | `Dockspace::solve` / `solve_frame` -> `SurfaceLayout` (`main`, `edge_docks`, `contained`, `overlay`, `overflowed`, `min_required_size`) | Exact-bounds solving inside layout/prepaint (`0`-frame resize lag) and strict clipping (`with_content_mask` / terminal clip rects) |
-| Z-order & occlusion | Back-to-front `SurfaceLayout::contained` order and `SurfaceLayout::overlay` | Paint in exact Z-order, hit-test front-to-back, respect modal occlusion (`Hitbox::is_hovered_at`), and expose window-coord `occlusion_bounds` |
-| Tab-bar geometry | `TabDropSlot` (surface, target container, model index, `hovered_tab`) | Real prepainted tab bounds (or `dockspace_chrome::SolvedTabStrip`), suffix exclusion, exact insertion bar alignment, and `hovered_tab` dwell updates |
-| Gesture safety | `begin_*` / `update_*` / `commit_*` / `cancel_*` & `poll_timers` / `next_timer_deadline` | Window-blur cancellation, Escape preemption ahead of text inputs, non-left release cancellation, lost-capture cancellation (`pressed_button != Left`), and Capture-phase `ScrollEvent`/`PinchEvent` blocking during drag/resize |
-| Focus & close | `DockEffect::FocusItem`, `ClosePlan` / `CloseToken` with per-item generation checks | Focus the target panel's focus handle, execute confirmation hooks outside workspace borrows (zero re-entrancy), and respect merged panel + policy capabilities |
-| Multi-window | `DockEffect::{OpenSurface, CloseSurface, CreateProvisionalSurface, MoveSurface, UpdateSurfacePlacement, SetSurfaceVisible, SetSurfacePassthrough}` | Idempotent `OpenSurface` per `SurfaceId`, startup opening of restored pop-out surfaces, `UpdateSurfacePlacement`/`MoveSurface` repositioning of live pop-outs with off-screen monitor work-area clamping, failure & unexpected-close recovery back to the primary surface (zero orphaned surfaces), live-borrowed `WindowHandle<'_>` calls, and cleanup on actual window destruction (`on_window_closed`) |
+| Layout solve | `Dockspace::solve_into` / `solve_frame_into` / `solve_frame_animated_into` -> `SurfaceLayout` (`main`, `edge_docks`, `contained`, `overlay`, `SolvedPane.sizing`/`overflowed`, `min_required_size`) | Exact-bounds solving inside layout/prepaint (`0`-frame resize lag), zero-alloc buffer reuse (`SolveBuffers`), and strict clipping (`with_content_mask` / terminal clip rects) |
+| Z-order & occlusion | Back-to-front `SurfaceLayout::contained` order, `SurfaceLayout::overlay`, and `dockspace_chrome::ChromeSurfaceState` 6-layer hit arbitration | Paint in exact Z-order, hit-test front-to-back (`raise_floating` pass-through), respect modal occlusion (`Hitbox::is_hovered_at`), and expose window-coord `occlusion_bounds` |
+| Tab-bar geometry | `TabDropSlot` (surface, target container, model index, `hovered_tab`), `MeasuredTabStrip`, and `NativeTabStrip::from_slots` | Real prepainted tab bounds, suffix exclusion, clipped drop slots, post-scroll `needs_slot_resample` gating, exact insertion bar alignment, and `hovered_tab` dwell updates |
+| Gesture & input safety | `begin_*` / `update_*` / `commit_*` / `cancel_*`, `poll_timers`, `dockspace_host::{ChromeInputStateMachine, PressTracker, GestureCoordinator, PendingDropGuard}` | Window-blur cancellation, Escape preemption ahead of text inputs, non-left release cancellation, lost-capture cancellation (`pressed_button != Left`), and Capture-phase `ScrollEvent`/`PinchEvent` blocking during drag/resize |
+| Focus, session & close | `DockEffect::FocusItem`, `ClosePlan` / `CloseToken`, `dockspace_host::{SessionState, CloseCoordinator, FocusNavigator}` | Focus the target panel's focus handle, execute confirmation hooks outside workspace borrows (zero re-entrancy), verify `SessionStamp` on deferred callbacks, and respect merged panel + policy capabilities |
+| Multi-window | `DockEffect::{OpenSurface, CloseSurface, CreateProvisionalSurface, MoveSurface, UpdateSurfacePlacement, SetSurfaceVisible, SetSurfacePassthrough}`, `dockspace_host::windows::{PlacementSync, PreviewMount}`, `dockspace_os::{MonitorCache, DesktopSampler, apply_provisional_delta}` | Idempotent `OpenSurface` per `SurfaceId`, startup opening of restored pop-out surfaces, `UpdateSurfacePlacement`/`MoveSurface` repositioning with off-screen work-area clamping, failure & unexpected-close recovery back to primary, exclusive live preview leasing, live-borrowed `WindowHandle<'_>` calls, and cleanup on actual window destruction (`on_window_closed`) |
 
 ## Four-layer verification pyramid
 
@@ -69,9 +69,11 @@ Every production adapter should verify the following end-to-end journeys using r
 ## Running the test suites
 
 ```sh
-# Core engine (unit, audit/consumer regressions, proptests, workbench_chaos, multiview_stress, motion_interrupt), chrome solver, and OS bridge
-cargo nextest run --locked -p dockspace -p dockspace_chrome -p dockspace_os --all-features
+# Core engine (unit, audit/consumer regressions, proptests, workbench_chaos, multiview_stress, motion_interrupt), chrome solver, host coordinator, and OS bridge
+cargo nextest run --locked -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features
 cargo nextest run --locked -p dockspace --no-default-features
+cargo nextest run --locked -p dockspace_host --no-default-features
+cargo nextest run --locked --manifest-path crates/dockspace/tests/allocations/Cargo.toml
 
 # Standalone GPUI 0.3 adapter (integration + UI Monkey + multiview + motion interrupt)
 cargo nextest run --locked -p gpui_dockspace

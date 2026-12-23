@@ -1,0 +1,298 @@
+# Host Integration Guide (`v0.11.0`)
+
+This guide is the reference blueprint for integrating Dockspace into any Rust UI toolkit — whether you are building on a custom GPU renderer (`wgpu`, `vello`, `skia`), an immediate- or retained-mode desktop framework (`egui`, `gpui`, `iced`, `slint`), or a character-cell terminal (`ratatui`).
+
+It serves two purposes:
+1. **Onboarding recipe** for new hosts — choose the exact crate tier you need, wire a zero-allocation frame loop, and avoid the subtle cross-window, close-approval, and gesture edge cases that desktop docking introduces.
+2. **Host-perspective contract checklist** — verify that your integration preserves all 14 cross-adapter invariants enforced across Dockspace's official adapters.
+
+---
+
+## 1. Choose Your Crate Tier
+
+Dockspace splits cleanly into four platform- and toolkit-layered foundation crates so you only pay for what your host lacks:
+
+| Tier | Crates | Safety & Dependencies | When to use |
+| --- | --- | --- | --- |
+| **1. Layout & Gesture Core** | `dockspace` | `#![forbid(unsafe_code)]`; `thiserror` (+ optional `serde`/`serde_json`); `wasm32`-ready | Always required. Owns the spatial tree, sizing solver, drop targeting, edge docks, floating frames, zoom, close plans, motion, persistence, and multiview protocol. |
+| **2. Chrome Geometry & Surface Hit Arbitration** | `+ dockspace_chrome` | `#![forbid(unsafe_code)]`; depends only on `dockspace` (+ optional `serde`); `wasm32`-ready | Add whenever your toolkit does not ship a dock-aware tab strip, overflow menu, floating header band, or 6-layer front-to-back surface hit arbiter — **or** when wrapping a native tab bar widget via `NativeTabStrip::from_slots`. Also supplies hit-target expansion, concentric radius math, WCAG ink contrast, and `DockLabels`. |
+| **3. Host Coordination State Machines** | `+ dockspace_host` | `#![forbid(unsafe_code)]`; `default = []` depends only on `dockspace` (no default features); optional `chrome` & `serde`; **zero** GUI, OS, async, clock, or `serde_json` deps; `wasm32`-ready | Recommended for every production host. Eliminates ~1,000–1,500 lines of error-prone host glue: session/reset reconciliation, primary shutdown close cascades, deferred drop guards, chrome pointer/popup state machines, gesture phase arbitration, drag pill descriptors, hover reveal timers, placement sync, and exclusive live-preview leases. |
+| **4. Live OS Multiview Bridge** | `+ dockspace_os` | Isolated FFI leaf (`Win32`, `AppKit`, optional `X11`); graceful fallback on Wayland/WASM | Add only if you want **live desktop drag tear-off** (cross-window hit-testing, passthrough ghost preview windows, global cursor & per-monitor DPI probing). Single-window docking, contained floating frames, and programmatic OS pop-outs do **not** require `dockspace_os`. |
+
+> **Recommended default for a new desktop toolkit**: start with `dockspace` + `dockspace_chrome` + `dockspace_host` (`features = ["chrome"]`), then add `dockspace_os` when you are ready for live OS tear-off.
+
+---
+
+## 2. Four-Layer Ownership Boundaries (Preventing Split-Brain)
+
+Every persistent piece of state has **one** authoritative owner. Duplicating authority across layers is the #1 source of stale targets, stuck gestures, and ghost windows.
+
+| Layer | Authoritative State | Never Owns |
+| --- | --- | --- |
+| **`dockspace`** | `WorkspaceTree`, node/item membership, `WorkspaceRevision` (`version`, `geometry`, `z_order`, `durable`), active internal drag/resize state, dwell timers, `ClosePlan`/`CloseToken` ledger, analytic motion springs, durable `ViewportPlacement`s | Native window handles, toolkit focus handles, text measurement, popup open/close state, scroll offsets, system clock (`Instant::now`) |
+| **`dockspace_chrome`** | Per-`NodeId` horizontal scroll offsets (`ChromeSurfaceState`), presented `SolvedTabStrip` / `NativeTabStrip` snapshots, open `OverflowPopup` & `PopupNavigation`, per-frame registered header/edge action rects, front-to-back `SurfaceHit` arbitration | Pointer button capture, slop/double-click history, keyboard shortcut routing, core mutations |
+| **`dockspace_host`** | `HostSession` / `CoreBinding` installation boundary (`SessionState`), primary shutdown `SurfaceCloseBatch` orchestration (`CloseCoordinator`), `GestureCoordinator`, `PendingDropGuard`, `ChromeInputStateMachine` / `PressTracker`, `HoverRevealTimer`, `PlacementSync`, `PreviewMount` | OS window registries, GPU entities/widgets, system clocks, async executors, JSON serialization |
+| **Host Adapter (You)** | Native window/viewport table (`SurfaceInstance` -> handle), panel widgets/entities, `LayoutMetrics` & text shaping, OS event & keyboard/IME/modal routing, monotonic clock (`Duration` from one origin), `DockEffect` execution, skinning/painting | Re-implementing close rules, drop validation, hit-layer ordering, or placement retry math |
+
+---
+
+## 3. Zero-Allocation Frame Loop Blueprint
+
+Dockspace `v0.11.0` supports **zero heap allocations per steady-state frame** across layout solving, active drag/resize previews, animated frames, and event/effect draining (verified in CI by `crates/dockspace/tests/allocations`).
+
+### 3.1 Per-Surface Reusable Buffers
+
+Store reusable scratch buffers alongside each mounted surface instead of allocating fresh `SurfaceLayout` / `Vec` values each frame:
+
+```rust,ignore
+use dockspace::{
+    DockEffect, DockEvent, Dockspace, LayoutDirection, LayoutMetrics, LogicalRect,
+    SolveBuffers, SurfaceId, SurfaceLayout,
+};
+use dockspace_chrome::{ChromeSurfaceState, SurfaceHitOptions};
+use dockspace_host::{
+    chrome_input::{ChromeInputConfig, ChromeInputStateMachine, ChromeIntent},
+    session::SessionState,
+    timing::{FrameDemand, HoverRevealTimer},
+};
+
+struct SurfaceRuntime {
+    surface: SurfaceId,
+    solve_buffers: SolveBuffers,
+    layout: SurfaceLayout,
+    chrome: ChromeSurfaceState,
+    input: ChromeInputStateMachine,
+    hover_reveal: HoverRevealTimer<HoverTarget>,
+    events_scratch: Vec<DockEvent>,
+    effects_scratch: Vec<DockEffect>,
+}
+```
+
+### 3.2 Solving, Sizing Access, and Motion
+
+1. **Use `solve_into` / `solve_frame_into` / `solve_frame_animated_into`** so `SurfaceLayout` vectors retain their capacity across frames:
+   ```rust,ignore
+   // Static solve (or animated solve when feature = "motion" is enabled):
+   #[cfg(feature = "motion")]
+   {
+       let motion = dockspace::MotionFrame::new(now, os_reduce_motion);
+       core.solve_frame_animated_into(
+           surface,
+           bounds,
+           direction,
+           metrics,
+           motion,
+           &mut rt.solve_buffers,
+           &mut rt.layout,
+       )?;
+   }
+   #[cfg(not(feature = "motion"))]
+   {
+       core.solve_frame_into(
+           surface,
+           bounds,
+           direction,
+           metrics,
+           &mut rt.solve_buffers,
+           &mut rt.layout,
+       )?;
+   }
+   ```
+   - `solve_frame_into` / `solve_frame_animated_into` automatically caches `LayoutMetrics::pane_sizing` and `chrome_insets` across the outermost solve frame, eliminating redundant host queries and `RefCell` side-channel eavesdropping.
+   - Read the already-solved constraints directly from each `SolvedPane`:
+     - `pane.sizing: PaneSizing` — exact `min`/`max`/`preferred`/`fixed` values used during this solve.
+     - `pane.overflowed: bool` — whether this pane had to clip/compress below its minimum.
+   - Check effective motion anywhere in your chrome using the single canonical rule:
+     - `core.effective_motion_enabled(os_reduce_motion)` (or `MotionSettings::effective_preference(os_reduce_motion)`). Never hand-roll separate `reduce_motion` branches across chrome animations, menus, and hover transitions.
+
+2. **Use core-minted `StaticDragFrame<'_>` during live drags**:
+   - When computing drag target geometry or feeding desktop drag updates, obtain a `StaticDragFrame` from `Dockspace::static_drag_frame(...)` rather than calling `solve()` manually with ad-hoc headers. This guarantees drag preview targeting and drop commit agree on floating title heights and bounds.
+
+3. **Drain events/effects and query items with zero allocations**:
+   - Prefer `core.drain_events_into(&mut events_scratch)` and `core.drain_effects_into(&mut effects_scratch)` over allocating fresh `Vec`s.
+   - Prefer `core.all_items_iter()`, `core.surfaces_iter()`, `core.has_tabs(node)`, `core.visit_scope_items(...)`, `core.visit_matching_tabs(...)`, `core.visit_drag_source_items(...)`, `core.can_close_tab(tabs, key)`, and `core.drag_title_source(source)` (`TitleSource<'_>`).
+
+4. **Track fine-grained revisions with `Dockspace::revision()`**:
+   - `revision.geometry`: layout/topology/selection/zoom/bounds changed — re-solve and re-measure strips. Pure `bring_floating_to_front` (`DockEvent::FloatingRaised`) does **not** bump `geometry`, so clicking a button on a background floating window works on the first click without geometry-staleness rejection.
+   - `revision.z_order`: floating stacking order changed — repaint layers in new order.
+   - `revision.durable`: persistent layout or `ViewportPlacement` changed — schedule autosave (ignores transient `zoom`/`unzoom`).
+
+5. **Separate animation frames from dwell timers (`FrameDemand`)**:
+   - Combine layout animation demand, core hover-tab dwell deadlines, strip auto-scroll wakes, and handle hover reveal deadlines into one `FrameDemand`:
+     ```rust,ignore
+     let mut demand = FrameDemand::from_frame(core, &rt.layout);
+     demand = demand.merge(rt.hover_reveal.into_frame_demand(now));
+     if let Some(step) = auto_scroll_step {
+         demand = demand.merge(FrameDemand::scroll(now, step));
+     }
+     ```
+   - Notice that `demand.animate` and `demand.next_deadline` are independent: **dwell timers and auto-scroll wakes MUST still run even when motion is disabled or `os_reduce_motion == true`**.
+   - Guard scheduled timer callbacks with `FrameTimer::due(current_stamp, current_demand, now)` so replaced windows or cancelled deadlines silently drop.
+
+---
+
+## 4. Chrome Geometry, Surface Hit Arbitration & Input
+
+### 4.1 Path A: Custom Tab Strips (`MeasuredTabStrip` + `ChromeSurfaceState`)
+
+If your toolkit renders tab bars directly (like `gpui_dockspace`, `egui_dockspace`, `ratatui-demo`, or a custom WGPU UI):
+
+1. **Sanitize action slots at the boundary**: construct `HeaderActionSlot` via `HeaderActionSlot::try_new(id, width, priority)` (or `.normalized()`), and normalize `TabStripConfig` / `TabMeasurement` / `PopupMenuConfig` if fed by user themes — NaN or `<= 0.0` widths are clamped deterministically so `PartialEq` retained caches never poison.
+2. **Measure once, reproject cheaply**:
+   - Call `TabStripRequest::measure(...) -> MeasuredTabStrip` only when tab membership, selection, labels, or closeability (`core.can_close_tab(node, key)`) change.
+   - On scroll, resize, or `LayoutDirection` flip, call `measured.reproject_into(header, scroll_offset, direction, &mut strip)` with zero text re-shaping.
+3. **Register per-frame chrome into `ChromeSurfaceState`**:
+   - At the start of each frame, clear transient per-frame action hit rects (`chrome.clear_frame_actions()`), install or reproject each visible tab strip (automatically binding `(surface, node)` for clipped drop queries), register floating/edge header actions (`SolvedHeader::action_hit_bounds(min_extent)`), and prune dead strips using `chrome.retain_tabs(|node| core.has_tabs(node))` (preserving scroll offsets of temporarily hidden or zoomed-out containers!).
+   - Call `chrome.retain_presented_strips(&rt.layout)` if your toolkit needs presented-only visibility tracking without losing scroll cache.
+4. **Hit-test in canonical 6-layer front-to-back order**:
+   - `ChromeSurfaceState::hit_test(&rt.layout, point, options)` enforces the exact desktop arbitration order:
+     1. Modal block (`options.modal_blocked`)
+     2. Open overflow popup (row close -> row body -> border -> `PopupDismissOutside`)
+     3. Contained floating frames (front-to-back: 8-way resize -> header actions -> title -> internal splitters/junctions -> tab strips -> panes -> background; non-frontmost hits also report `hit.raise_floating = Some(id)` so the host raises and dispatches the original hit in a single click)
+     4. Island `EdgeDock` drawers (action buttons > resize edge > internal content > collapsed strip)
+     5. Docked `EdgeDock` drawers (action buttons > resize edge > internal content > collapsed strip; cross-boundary resize handles respect island occlusion)
+     6. Main tree (4-way junctions -> splitters -> tab strips -> panes -> empty area)
+5. **Drive pointer & popup input with `ChromeInputStateMachine`**:
+   - Feed normalized `ChromeEvent::{Down, Up, Move, Hover, Popup, Adjust, Cancel}` into `input.handle(stamp, &mut chrome, &layout, options, event, &mut intents)`.
+   - Reuse the `intents` scratch `Vec` and process emitted `ChromeIntent`s in append order before mutating `layout` (junction intents borrow `&'a JunctionId` directly from `layout` with zero arm cloning).
+   - Notice built-in UX safeguards you get for free:
+     - Double-click is restricted to `TabBody`, `Splitter`, and `Junction` (never fires accidentally on close buttons or action icons).
+     - Clicking a tab whose selection scrolls its close button under the cursor for a stationary second click preserves `TabBody` identity instead of closing the tab!
+     - `ChromeIntent::Hover(sample, TabDropHit)` uses clipped drop slots (`drop_slot_at_clipped`) so partially clipped tabs and toolbar suffixes never steal drop targets.
+
+### 4.2 Path B: Native Tab Bar Widgets (`NativeTabStrip` + `PressTracker`)
+
+If your toolkit provides its own native tab-bar widget (like `gpui-component`'s `TabBar` in `gpui_kit_dockspace`):
+
+1. Measure each mounted visible tab's actual bounds during layout/prepaint and build `NativeTabStrip::from_slots(NativeTabStripInput { member_count, visible_slots, ... })` — always pass the **full** `member_count` (including hidden/unmounted members) and each mounted slot's original `ordinal` so drop gap indices match `dockspace::resolve_tab_gap_index` even with hidden or off-screen tabs.
+2. When dragging near a scrollable strip edge, step `AutoScrollConfig`. Whenever `AutoScrollStep::needs_slot_resample` is `true`, set `DropFrame::needs_slot_resample = true` and wait for the widget to paint and re-report fresh slot rects before resolving any drop.
+3. Use `dockspace_host::press::PressTracker` directly for click/double-click/middle-click/drag-slop capture on native controls, synced via `PressContext { stamp, popup }`.
+
+### 4.3 Visual Craft & Accessibility Primitives (`dockspace_chrome`)
+
+Share tactile polish math instead of re-deriving it per adapter:
+- **Disjoint hit-target expansion**: `expand_hit_bounds_in_band_into(visuals, min_extent, band, &mut out)` expands small icons (e.g. 14–16pt glyphs) up to comfortable 24–28pt click targets while splitting gaps at exact midpoints so adjacent buttons never overlap or steal clicks. Also exposed as `SolvedHeader::action_hit_bounds(min_extent)` and `SolvedTabItem::close_hit_bounds(min_extent, clip)`.
+- **Concentric corner radii**: `concentric_inner_radius(outer_radius, inset, bounds)` computes mathematically nested inner radii (`max(0, outer - inset)`, clamped to half the minor dimension) for floating headers, tab strips, and drop previews.
+- **Dynamic ink contrast**: `prefer_dark_ink_on_srgb(r, g, b)` (WCAG relative luminance) and `composite_srgb_over(fg_rgba, bg_rgb)` guarantee legible text/icons on arbitrary user-supplied accent colors (e.g. light-mode yellow/cyan accents).
+- **Localizable default chrome copy**: `DockLabels` (with optional `serde`) provides consistent English defaults for all 24 standard actions, drag hints, and empty/missing placeholders.
+
+---
+
+## 5. Session Boundaries, Close Cascades & Deferred Drops
+
+### 5.1 Session Boundaries & Atomic Workspace Transitions (`SessionState`)
+
+A `Dockspace` controller can be replaced, reset, or reloaded while async close dialogs, context menus, or OS window opens are in flight.
+
+1. Check `session.is_current(&core)` at every host entry point (`O(1)` comparison of `(instance_id(), reset_generation())`).
+2. For `load_document`, `reset_layout`, or any atomic workspace transition, wrap the mutation in `SessionState::run_workspace_transition(&mut core, &mut close, &slots, delivered_pop_outs, |core| { ... })`:
+   - Stages the mutation inside `Dockspace::try_transaction_with_error` — on error, core state, pending close approvals, and `HostSession` are completely untouched.
+   - On success, cancels outgoing primary close batches and active gestures, advances `HostSession`, and returns a `ReconcilePlan` (`retire`, `rebind`, `open`).
+3. Apply `ReconcilePlan` strictly in order:
+   1. **Retire** all `plan.retire` slots (`Ghost`, `Vanished`, `InFlight`, `Duplicate`, `Shutdown`) by their old `(SurfaceInstance, handle)` **before** reusing any `SurfaceId`.
+   2. **Rebind** `plan.rebind` ready pop-out windows with the new `SessionStamp`.
+   3. **Open** `plan.open` surfaces in core order (skipping opens if `close.retiring_children()` is true).
+   - For hosts exposing a custom `DockEffect` queue, populate `DeliveredWindow` slots and call `plan.rebuild_effects(&mut core, &mut queue)` — it automatically emits minimal `CloseSurface` / `OpenSurface` / `UpdateSurfaceTitle` / `UpdateSurfacePlacement` diffs and preserves live `FocusItem` / `ActivateSurface` effects via `retain_focus_effects`.
+4. Stamp every deferred callback (timers, async dialogs, window opens, menus) with `SessionStamp { session, instance }` and verify `stamp.matches(current_stamp, &handle, &current_handle)` before mutating anything.
+
+### 5.2 Close Authority & Primary Shutdown (`CloseCoordinator`)
+
+Configure one `CloseCoordinator::new(PopOutCloseBehavior, CloseConflictPolicy, ExplicitMainRootClosePolicy)` per workspace:
+
+- **Interactive tab/pane closes**: call `close.request(&mut core, scope, CloseAuthority::Interactive, host_allowed)`. Deliver confirmation dialogs **only** when `result.pending_origin == Some(PendingOrigin::Created)` — never prompt twice for an already-pending plan!
+- **Batch menu actions ("Close Others" / "Close to Right" / "Close All")**:
+  - Enable menu items without allocating via `TabCloseCandidates::any(&core, tabs, selection, direction)` (or `DockAction::CloseTabs(tabs, selection).eligible(&core, Some(&layout))`).
+  - Before executing, snapshot keys once with `TabCloseCandidates::capture(...)`, then recheck live host panel permissions before each request.
+- **Primary window shutdown**:
+  - Preflight every surface returned by `close.primary_surfaces(&core)` against live panel close policies, capture real child + provisional window handles into `CloseContext`, and call `close.primary(&mut core, ctx)`.
+  - Act on `PrimaryCommand` **after releasing the `Dockspace` borrow**:
+    - `PrimaryCommand::CancelAndWake(new_plans)`: veto the OS window close, schedule a wakeup, and prompt only `new_plans`.
+    - `PrimaryCommand::Accept(children)`: allow the OS close and close the captured `children` handles.
+    - `PrimaryCommand::Resume(children)`: close `children` and re-trigger a platform close request on the primary window (checked immediately before removal via `SessionStamp::may_remove_primary`).
+- **Deferred confirmations**:
+  - Always route confirmations through `close.route_or_veto(&mut core, token, origin_instance, &ready_slots)` so an item docked back from a closed pop-out redirects its dialog to the primary window — and an undeliverable prompt auto-vetoes instead of hanging shutdown forever.
+  - Resolve single tokens with `close.resolve(...)` (handles primary batch atomicity) and ordinary multi-item plans with `close.resolve_batch(...)`.
+  - Release the `Dockspace` borrow **before** calling user close hooks so synchronous `resolve_close` callbacks never panic on re-entrant borrows.
+
+### 5.3 Gesture Arbitration, Drag Pills & Deferred Drop Verification
+
+1. **Single pointer-gesture owner (`GestureCoordinator`)**:
+   - Coordinates internal drags, resizes, and external data drags (`begin_external_drag` / `end_external_drag` / `cancel_all`).
+   - While `gesture.has_active_gesture(&core)` is `true`, **block scroll and pinch events** from reaching underlying pane canvases.
+   - Cancel gestures cleanly on `Escape` (ahead of focused text editors), window blur/deactivation, non-primary button release, and lost pointer capture (`pressed_button != Left`).
+2. **Drag pill feedback (`resolve_drag_pill`)**:
+   - Pass `&core`, `&status`, `source`, `modifiers`, `docking_with_shift`, and `supports_tear_off` to `dockspace_host::drag::resolve_drag_pill(...)`.
+   - Returns `DragPillDescriptor { title: Option<TitleSource>, item_count, hint: Option<DragHintKind>, rejected }`, guaranteeing consistent modifier hints (`HoldShiftToFloat`, `HoldShiftToDock`, `ReleaseToFloat`, `ReleaseToPopOut`, `AltToRedock`, `DropRejected`) and preserving hints across `DragHoverState` transitions.
+   - For external data drags over tab strips, call `resolve_external_tab_slot(measured, fallback, header_hit_blocked)` so blocked header chrome always vetoes fallback slots.
+3. **Measurement-based deferred drop validation (`PendingDropGuard`)**:
+   - Whenever a release crosses a frame boundary or another viewport (e.g. async drag-drop callbacks or immediate-mode cross-viewport passes), capture `PendingDropGuard::external(...)` or `PendingDropGuard::internal(...)` against a `DropFrame`.
+   - In the destination's presented frame, re-hit-test and call `guard.verify_external(...)` or `guard.verify_internal(...)` **after** modal arbitration.
+   - If verification fails, only cancel the core drag when `guard.matches_drag(&core)` is `true` — a stale release must never cancel a newly started drag from the same tab!
+   - `TabGapIdentity` automatically rejects drops when the neighboring tabs around the same ordinal shifted between press and delivery, while permitting unrelated edits on other pop-out windows.
+
+---
+
+## 6. Multi-Window & Live OS Tear-Off (`dockspace_os` + `dockspace_host::windows`)
+
+### 6.1 Placement Sync (`PlacementSync`)
+
+Keep one `PlacementSync` per persistent window:
+- Queue desired changes (`OpenSurface`, `UpdateSurfacePlacement`, `MoveSurface`, or transient minimize) via `sync.request(placement, minimized)`.
+- Each frame while `let Some(write) = sync.pending()`, apply the OS window move/state (clamped via `ViewportPlacement::resolve_for_monitors` so disconnected monitors never strand windows off-screen), then call `sync.acknowledge(write, succeeded)`. Failed writes automatically retry next frame.
+- When observing native window move/resize events, pass them through `sync.observe(sample, is_minimized)`:
+  - Ignores observations while an application write is in flight (prevents feedback ping-pong).
+  - Never persists iconic/minimized coordinates (e.g. Win32 `-32000, -32000`).
+  - Preserves last normal bounds while `ViewportWindowState::Maximized`.
+  - Returns `Some(durable_placement)` only when `core.record_viewport_placement(...)` actually needs updating.
+
+### 6.2 Exclusive Live Preview Leasing (`PreviewMount`)
+
+If your toolkit cannot mount the same live view/entity in two windows simultaneously (true of GPUI and most retained trees):
+1. Acquire a lease with `preview.acquire(&core, source, custom_policy)`.
+2. While `preview.omit_source() == Some(item)`, render a placeholder ("Dragging panel out") in the source pane instead of the live panel, then call `preview.source_unmounted(item)` once the source frame confirms unmount.
+3. Mount the live panel inside the provisional ghost window **only** when `preview.live_item() == Some(item)`.
+4. On tear-off completion or cancel, unmount the preview window first, then call `preview.release()` before returning the panel to its source.
+
+### 6.3 Desktop Probing & Provisional Ghost Updates (`dockspace_os`)
+
+- **Never cache `RawWindowHandle` across frames**: always borrow `WindowHandle<'_>` from the live window owner on demand.
+- **Monitor probing (`MonitorCache`)**: caches monitor work areas for 250ms TTL during drags without holding locks across OS calls, uses monotonic refresh sequences to prevent stale overwrites, and **never caches empty off-thread results** (critical on macOS `AppKit`, where off-main-thread calls fail closed).
+- **Desktop sampling (`DesktopSampler`)**: separates OS window identity probing from geometry probing, falls back safely when viewports are empty, and applies `DesktopDragInput::normalize_surface_local` exactly once.
+- **Provisional ghost window updates (`apply_provisional_delta`)**: applies `passthrough` and `placement` **before** the first `visible = true` show, retries partial failures cleanly, and tracks `dockspace_os::x11_connection_generation()` so X11 reconnects automatically re-apply `XShape` input regions instead of silently losing click-through.
+
+---
+
+## 7. The 14 Mandatory Cross-Adapter Invariants
+
+Every production adapter should prove these 14 invariants with real toolkit event dispatch (see [`docs/ADAPTER_TESTING.md`](ADAPTER_TESTING.md) for the four-layer test pyramid):
+
+1. **Zero-frame resize lag**: solve `SurfaceLayout` against the exact current-frame viewport bounds during layout/prepaint, never one frame behind.
+2. **Strict clip & occlusion fidelity**: paint back-to-front (`main` -> docked `edge_docks` -> island `edge_docks` -> `contained` floats -> `overlay`), hit-test front-to-back, clip panes/floats to their solved rects, and let modals block all dockspace hits and shortcuts.
+3. **Background floating first-click**: clicking a tab, button, or control inside a non-frontmost contained floating frame raises it **and** dispatches the control in one click (no swallowed first click).
+4. **No trapped bare panes**: dragging or splitting any tabbed or floating item never degrades it into an un-tabbed bare pane outside a floating frame (unless the caller explicitly used low-level bare-pane APIs).
+5. **Gesture guardrails**: active drags and resizes block underlying pane `Scroll`/`Pinch` events and cancel cleanly on `Escape` (ahead of focused inputs), window blur, non-primary button release, and lost capture.
+6. **Slop & double-click discipline**: drag only begins after crossing `SlopMetric`; moving past slop cancels pending clicks even if the pointer returns; double-click only triggers on `TabBody`, `Splitter`, and `Junction`; selection scroll never turns a stationary double-click into an accidental tab close.
+7. **Clipped tab & suffix safety**: partially clipped close buttons (`!slot.is_center_visible_in(clip)`) are never clickable; toolbar suffixes and blocked chrome never accept tab-gap drops; post-scroll native strips wait for fresh slot measurements (`needs_slot_resample`).
+8. **Session & re-entrancy isolation**: `load_document`, `reset_layout`, and `replace_dockspace` advance `HostSession`, retire provisional ghosts and in-flight opens before reusing `SurfaceId`s, and run `on_close_plan` / `on_external_drop` callbacks outside `Dockspace` borrows.
+9. **Atomic close & recovery**: primary shutdown honors `PopOutCloseBehavior`, cancels/retries cleanly on veto or pending confirmation, redirects dialogs after dock-back, and recovers panels back to the primary surface on OS window creation failure or unexpected forced window destruction (unless `ShutdownMode::Accepted`).
+10. **Placement safety**: off-screen saved `ViewportPlacement`s clamp into active monitor work areas, minimized windows never persist iconic coordinates, and `Maximized` windows retain their last normal bounds.
+11. **Exclusive preview integrity**: a live panel entity is never mounted in both its source pane and a provisional ghost window simultaneously.
+12. **Motion & dwell independence**: `os_reduce_motion` disables animations everywhere via `effective_motion_enabled`, yet hover-tab dwell timers, auto-scroll wakes, and `HoverRevealTimer` continue operating deterministically; animations settle in bounded frames (zero infinite repaint loops).
+13. **RTL & fractional-DPI fidelity**: `LayoutDirection::Rtl` mirrors tab strips, edge strips, popups, headers, and floating/provisional previews; hit targets and radii remain finite, non-overlapping, and legible at 125%/150%/200% DPI and narrow widths.
+14. **Zero-allocation hot path**: warmed frame solves, active drag/resize updates, animated frames, close preflight (`can_close_item` / `can_close_scope` / `can_close_tab`), and `ChromeInputStateMachine` dispatch allocate zero heap bytes.
+
+---
+
+## 8. Intentional Boundaries & Host-Perspective Notes
+
+Keep these deliberate architectural contracts in mind when designing your adapter:
+
+- **Animated reflow disables divider grabbing (ADR-0005)**: while an animated layout reflow is actively interpolating, `SolvedSplitter::operable` and `SolvedJunction::operable` are `false` by contract. Always honor `operable` before starting a resize or accepting keyboard `SplitterAdjustment`s.
+- **Toolkit-owned accessibility, IME, and text shaping**: `dockspace` and `dockspace_host` intentionally avoid coupling to OS accessibility trees, IME composition state, or font rasterizers. Route keyboard shortcuts to `FocusNavigator` / `ChromeInputStateMachine` only after checking that no text input, IME composition, or modal dialog owns keyboard focus.
+- **No hidden clocks in `dockspace_host`**: all timestamps are caller-supplied monotonic `Duration` values from a single origin. This keeps `dockspace_host` 100% deterministic under headless unit tests, simulation fuzzers, and `wasm32`.
+- **Graceful Wayland & WASM degradation**: when `dockspace_os::capabilities().supports_live_tear_off()` returns `false`, keep local docking, contained floating frames, and programmatic OS pop-outs fully functional; only cross-desktop live ghost tear-off degrades to contained floating.
+- **Reference implementations**:
+  - Custom GPU chrome + native multiview: [`crates/gpui_dockspace`](../crates/gpui_dockspace)
+  - Native widget tab bar (`NativeTabStrip`) + dual backend: [`crates/gpui_kit_dockspace`](../crates/gpui_kit_dockspace)
+  - Immediate-mode + `wasm32` + `show_viewport_immediate`: [`crates/egui_dockspace`](../crates/egui_dockspace)
+  - Minimal `#![forbid(unsafe_code)]` terminal host (`dockspace` + `dockspace_chrome` + `dockspace_host`): [`integration/ratatui-demo`](../integration/ratatui-demo)

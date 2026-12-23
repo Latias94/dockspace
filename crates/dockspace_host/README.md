@@ -1,8 +1,23 @@
 # `dockspace_host`
 
-Toolkit-independent coordination for hosts that drive a `dockspace::Dockspace`. The adapter owns windows, rendering, keyboard routing, panel permissions and scheduling. The controller owns the layout and close approvals.
+Toolkit-independent coordination for hosts that drive a `dockspace::Dockspace` (`#![forbid(unsafe_code)]`, Rust `1.88+`, Edition 2024). The adapter owns windows, rendering, keyboard routing, panel permissions and scheduling. The controller owns the layout and close approvals.
+
+```toml
+[dependencies]
+dockspace_host = { version = "0.11", features = ["chrome"] }
+```
 
 The default build depends only on `dockspace` with its default features disabled. Enable `chrome` to dispatch input over `dockspace_chrome` geometry. Enable `serde` to serialize input preferences and pop-out close behavior. This also forwards serialization to chrome when present.
+
+## Modules
+
+- `session`: `SessionState`, `HostSession`, `SurfaceInstance`, `SessionStamp`, `CoreBinding`, `ReconcilePlan`, `DeliveredWindow`, and atomic `SessionState::run_workspace_transition`.
+- `close`: `CloseCoordinator`, `PopOutCloseBehavior`, `CloseConflictPolicy`, `ExplicitMainRootClosePolicy`, `PrimaryCommand`, `CloseContext`, `route_or_veto`, and `resolve_batch`.
+- `drop_guard`: measurement-based `PendingDropGuard`, `DropFrame`, and `DragOrigin`.
+- `actions` & `focus`: `DockAction`, `TabCloseCandidates`, `FocusNavigator`, `FocusCommand`, and `FocusIntent`.
+- `press` & `chrome_input` (`feature = "chrome"`): `PressTracker`, `PressPolicy`, `ChromeInputStateMachine`, `ChromeEvent`, and `ChromeIntent`.
+- `gesture` & `drag`: `GestureCoordinator`, `GesturePhase`, `DragPillDescriptor`, `resolve_drag_pill`, and `resolve_external_tab_slot`.
+- `timing` & `windows`: `FrameDemand`, `FrameTimer`, `HoverRevealTimer`, `PlacementSync`, `PreviewMount`, `prune_node_map`, and `prune_surface_map`.
 
 ## Scheduling a wakeup
 

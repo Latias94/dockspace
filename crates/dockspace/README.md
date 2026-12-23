@@ -22,7 +22,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 | **Official standalone `gpui 0.3`** | [`gpui_dockspace`](https://crates.io/crates/gpui_dockspace) |
 | **GPUI + `gpui-kit 1.0`** (`gpui-pre` or `gpui-fast`) | [`gpui_kit_dockspace`](https://crates.io/crates/gpui_kit_dockspace) |
 | **`egui` / `eframe`** | [`egui_dockspace`](https://crates.io/crates/egui_dockspace) |
-| **Custom renderer, WGPU, or terminal (`ratatui`)** | `dockspace` (+ optional [`dockspace_chrome`](https://crates.io/crates/dockspace_chrome) & [`dockspace_os`](https://crates.io/crates/dockspace_os)) |
+| **Custom renderer, WGPU, or terminal (`ratatui`)** | `dockspace` (+ optional [`dockspace_chrome`](https://crates.io/crates/dockspace_chrome), [`dockspace_host`](https://crates.io/crates/dockspace_host) & [`dockspace_os`](https://crates.io/crates/dockspace_os)) |
 
 ## Why `dockspace`?
 
@@ -49,7 +49,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 ```toml
 [dependencies]
-dockspace = { version = "0.10", features = ["motion", "multiview", "serde"] }
+dockspace = { version = "0.11", features = ["motion", "multiview", "serde"] }
 ```
 
 ```rust
@@ -78,7 +78,8 @@ assert_eq!(solved.main.expect("main tree").panes.len(), 2);
 - [`gpui_dockspace`](../gpui_dockspace): official pure `gpui 0.3` adapter with built-in dark/light skin and native multiview.
 - [`gpui_kit_dockspace`](../gpui_kit_dockspace): GPUI + `gpui-kit 1.0` adapter (`gpui-pre` over official `gpui 0.3` & `gpui-fast`).
 - [`egui_dockspace`](../egui_dockspace): official `egui 0.38` / `eframe 0.38` adapter (`wasm32`-ready + optional live OS tear-off).
-- [`dockspace_chrome`](../dockspace_chrome): opt-in pure-math horizontal tab-strip and overflow popup solver.
+- [`dockspace_chrome`](../dockspace_chrome): opt-in pure-math horizontal tab-strip, 6-layer surface hit arbitration, visual craft, and overflow popup solver.
+- [`dockspace_host`](../dockspace_host): toolkit-independent session, close-cascade, deferred-drop, chrome-input, gesture, and window-lifecycle coordinator.
 - [`dockspace_os`](../dockspace_os): thin lifetime-bound `raw-window-handle` OS bridge for live desktop tear-off.
 - [`integration/ratatui-demo`](../../integration/ratatui-demo): standalone terminal workbench proof.
 
