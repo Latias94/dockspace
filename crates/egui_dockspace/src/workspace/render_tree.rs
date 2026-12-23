@@ -16,6 +16,7 @@ use dockspace::{
     SplitterAdjustment, SurfaceId, SurfaceLayout,
 };
 use dockspace_chrome::{HeaderActionId, SolvedEdgeStrip};
+use dockspace_host::timing::{DEFAULT_HOVER_REVEAL_DELAY, HoverRevealTimer};
 use egui::{
     Align2, Context, CornerRadius, CursorIcon, FontId, Id, Layout, PointerButton, Rect, Role,
     Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -23,13 +24,19 @@ use egui::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-const DIVIDER_HOVER_DELAY: Duration = Duration::from_millis(130);
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub(super) struct DividerHover {
-    id: Id,
-    start: Duration,
+    timer: HoverRevealTimer<Id>,
     pub(super) pass: u64,
+}
+
+impl Default for DividerHover {
+    fn default() -> Self {
+        Self {
+            timer: HoverRevealTimer::new(DEFAULT_HOVER_REVEAL_DELAY),
+            pass: 0,
+        }
+    }
 }
 
 impl EguiDockWorkspace {
@@ -913,26 +920,13 @@ impl EguiDockWorkspace {
         ctx.set_cursor_icon(cursor);
         let now = Duration::from_secs_f64(ctx.input(|input| input.time.max(0.0)));
         let pass = ctx.cumulative_pass_nr();
-        let hover = self.divider_hovers.entry(surface).or_insert(DividerHover {
-            id,
-            start: now,
-            pass,
-        });
-        if hover.id != id {
-            *hover = DividerHover {
-                id,
-                start: now,
-                pass,
-            };
-        }
+        let hover = self.divider_hovers.entry(surface).or_default();
         hover.pass = pass;
-        let elapsed = now.saturating_sub(hover.start);
-        if elapsed < DIVIDER_HOVER_DELAY {
-            ctx.request_repaint_after(DIVIDER_HOVER_DELAY.saturating_sub(elapsed));
-            None
-        } else {
-            Some(false)
+        let update = hover.timer.update(Some(id), now);
+        if let Some(deadline) = update.next_deadline {
+            ctx.request_repaint_after(deadline.saturating_sub(now));
         }
+        update.revealed.map(|_| false)
     }
 }
 

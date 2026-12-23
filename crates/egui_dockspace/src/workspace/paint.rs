@@ -5,10 +5,12 @@ use super::focus::allows_workspace_interaction;
 use super::gestures::{Gesture, pointer_press};
 use crate::style::EguiDockStyle;
 use dockspace::{
-    Axis, DockSide, DragHoverState, DropGuideButton, GuideClusterScope, LayoutDirection,
-    LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner, SurfaceLayout,
+    Axis, DockSide, DragHoverState, DragModifiers, DragStatus, DragTarget, DropGuideButton,
+    GuideClusterScope, LayoutDirection, LogicalPoint, LogicalRect, SolvedOverlay, SurfaceHitOwner,
+    SurfaceLayout,
 };
 use dockspace_chrome::{ContentSlotSpec, SolvedEdgeStrip, SolvedSlot, solve_content_slots};
+use dockspace_host::drag::{DragHintKind, resolve_drag_pill};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
     Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
@@ -203,19 +205,45 @@ impl EguiDockWorkspace {
         if let Gesture::Drag {
             title,
             surface: source_surface,
-            ..
+            last_status,
         } = &self.gesture
             && let Some(source) = self.dockspace.active_drag_source()
             && let Some(state) = self.dockspace.active_drag_hover_state()
             && (*source_surface == solved.surface || solved.overlay.is_some())
         {
             let ctx = ui.ctx();
-            let cursor = match state {
-                DragHoverState::OwnChrome => CursorIcon::Default,
-                DragHoverState::PolicyRejected | DragHoverState::ForeignWindow => {
-                    CursorIcon::NoDrop
-                }
-                DragHoverState::OutsideWorkspace | DragHoverState::Target => CursorIcon::Grabbing,
+            let modifiers = ctx.input(|input| {
+                DragModifiers::from_keys(
+                    input.modifiers.shift,
+                    input.modifiers.alt,
+                    self.docking_with_shift,
+                )
+            });
+            let status = DragStatus {
+                hover_state: state,
+                target: last_status
+                    .as_ref()
+                    .filter(|_| state == DragHoverState::Target)
+                    .and_then(|s| s.target),
+                next_timer: self.dockspace.next_timer_deadline(),
+            };
+            let supports_tear_off = self.native_tear_off_available
+                || self.desktop_drag_sampler.is_some()
+                || self.provisional.as_ref().is_some_and(|p| p.visible);
+            let descriptor = resolve_drag_pill(
+                &self.dockspace,
+                &status,
+                source,
+                modifiers,
+                self.docking_with_shift,
+                supports_tear_off,
+            );
+            let cursor = if descriptor.rejected {
+                CursorIcon::NoDrop
+            } else if state == DragHoverState::OwnChrome {
+                CursorIcon::Default
+            } else {
+                CursorIcon::Grabbing
             };
             ctx.set_cursor_icon(cursor);
             let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else {
@@ -231,56 +259,76 @@ impl EguiDockWorkspace {
                     self.widget_id(("overlay", solved.surface)),
                 ))
                 .with_clip_rect(clip);
-            let shift = ui.ctx().input(|input| input.modifiers.shift);
-            let float_mode = self.docking_with_shift != shift;
-            let can_float = self.dockspace.can_float(source).is_ok();
             let dock_hint = if self.docking_with_shift {
                 style.labels.hold_shift_dock.as_str()
             } else {
                 style.labels.release_shift_dock.as_str()
             };
-            if state == DragHoverState::Target {
-                let hint = if self.provisional.as_ref().is_some_and(|p| p.visible) {
-                    style.labels.tear_off.clone()
-                } else if float_mode {
-                    style.labels.floating_hint.replace("{hint}", dock_hint)
-                } else if solved
-                    .overlay
-                    .as_ref()
-                    .is_some_and(|o| o.floating_preview.is_some())
-                {
-                    style.labels.move_to_dock.clone()
-                } else if can_float {
-                    if self.docking_with_shift {
-                        style.labels.release_shift_float.as_str()
-                    } else {
-                        style.labels.shift_float.as_str()
-                    }
-                    .to_owned()
-                } else {
-                    style.labels.docking.clone()
-                };
-                paint_drag_pill(&pill, clip, pointer, &hint, Some(title), false, style);
-            } else {
-                let hint = match state {
-                    DragHoverState::OutsideWorkspace => style.labels.outside_workspace.clone(),
-                    DragHoverState::ForeignWindow => style.labels.foreign_window.clone(),
-                    DragHoverState::PolicyRejected if float_mode && !can_float => {
+            let (hint, pill_title) = match (state, descriptor.hint) {
+                (DragHoverState::OwnChrome, _) => return,
+                (DragHoverState::OutsideWorkspace, _) => {
+                    (style.labels.outside_workspace.clone(), None)
+                }
+                (DragHoverState::ForeignWindow, _) => (style.labels.foreign_window.clone(), None),
+                (DragHoverState::PolicyRejected, _) => {
+                    let hint = if modifiers.suppress_docking
+                        && self.dockspace.can_float(source).is_err()
+                    {
                         style.labels.cannot_float.replace("{hint}", dock_hint)
-                    }
-                    DragHoverState::PolicyRejected => style.labels.drop_rejected.clone(),
-                    _ => return,
-                };
-                paint_drag_pill(
-                    &pill,
-                    clip,
-                    pointer,
-                    &hint,
-                    None,
-                    cursor == CursorIcon::NoDrop,
-                    style,
-                );
-            }
+                    } else {
+                        style.labels.drop_rejected.clone()
+                    };
+                    (hint, None)
+                }
+                (DragHoverState::Target, Some(DragHintKind::DropRejected)) => {
+                    (style.labels.drop_rejected.clone(), None)
+                }
+                (DragHoverState::Target, Some(DragHintKind::ReleaseToPopOut)) => {
+                    (style.labels.tear_off.clone(), Some(title.as_str()))
+                }
+                (DragHoverState::Target, Some(DragHintKind::HoldShiftToDock)) => (
+                    style.labels.floating_hint.replace("{hint}", dock_hint),
+                    Some(title.as_str()),
+                ),
+                (DragHoverState::Target, Some(DragHintKind::AltToRedock)) => {
+                    let hint = if modifiers.suppress_docking {
+                        style.labels.floating_hint.replace("{hint}", dock_hint)
+                    } else {
+                        style.labels.move_to_dock.clone()
+                    };
+                    (hint, Some(title.as_str()))
+                }
+                (DragHoverState::Target, Some(DragHintKind::ReleaseToFloat)) => {
+                    let hint = if modifiers.suppress_docking {
+                        style.labels.floating_hint.replace("{hint}", dock_hint)
+                    } else if matches!(status.target, Some(DragTarget::ContainedFloat { .. }))
+                        || solved
+                            .overlay
+                            .as_ref()
+                            .is_some_and(|o| o.floating_preview.is_some())
+                    {
+                        style.labels.move_to_dock.clone()
+                    } else {
+                        style.labels.release_shift_float.clone()
+                    };
+                    (hint, Some(title.as_str()))
+                }
+                (DragHoverState::Target, Some(DragHintKind::HoldShiftToFloat)) => {
+                    (style.labels.shift_float.clone(), Some(title.as_str()))
+                }
+                (DragHoverState::Target, None) => {
+                    (style.labels.docking.clone(), Some(title.as_str()))
+                }
+            };
+            paint_drag_pill(
+                &pill,
+                clip,
+                pointer,
+                &hint,
+                pill_title,
+                descriptor.rejected,
+                style,
+            );
         }
     }
 }

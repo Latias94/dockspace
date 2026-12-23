@@ -1,6 +1,6 @@
 //! Theme seeds, semantic tokens, sizing and localized labels for dock workspaces.
 
-use dockspace_chrome::TabStripConfig;
+use dockspace_chrome::{TabStripConfig, composite_srgb_over, prefer_dark_ink_on_srgb};
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
 #[cfg(feature = "serde")]
@@ -177,10 +177,11 @@ impl EguiDockPalette {
             Color32::from_rgb(red, green, blue)
         };
         let surface = rgb([24, 27, 34], [250, 251, 253]);
-        let guide = egui::Rgba::from(surface.blend(translucent(accent, GUIDE_ALPHA)));
-        let luminance = 0.2126 * guide.r() + 0.7152 * guide.g() + 0.0722 * guide.b();
+        let [bg_r, bg_g, bg_b, _] = surface.to_srgba_unmultiplied();
+        let [fg_r, fg_g, fg_b, _] = accent.to_srgba_unmultiplied();
+        let [r, g, b] = composite_srgb_over([fg_r, fg_g, fg_b, GUIDE_ALPHA], [bg_r, bg_g, bg_b]);
         // Choose the larger WCAG contrast ratio against the composited guide.
-        let on_accent = if (luminance + 0.05) / 0.05 > 1.05 / (luminance + 0.05) {
+        let on_accent = if prefer_dark_ink_on_srgb(r, g, b) {
             Color32::BLACK
         } else {
             Color32::WHITE

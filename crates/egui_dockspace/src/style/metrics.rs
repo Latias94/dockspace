@@ -178,9 +178,27 @@ impl ResolvedMetrics {
         Self(metrics)
     }
 
-    pub fn radius(radius: CornerRadius, outer: egui::Rect, inset: f32) -> CornerRadius {
-        let limit = (outer.width().min(outer.height()) * 0.5).floor() as u8;
-        let inner = |corner: u8| corner.min(limit).saturating_sub(inset.round() as u8);
+    pub fn radius(radius: CornerRadius, bounds: egui::Rect, inset: f32) -> CornerRadius {
+        let inset = if inset.is_finite() {
+            f64::from(inset.max(0.0))
+        } else {
+            0.0
+        };
+        let Ok(bounds) = dockspace::LogicalRect::new(
+            0.0,
+            0.0,
+            f64::from(bounds.width()).max(0.0),
+            f64::from(bounds.height()).max(0.0),
+        ) else {
+            return CornerRadius::ZERO;
+        };
+        let max_u8 = (0.5 * bounds.width().min(bounds.height())).floor();
+        let inner = |corner: u8| {
+            dockspace_chrome::concentric_inner_radius(f64::from(corner), inset, bounds)
+                .round()
+                .min(max_u8)
+                .clamp(0.0, f64::from(u8::MAX)) as u8
+        };
         CornerRadius {
             nw: inner(radius.nw),
             ne: inner(radius.ne),

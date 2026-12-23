@@ -12,13 +12,15 @@ use crate::style::EguiDockStyle;
 #[cfg(feature = "native-multiview")]
 use dockspace::SurfaceKind;
 use dockspace::{
-    DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragUpdate,
+    DesktopDragInput, DockError, DragHoverState, DragModifiers, DragSource, DragStatus, DragUpdate,
     ExternalDropTarget, FloatingId, ItemId, LogicalPoint, LogicalRect, NodeId, SurfaceId,
     TabDropSlot, TabKey,
 };
 use dockspace_chrome::{AutoScrollConfig, AutoScrollStep};
 use dockspace_host::{
+    drag::resolve_external_tab_slot,
     drop_guard::{DragOrigin, DropFrame, PendingDropGuard},
+    gesture::GesturePhase,
     press::{Button, PressOutcome, PressTracker},
     session::SessionStamp,
     timing::FrameDemand,
@@ -44,6 +46,7 @@ pub(super) enum Gesture {
     Drag {
         surface: SurfaceId,
         title: String,
+        last_status: Option<DragStatus>,
     },
     Resize {
         surface: SurfaceId,
@@ -171,6 +174,7 @@ impl EguiDockWorkspace {
             return Err(DockError::UnknownSurface(surface));
         }
         let _ = self.cancel_active_gestures();
+        self.gestures.begin_external_drag(&mut self.dockspace);
         self.gesture = Gesture::External {
             surface,
             target: None,
@@ -181,14 +185,14 @@ impl EguiDockWorkspace {
     /// Returns whether an external data drag overlay is currently active.
     #[must_use]
     pub fn is_external_dragging(&self) -> bool {
-        self.core_is_current() && matches!(self.gesture, Gesture::External { .. })
+        self.gestures.phase(&self.dockspace) == GesturePhase::ExternalDrag
     }
 
     /// Returns the most recently resolved [`ExternalDropTarget`] during an external drag.
     #[must_use]
     pub fn last_external_drop_target(&self) -> Option<ExternalDropTarget> {
         match self.gesture {
-            Gesture::External { target, .. } if self.core_is_current() => target,
+            Gesture::External { target, .. } if self.is_external_dragging() => target,
             _ => None,
         }
     }
@@ -201,6 +205,7 @@ impl EguiDockWorkspace {
         }
         self.gesture = Gesture::Idle;
         let target = self.dockspace.clear_external_drag();
+        self.gestures.end_external_drag(&mut self.dockspace);
         self.drain_core_outputs();
         target
     }
@@ -211,14 +216,12 @@ impl EguiDockWorkspace {
         if self.discard_stale_cross_viewport_drop() {
             return false;
         }
-        let cancelled = !matches!(self.gesture, Gesture::Idle)
-            || self.dockspace.is_dragging()
-            || self.dockspace.is_resizing();
+        let had_armed = matches!(self.gesture, Gesture::Armed(_));
+        let cancelled = self.gestures.cancel_all(&mut self.dockspace) || had_armed;
         self.gesture = Gesture::Idle;
         self.tab_press.cancel();
         self.middle_tab_press.cancel();
         self.pending_cross_viewport_drop = None;
-        self.dockspace.cancel_all_gestures();
         invalidate_monitor_cache();
         if cancelled {
             self.drain_core_outputs();
@@ -285,13 +288,14 @@ impl EguiDockWorkspace {
                     || desktop
                         .as_ref()
                         .is_some_and(|sample| sample.over_own_chrome);
+                let tab_slot = resolve_external_tab_slot(hit.ok().flatten(), None, over_own_chrome);
                 let update = DragUpdate {
                     over_own_chrome,
                     surface: None,
                     local_pos: None,
                     surface_bounds: None,
                     direction: self.direction,
-                    tab_slot: hit.ok().flatten(),
+                    tab_slot,
                     modifiers: DragModifiers::default(),
                     now,
                     desktop,
@@ -304,7 +308,12 @@ impl EguiDockWorkspace {
                     .pos
                     .and_then(|pos| self.dock_point(surface, pos, ctx))
                     .and_then(|local| {
-                        let slot = self.tab_slot_at(surface, local).ok()?;
+                        let hit = self.tab_slot_at(surface, local);
+                        let blocked = hit.is_err();
+                        let slot = resolve_external_tab_slot(hit.ok().flatten(), None, blocked);
+                        if blocked {
+                            return None;
+                        }
                         self.dockspace
                             .update_external_drag(
                                 surface,
@@ -361,6 +370,7 @@ impl EguiDockWorkspace {
                 self.gesture = Gesture::Drag {
                     surface,
                     title: pending.title,
+                    last_status: None,
                 };
                 invalidate_monitor_cache();
             }
@@ -381,6 +391,7 @@ impl EguiDockWorkspace {
                     self.gesture = Gesture::Drag {
                         surface,
                         title: self.title_for_floating(fid, viewer, style),
+                        last_status: None,
                     };
                     invalidate_monitor_cache();
                 }
@@ -543,6 +554,9 @@ impl EguiDockWorkspace {
             {
                 ctx.request_repaint_of(viewport);
             }
+            if let Gesture::Drag { last_status, .. } = &mut self.gesture {
+                *last_status = updated.as_ref().ok().cloned();
+            }
             if pointer.released {
                 let accepted = updated
                     .ok()
@@ -639,7 +653,7 @@ impl EguiDockWorkspace {
         let mount = self.surface_mounts.get(&id)?;
         Some(DropFrame {
             stamp: SessionStamp {
-                session: self.host_session,
+                session: self.session.session(),
                 instance: self.surface_instance(id),
             },
             viewport: mount.viewport?,

@@ -567,17 +567,15 @@ impl EguiDockWorkspace {
         };
         let bounds = logical_bounds(avail);
         #[cfg(feature = "motion")]
-        let solved = self.dockspace.solve_frame_animated(
-            surface,
-            bounds,
-            self.direction,
-            &metrics,
-            Some(MotionFrame {
+        let solved = {
+            let motion = self.effective_motion_enabled().then_some(MotionFrame {
                 now,
                 settings: self.motion_settings,
                 preference: self.motion_preference,
-            }),
-        );
+            });
+            self.dockspace
+                .solve_frame_animated(surface, bounds, self.direction, &metrics, motion)
+        };
         #[cfg(not(feature = "motion"))]
         let solved = {
             let _ = now;

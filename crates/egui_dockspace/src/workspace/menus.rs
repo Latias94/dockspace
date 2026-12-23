@@ -286,18 +286,14 @@ impl EguiDockWorkspace {
                     let highlight =
                         row_hovered || state.nav.highlighted().copied() == Some(row.key);
                     if highlight && rect.width() > 4.0 {
+                        let inner = rect.shrink(2.0);
                         let inset = rect.left() - bounds.left() + 2.0;
                         let radius = crate::ResolvedMetrics::radius(
                             style.metrics.popup_radius,
-                            bounds,
+                            inner,
                             inset,
                         );
-                        let radius = crate::ResolvedMetrics::radius(radius, rect.shrink(2.0), 0.0);
-                        row_painter.rect_filled(
-                            rect.shrink(2.0),
-                            radius,
-                            style.theme.popups.item_hover_bg,
-                        );
+                        row_painter.rect_filled(inner, radius, style.theme.popups.item_hover_bg);
                     }
                     let paint_row_slot = |slot| paint_slot(&row_painter, slot, avail);
                     if row.selected

@@ -31,7 +31,7 @@ use crate::style::{EguiDockStyle, ResolvedMetrics};
 use dockspace::{
     DesktopDragInput, DockEffect, DockError, DockEvent, DockLayout, DockPolicy, Dockspace, ItemId,
     LayoutDirection, LogicalRect, MAIN_SURFACE, NodeId, SurfaceId, SurfaceKind, SurfaceLayout,
-    TabKey,
+    TabKey, WorkspaceInstanceId,
 };
 #[cfg(feature = "serde")]
 use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKeyPolicy};
@@ -40,8 +40,9 @@ use dockspace::{MotionPreference, MotionSettings};
 use dockspace_chrome::SolvedTabStrip;
 use dockspace_host::{
     close::CloseCoordinator,
+    gesture::GestureCoordinator,
     press::{MiddleClickTrigger, PressContext, PressPolicy, PressTracker, SlopMetric},
-    session::{CoreBinding, HostSession, ShutdownMode},
+    session::{SessionState, ShutdownMode},
 };
 use egui::{Context, Id, LayerId, Rect, Ui, ViewportCommand, ViewportId};
 use std::collections::BTreeMap;
@@ -72,9 +73,9 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// multi-viewport OS windows.
 pub struct EguiDockWorkspace {
     dockspace: Dockspace,
-    bound_core: CoreBinding,
+    session: SessionState,
+    bound_workspace: WorkspaceInstanceId,
     bound_primary: SurfaceId,
-    host_session: HostSession,
     instance_id: u64,
     id_salt: Option<Id>,
     style_source: StyleSource,
@@ -111,6 +112,7 @@ pub struct EguiDockWorkspace {
     preview: dockspace_host::windows::PreviewMount,
     provisional: Option<ProvisionalViewportState>,
     drag_buffers: dockspace::SolveBuffers,
+    gestures: GestureCoordinator,
     gesture: Gesture,
     pending_cross_viewport_drop: Option<CrossViewportDrop>,
     overflow_menu: Option<OverflowMenuState>,
@@ -133,9 +135,9 @@ impl EguiDockWorkspace {
         let mut dockspace = Dockspace::from_layout(layout, policy)?;
         dockspace.emit_open_pop_out_effects();
         Ok(Self {
-            bound_core: CoreBinding::capture(&dockspace),
+            session: SessionState::new(&dockspace),
+            bound_workspace: dockspace.instance_id(),
             bound_primary: dockspace.primary_surface(),
-            host_session: HostSession::default(),
             dockspace,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             id_salt: None,
@@ -173,6 +175,7 @@ impl EguiDockWorkspace {
             preview: dockspace_host::windows::PreviewMount::default(),
             provisional: None,
             drag_buffers: dockspace::SolveBuffers::default(),
+            gestures: GestureCoordinator::default(),
             gesture: Gesture::Idle,
             pending_cross_viewport_drop: None,
             overflow_menu: None,
@@ -230,7 +233,12 @@ impl EguiDockWorkspace {
                 .as_ref()
                 .is_some_and(|prov| prov.surface == surface)
         {
-            return ViewportId::from_hash_of((id, self.id_salt, "provisional", self.host_session));
+            return ViewportId::from_hash_of((
+                id,
+                self.id_salt,
+                "provisional",
+                self.session.session(),
+            ));
         }
         match self.id_salt {
             Some(salt) if surface != primary => ViewportId::from_hash_of((id, salt)),
@@ -241,7 +249,7 @@ impl EguiDockWorkspace {
     fn press_context(&self, surface: SurfaceId) -> PressContext {
         PressContext {
             stamp: dockspace_host::session::SessionStamp {
-                session: self.host_session,
+                session: self.session.session(),
                 instance: self.surface_instance(surface),
             },
             popup: None,
@@ -252,7 +260,7 @@ impl EguiDockWorkspace {
         Id::unique((
             "dockspace_workspace",
             self.instance_id,
-            self.host_session,
+            self.session.session(),
             self.id_salt,
             salt,
         ))
@@ -334,8 +342,8 @@ impl EguiDockWorkspace {
     /// Returns whether a workspace gesture is armed or in progress, including external drags.
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
-        (self.core_is_current() && !matches!(self.gesture, Gesture::Idle))
-            || self.dockspace.has_active_gesture()
+        (self.core_is_current() && matches!(self.gesture, Gesture::Armed(_)))
+            || self.gestures.has_active_gesture(&self.dockspace)
     }
 
     /// Configures the cascade when the host confirms closing the primary viewport.
@@ -364,10 +372,19 @@ impl EguiDockWorkspace {
         self.motion_settings = settings;
     }
 
-    /// Sets the motion accessibility preference (`Full`, `Reduced`, or `Off`).
+    /// Sets the motion accessibility preference (`Full`, `Reduced`, or `Unknown`).
     #[cfg(feature = "motion")]
     pub fn set_motion_preference(&mut self, preference: MotionPreference) {
         self.motion_preference = preference;
+    }
+
+    /// Returns whether layout and overlay motion is enabled for the current
+    /// [`MotionSettings`] and [`MotionPreference`].
+    #[cfg(feature = "motion")]
+    #[must_use]
+    pub fn effective_motion_enabled(&self) -> bool {
+        self.dockspace
+            .effective_motion_enabled(Some(self.motion_settings), self.motion_preference)
     }
 
     /// Drains all committed [`DockEvent`]s emitted since the last call.
@@ -425,10 +442,7 @@ impl EguiDockWorkspace {
         keys: &mut ItemKeyMap,
         is_known: impl FnMut(&ExternalKey) -> bool,
     ) -> Result<RestoreReport, DockError> {
-        self.reconcile_core_identity();
-        let report = self.dockspace.load_document(document, keys, is_known)?;
-        self.drain_core_outputs();
-        Ok(report)
+        self.load_document_with_policy(document, keys, UnknownKeyPolicy::KeepVisible, is_known)
     }
 
     /// Restores a Schema v4 [`DockDocument`] with explicit [`UnknownKeyPolicy`] (`feature = "serde"`).
@@ -441,41 +455,69 @@ impl EguiDockWorkspace {
         is_known: impl FnMut(&ExternalKey) -> bool,
     ) -> Result<RestoreReport, DockError> {
         self.reconcile_core_identity();
-        let report =
-            self.dockspace
-                .load_document_with_policy(document, keys, unknown_policy, is_known)?;
-        self.drain_core_outputs();
-        Ok(report)
+        self.run_workspace_transition(|dockspace| {
+            dockspace.load_document_with_policy(document, keys, unknown_policy, is_known)
+        })
     }
 
     /// Resets the workspace layout atomically.
     pub fn reset_layout(&mut self, layout: DockLayout) -> Result<(), DockError> {
         self.reconcile_core_identity();
-        self.dockspace.reset_layout(layout)?;
-        self.drain_core_outputs();
-        Ok(())
+        self.run_workspace_transition(|dockspace| dockspace.reset_layout(layout))
     }
 
     fn core_is_current(&self) -> bool {
-        self.bound_core == CoreBinding::capture(&self.dockspace)
+        self.session.is_current(&self.dockspace)
     }
 
     fn reconcile_core_identity(&mut self) {
         if !self.core_is_current() {
             // A raw swap has already detached the old controller. The coordinator
             // records its requests and vetoes any belonging to the incoming one.
-            self.closes.cancel_primary(&mut self.dockspace);
             self.rebind_core();
         }
     }
 
+    fn run_workspace_transition<R, E>(
+        &mut self,
+        apply: impl FnOnce(&mut Dockspace) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.collect_core_events();
+        let custom_host = self.host_effects.is_some();
+        let delivered: Vec<SurfaceId> = self.hosted_pop_outs.keys().copied().collect();
+        let delivered_pop_outs = custom_host.then_some(delivered.as_slice());
+        let slots = viewports::existing_window_slots(
+            self.hosted_provisional,
+            &self.hosted_pop_outs,
+            &self.placement_sync,
+            custom_host,
+        );
+        let (result, plan) = self.session.run_workspace_transition(
+            &mut self.dockspace,
+            &mut self.closes,
+            &slots,
+            delivered_pop_outs,
+            apply,
+        )?;
+        let outcome = viewports::extract_reconcile_outcome(&mut self.dockspace, &plan);
+        drop(plan);
+        drop(slots);
+        self.finish_rebind(outcome);
+        Ok(result)
+    }
+
     fn rebind_core(&mut self) {
-        self.host_session.advance();
-        if self.bound_core.workspace != self.dockspace.instance_id() {
+        if self.bound_workspace != self.dockspace.instance_id() {
             self.drained_events.clear();
         }
-        self.bound_core = CoreBinding::capture(&self.dockspace);
-        self.dockspace.cancel_all_gestures();
+        self.run_workspace_transition(|_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {});
+    }
+
+    fn finish_rebind(&mut self, outcome: viewports::ReconcileOutcome) {
+        self.bound_workspace = self.dockspace.instance_id();
+        self.collect_core_events();
+        self.gestures.cancel_all(&mut self.dockspace);
         self.gesture = Gesture::Idle;
         self.preview.release();
         self.primary_close = None;
@@ -504,7 +546,7 @@ impl EguiDockWorkspace {
         self.middle_tab_press.cancel();
         self.divider_hovers.clear();
         invalidate_monitor_cache();
-        self.reconcile_viewports();
+        self.finish_viewport_reconcile(outcome);
     }
 
     /// Docks a pop-out OS window surface back into the primary surface's main layout.
@@ -800,5 +842,88 @@ mod tests {
         ws.dockspace.remove_item(drawer).unwrap();
         ws.drain_core_outputs();
         assert_eq!(ws.tab_scroll_offsets, BTreeMap::from([(a, 12.0)]));
+    }
+
+    #[test]
+    fn workspace_transition_error_preserves_session_and_filters_undelivered_pop_outs() {
+        let [a, b] = [1, 2].map(|i| ItemId::try_new(i).unwrap());
+        let child = SurfaceId::const_new::<2>();
+        let with_child = || {
+            DockLayout::new([
+                DockSurface::new(
+                    MAIN_SURFACE,
+                    DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a])),
+                ),
+                DockSurface::new(
+                    child,
+                    DockRoot::new(RootId::const_new::<2>(), DockNode::tabs([b])),
+                ),
+            ])
+            .unwrap()
+        };
+        let single_main = || DockLayout::single(DockNode::central_tabs([a]));
+        let mut ws = EguiDockWorkspace::new(with_child(), DockPolicy::default()).unwrap();
+        let initial_session = ws.session.session();
+        ws.begin_external_drag(MAIN_SURFACE, "file").unwrap();
+
+        let mut swapped = with_child();
+        swapped.surfaces.swap(0, 1);
+        assert!(matches!(
+            ws.reset_layout(swapped),
+            Err(DockError::InvalidLayout(_))
+        ));
+        assert_eq!(ws.session.session(), initial_session);
+        assert!(ws.has_active_gesture());
+        assert!(ws.is_external_dragging());
+
+        // CHILD was never delivered via drain_host_effects, so retiring it must not emit CloseSurface.
+        ws.reset_layout(single_main()).unwrap();
+        assert_ne!(ws.session.session(), initial_session);
+        assert!(!ws.has_active_gesture());
+        assert_eq!(ws.drain_host_effects(), []);
+
+        // Once delivered, a subsequent reset removing CHILD must emit CloseSurface.
+        ws.reset_layout(with_child()).unwrap();
+        assert!(matches!(
+            ws.drain_host_effects().as_slice(),
+            [DockEffect::OpenSurface { surface, .. }] if *surface == child
+        ));
+        ws.reset_layout(single_main()).unwrap();
+        assert_eq!(
+            ws.drain_host_effects(),
+            [DockEffect::CloseSurface { surface: child }]
+        );
+    }
+
+    #[cfg(feature = "motion")]
+    #[test]
+    fn effective_motion_enabled_tracks_settings_and_preference() {
+        let a = ItemId::const_new::<1>();
+        let mut ws = EguiDockWorkspace::new(
+            DockLayout::single(DockNode::central_tabs([a])),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        assert!(ws.effective_motion_enabled());
+
+        ws.set_motion_preference(MotionPreference::Reduced);
+        assert!(!ws.effective_motion_enabled());
+
+        ws.set_motion_preference(MotionPreference::Unknown);
+        assert!(ws.effective_motion_enabled());
+
+        let mut settings = MotionSettings {
+            unknown_prefers_reduced_motion: true,
+            ..MotionSettings::default()
+        };
+        ws.set_motion_settings(settings);
+        assert!(!ws.effective_motion_enabled());
+
+        ws.set_motion_preference(MotionPreference::Full);
+        assert!(ws.effective_motion_enabled());
+
+        settings.mode = dockspace::MotionMode::Off;
+        ws.set_motion_settings(settings);
+        assert!(!ws.effective_motion_enabled());
     }
 }

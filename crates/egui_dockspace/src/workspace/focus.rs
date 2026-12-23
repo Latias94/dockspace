@@ -155,7 +155,7 @@ impl EguiDockWorkspace {
         let available = owner.is_none_or(|owner| {
             ctx.cumulative_pass_nr().saturating_sub(owner.pass) > 1
                 || (owner.instance == self.instance_id
-                    && (owner.session != self.host_session
+                    && (owner.session != self.session.session()
                         || self.dockspace.surface_kind(owner.surface).is_none()))
         });
         let requested = self
@@ -177,7 +177,7 @@ impl EguiDockWorkspace {
             let previous = data.get_temp::<KeyboardOwner>(id);
             if previous.is_some_and(|owner| {
                 owner.instance == self.instance_id
-                    && owner.session == self.host_session
+                    && owner.session == self.session.session()
                     && owner.surface == surface
                     && owner.pass == pass
             }) {
@@ -187,7 +187,7 @@ impl EguiDockWorkspace {
                 id,
                 KeyboardOwner {
                     instance: self.instance_id,
-                    session: self.host_session,
+                    session: self.session.session(),
                     surface,
                     pass,
                 },
@@ -208,7 +208,7 @@ impl EguiDockWorkspace {
         ctx.data(|data| data.get_temp::<KeyboardOwner>(keyboard_owner_id(ctx.viewport_id())))
             .is_some_and(|owner| {
                 owner.instance == self.instance_id
-                    && owner.session == self.host_session
+                    && owner.session == self.session.session()
                     && owner.surface == surface
             })
     }

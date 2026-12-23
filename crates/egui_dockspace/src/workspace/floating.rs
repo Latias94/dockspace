@@ -302,6 +302,7 @@ impl EguiDockWorkspace {
                         self.gesture = Gesture::Drag {
                             surface: source_surface,
                             title: title.clone(),
+                            last_status: None,
                         };
                         invalidate_monitor_cache();
                         self.drain_core_outputs();
@@ -352,7 +353,7 @@ impl EguiDockWorkspace {
             title_rect,
             top_corners(crate::ResolvedMetrics::radius(
                 style.metrics.floating_radius,
-                outer,
+                title_rect,
                 title_rect.min.x - outer.min.x,
             )),
             title_bg,
