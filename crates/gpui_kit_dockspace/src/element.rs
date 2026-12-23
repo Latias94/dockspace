@@ -590,6 +590,42 @@ impl Element for DockspaceElement {
                 }
             }
 
+            if layout.zoomed.is_some()
+                && layout
+                    .main
+                    .as_ref()
+                    .is_none_or(|tree| tree.tabs.iter().all(|t| t.header_bounds.is_none()))
+                && let Some(instance) = instance
+            {
+                let main_bounds = logical_to_bounds(layout.main_bounds, origin);
+                let extent = px(24.0)
+                    .min(main_bounds.size.width)
+                    .min(main_bounds.size.height);
+                if extent > px(0.0) {
+                    let margin = px(6.0);
+                    let x = if chrome.direction == LayoutDirection::Rtl {
+                        (main_bounds.left() + margin).min(main_bounds.right() - extent)
+                    } else {
+                        (main_bounds.right() - margin - extent).max(main_bounds.left())
+                    };
+                    let y = (main_bounds.top() + margin).min(main_bounds.bottom() - extent);
+                    let restore = crate::skin::render_surface_unzoom_button(
+                        &chrome.style,
+                        self.workspace.clone(),
+                        instance,
+                        self.surface,
+                        cx,
+                    );
+                    layers.mount(
+                        restore,
+                        Bounds::new(gpui::point(x, y), size(extent, extent)),
+                        main_bounds,
+                        window,
+                        cx,
+                    );
+                }
+            }
+
             if let Some(context) = context {
                 let foreground = SolvedOverlay {
                     floating_preview: context.overlay.floating_preview,

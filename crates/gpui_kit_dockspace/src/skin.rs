@@ -26,6 +26,8 @@ mod floating;
 mod overlay;
 mod tab_bar;
 
+pub(crate) use floating::render_surface_unzoom_button;
+
 /// Prepainted geometry of one visible tab item inside a native tab bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeasuredTabSlot {

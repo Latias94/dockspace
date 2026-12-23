@@ -10177,4 +10177,229 @@ mod wave6 {
         redraw(&mut ui);
         assert!(ui.update(|_, cx| workspace.read(cx).dockspace().can_unzoom(MAIN_SURFACE)));
     }
+
+    #[gpui_kit::test]
+    fn zoomed_bare_pane_floating_shows_rtl_aware_surface_unzoom_fallback(cx: &mut TestAppContext) {
+        let [main_item, fl_item] = [511, 512].map(|n| ItemId::try_new(n).unwrap());
+        let fl_id = FloatingId::const_new::<81>();
+        for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            let workspace = cx.update(|cx| {
+                gpui_kit::init(cx);
+                let mut surface = DockSurface::new(
+                    MAIN_SURFACE,
+                    DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+                );
+                surface.floating.push(FloatingSpec::new(
+                    fl_id,
+                    DockRoot::new(RootId::const_new::<82>(), DockNode::pane(fl_item)),
+                    LogicalRect::new(260.0, 60.0, 320.0, 220.0).unwrap(),
+                ));
+                let ws = DockWorkspace::new(
+                    DockLayout::new([surface]).unwrap(),
+                    DockPolicy::default(),
+                    cx,
+                )
+                .unwrap();
+                let p_main = cx.new(|cx| DemoPanel::new("Main", "main", cx));
+                let p_fl = cx.new(|cx| DemoPanel::new("BareFloat", "bare float", cx));
+                ws.update(cx, |ws, cx| {
+                    ws.set_direction(direction, cx);
+                    #[cfg(feature = "motion")]
+                    ws.set_motion_preference(dockspace::MotionPreference::Reduced, cx);
+                    ws.register_panel(main_item, p_main, cx);
+                    ws.register_panel(fl_item, p_fl, cx);
+                });
+                ws
+            });
+
+            let host = cx.add_window(|window, cx| {
+                let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+                Root::new(view, window, cx)
+            });
+            let mut ui = VisualTestContext::from_window(host.into(), cx);
+            ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+            redraw(&mut ui);
+
+            let fallback_id: gpui::ElementId =
+                ("dockspace-surface-unzoom", MAIN_SURFACE.get()).into();
+            let main_node = ui.update(|window, cx| {
+                assert!(
+                    test_support::find(window, &[], &fallback_id).is_none(),
+                    "fallback unzoom control must stay hidden when unzoomed"
+                );
+                workspace
+                    .read(cx)
+                    .dockspace()
+                    .item_location(main_item)
+                    .unwrap()
+                    .node
+            });
+
+            // Normal zoomed Tabs container already renders its own tab-bar Restore button and
+            // must NOT mount the headerless surface fallback.
+            ui.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.zoom(MAIN_SURFACE, ZoomTarget::Node(main_node), cx)
+                        .unwrap();
+                });
+            });
+            redraw(&mut ui);
+            ui.update(|window, _| {
+                assert!(
+                    test_support::find(window, &[], &("dockspace-zoom", main_node.get()).into())
+                        .is_some(),
+                    "normal zoomed Tabs must keep its tab-bar Restore button"
+                );
+                assert!(
+                    test_support::find(window, &[], &fallback_id).is_none(),
+                    "normal zoomed Tabs must not mount the fallback surface unzoom button"
+                );
+            });
+            ui.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    assert!(ws.unzoom(MAIN_SURFACE, cx).unwrap());
+                });
+            });
+            redraw(&mut ui);
+
+            // Zoom the bare-pane floating window via its floating `⋯` menu.
+            let more = control_bounds(&mut ui, ("dockspace-float-more", fl_id.get())).center();
+            ui.simulate_click(more, Modifiers::none());
+            redraw(&mut ui);
+            let zoom_click =
+                ui.update(|window, _| popup_item(window, "Maximize Panel").unwrap().center());
+            ui.simulate_click(zoom_click, Modifiers::none());
+            redraw(&mut ui);
+
+            let main_bounds = ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+                assert!(ws.dockspace().can_unzoom(MAIN_SURFACE));
+                assert!(layout.zoomed.is_some());
+                assert_eq!(layout.contained.len(), 0);
+                assert!(
+                    layout
+                        .main
+                        .as_ref()
+                        .is_none_or(|tree| tree.tabs.iter().all(|t| t.header_bounds.is_none()))
+                );
+                let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+                gpui::Bounds::new(
+                    origin
+                        + point(
+                            px(layout.main_bounds.x() as f32),
+                            px(layout.main_bounds.y() as f32),
+                        ),
+                    gpui::size(
+                        px(layout.main_bounds.width() as f32),
+                        px(layout.main_bounds.height() as f32),
+                    ),
+                )
+            });
+
+            let restore_bounds =
+                control_bounds(&mut ui, ("dockspace-surface-unzoom", MAIN_SURFACE.get()));
+            assert!(restore_bounds.top() >= main_bounds.top());
+            assert!(restore_bounds.bottom() <= main_bounds.top() + px(40.0));
+            if direction == LayoutDirection::Rtl {
+                assert!(
+                    restore_bounds.left() >= main_bounds.left()
+                        && restore_bounds.right() <= main_bounds.left() + px(40.0),
+                    "RTL fallback unzoom must sit in the top-left corner: {restore_bounds:?} inside {main_bounds:?}"
+                );
+            } else {
+                assert!(
+                    restore_bounds.right() <= main_bounds.right()
+                        && restore_bounds.left() >= main_bounds.right() - px(40.0),
+                    "LTR fallback unzoom must sit in the top-right corner: {restore_bounds:?} inside {main_bounds:?}"
+                );
+            }
+
+            // Clicking the fallback button restores the normal unzoomed layout cleanly.
+            ui.simulate_click(restore_bounds.center(), Modifiers::none());
+            redraw(&mut ui);
+            ui.update(|window, cx| {
+                let ws = workspace.read(cx);
+                assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
+                let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+                assert!(layout.zoomed.is_none());
+                assert_eq!(layout.contained.len(), 1);
+                assert!(
+                    test_support::find(window, &[], &fallback_id).is_none(),
+                    "fallback unzoom button must disappear once unzoomed"
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stale_floating_zoom_menu_click_while_already_zoomed_stays_zoomed(cx: &mut TestAppContext) {
+        let [main_item, fl_item] = [521, 522].map(|n| ItemId::try_new(n).unwrap());
+        let fl_id = FloatingId::const_new::<83>();
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut surface = DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(MAIN_ROOT, DockNode::central_tabs([main_item])),
+            );
+            surface.floating.push(FloatingSpec::new(
+                fl_id,
+                DockRoot::new(RootId::const_new::<84>(), DockNode::pane(fl_item)),
+                LogicalRect::new(260.0, 60.0, 320.0, 220.0).unwrap(),
+            ));
+            let ws = DockWorkspace::new(
+                DockLayout::new([surface]).unwrap(),
+                DockPolicy::default(),
+                cx,
+            )
+            .unwrap();
+            let p_main = cx.new(|cx| DemoPanel::new("Main", "main", cx));
+            let p_fl = cx.new(|cx| DemoPanel::new("Inspector", "inspector", cx));
+            ws.update(cx, |ws, cx| {
+                #[cfg(feature = "motion")]
+                ws.set_motion_preference(dockspace::MotionPreference::Reduced, cx);
+                ws.register_panel(main_item, p_main, cx);
+                ws.register_panel(fl_item, p_fl, cx);
+            });
+            ws
+        });
+
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+        redraw(&mut ui);
+
+        // Open the floating `⋯` menu while unzoomed so `Maximize Panel` is bound to `MenuItemRole::Zoom`.
+        let more = control_bounds(&mut ui, ("dockspace-float-more", fl_id.get())).center();
+        ui.simulate_click(more, Modifiers::none());
+        redraw(&mut ui);
+        let zoom_click =
+            ui.update(|window, _| popup_item(window, "Maximize Panel").unwrap().center());
+
+        // Zoom the surface before the stale `Maximize Panel` menu click fires.
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.zoom(MAIN_SURFACE, ZoomTarget::Item(fl_item), cx)
+                    .unwrap();
+            });
+        });
+
+        // Clicking the stale `Maximize Panel` entry must keep the surface zoomed (never toggle off).
+        ui.simulate_click(zoom_click, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(
+                ws.dockspace().can_unzoom(MAIN_SURFACE),
+                "stale Maximize Panel click must not toggle an already-zoomed surface back to unzoomed"
+            );
+            assert_eq!(
+                ws.dockspace().zoomed(MAIN_SURFACE),
+                Some(ZoomTarget::Item(fl_item))
+            );
+        });
+    }
 }

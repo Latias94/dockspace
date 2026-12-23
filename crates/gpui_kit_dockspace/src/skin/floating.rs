@@ -416,13 +416,8 @@ impl FloatingActions {
                                         .icon(IconName::Maximize)
                                         .disabled(!item.enabled)
                                         .on_click(move |_, window, cx| {
-                                            actions.update_if_live(window, cx, |ws, window, cx| {
-                                                let _ = ws.toggle_zoom(
-                                                    target_surface,
-                                                    target,
-                                                    window,
-                                                    cx,
-                                                );
+                                            actions.update_if_live(window, cx, |ws, _, cx| {
+                                                let _ = ws.zoom(target_surface, target, cx);
                                             });
                                         })
                                 }
@@ -528,6 +523,46 @@ impl FloatingActions {
             }
         });
     }
+}
+
+pub(crate) fn render_surface_unzoom_button(
+    skin: &ResolvedMetrics,
+    workspace: Entity<DockWorkspace>,
+    instance: SurfaceInstance,
+    surface: SurfaceId,
+    cx: &App,
+) -> AnyElement {
+    let theme = skin.theme.floating;
+    let fg = theme.title_ink_frontmost;
+    let variant = ghost_button_variant(fg, fg, fg.opacity(0.14), cx);
+    div()
+        .size_full()
+        .when(skin.shadows, Styled::shadow_sm)
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(skin.radius)
+        .bg(theme.title_bg_frontmost)
+        .border_1()
+        .border_color(theme.title_border)
+        .child(
+            Button::new(("dockspace-surface-unzoom", surface.get()))
+                .custom(variant)
+                .xsmall()
+                .compact()
+                .icon(IconName::Minimize)
+                .tooltip(skin.labels.restore_layout.clone())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    workspace.update(cx, |ws, cx| {
+                        if ws.matches_window(instance, window) {
+                            let _ = ws.unzoom(surface, cx);
+                        }
+                    });
+                }),
+        )
+        .into_any_element()
 }
 
 pub(super) fn render_provisional_ghost(
