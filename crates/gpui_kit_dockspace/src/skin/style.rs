@@ -1,7 +1,10 @@
 //! Palette derivation and typed overrides for the dock-owned parts of the chrome.
 
+use dockspace_chrome::{composite_srgb_over, concentric_inner_radius, prefer_dark_ink_on_srgb};
+use dockspace_host::drag::DragHintKind;
 use gpui::{App, Hsla, Pixels, SharedString, px};
 use gpui_kit::component::{Theme, button::ButtonCustomVariant, tab::TabVariant};
+use std::cell::Cell;
 use std::sync::Arc;
 
 #[cfg(feature = "serde")]
@@ -187,29 +190,19 @@ impl DockPalette {
     }
 }
 
-fn srgb_channel_linear(channel: f32) -> f32 {
-    let c = channel.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+fn srgb_u8(channel: f32) -> u8 {
+    (channel.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Picks white or deep ink foreground by true WCAG sRGB relative luminance of `bg` composited over `backdrop`.
 pub(super) fn contrast_foreground_for(bg: Hsla, backdrop: Hsla) -> Hsla {
     let fg = bg.to_rgb();
     let back = backdrop.to_rgb();
-    let a = fg.a.clamp(0.0, 1.0);
-    let r = fg.r * a + back.r * (1.0 - a);
-    let g = fg.g * a + back.g * (1.0 - a);
-    let b = fg.b * a + back.b * (1.0 - a);
-    let lum = 0.2126 * srgb_channel_linear(r)
-        + 0.7152 * srgb_channel_linear(g)
-        + 0.0722 * srgb_channel_linear(b);
-    let contrast_white = 1.05 / (lum + 0.05);
-    let contrast_dark = (lum + 0.05) / 0.057;
-    if contrast_dark > contrast_white {
+    let [r, g, b] = composite_srgb_over(
+        [srgb_u8(fg.r), srgb_u8(fg.g), srgb_u8(fg.b), srgb_u8(fg.a)],
+        [srgb_u8(back.r), srgb_u8(back.g), srgb_u8(back.b)],
+    );
+    if prefer_dark_ink_on_srgb(r, g, b) {
         gpui::hsla(0.0, 0.0, 0.08, 1.0)
     } else {
         gpui::white()
@@ -794,11 +787,19 @@ impl DockStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ResolvedDragHint {
+    #[default]
+    Unresolved,
+    Resolved(Option<DragHintKind>),
+}
+
 #[derive(Debug)]
 pub(crate) struct ResolvedMetrics {
     pub(crate) style: DockStyle,
     pub(crate) radius: Pixels,
     pub(crate) shadows: bool,
+    pub(crate) drag_hint: Cell<ResolvedDragHint>,
 }
 
 impl std::ops::Deref for ResolvedMetrics {
@@ -874,19 +875,35 @@ impl ResolvedMetrics {
         Self {
             radius: px(finite(host.radius.into(), 0.0, 4096.0)),
             shadows: metrics.shadows_enabled.unwrap_or(host.shadow),
+            drag_hint: Cell::new(ResolvedDragHint::Unresolved),
             style,
         }
     }
     pub(super) fn floating_radius(&self, bounds: dockspace::LogicalRect) -> Pixels {
-        Self::radius_for(
-            self.metrics.floating_radius,
-            px(bounds.width() as f32),
-            px(bounds.height() as f32),
-        )
+        px(concentric_inner_radius(
+            f64::from(self.metrics.floating_radius.unwrap_or_default()),
+            0.0,
+            bounds,
+        ) as f32)
+    }
+
+    pub(crate) fn concentric_radius(
+        outer: Pixels,
+        inset: Pixels,
+        bounds: dockspace::LogicalRect,
+    ) -> Pixels {
+        px(concentric_inner_radius(f64::from(outer), f64::from(inset), bounds) as f32)
     }
 
     pub(crate) fn radius_for(radius: Option<f32>, width: Pixels, height: Pixels) -> Pixels {
-        px(radius.unwrap_or_default()).min(width.min(height).max(px(0.0)) * 0.5)
+        let bounds = dockspace::LogicalRect::new(
+            0.0,
+            0.0,
+            f64::from(width).max(0.0),
+            f64::from(height).max(0.0),
+        )
+        .unwrap_or_else(|_| dockspace::LogicalRect::new(0.0, 0.0, 0.0, 0.0).expect("zero rect"));
+        px(concentric_inner_radius(f64::from(radius.unwrap_or_default()), 0.0, bounds) as f32)
     }
 }
 
@@ -1155,5 +1172,33 @@ mod tests {
                 .resolve_style(cx);
             assert_eq!(customized.theme.tabs.active_ink, customizer_ink);
         });
+    }
+
+    #[test]
+    fn concentric_radius_and_composited_contrast_follow_chrome_primitives() {
+        let rect = dockspace::LogicalRect::new(0.0, 0.0, 20.0, 10.0).unwrap();
+        assert_eq!(
+            ResolvedMetrics::concentric_radius(px(8.0), px(2.0), rect),
+            px(5.0)
+        );
+        assert_eq!(
+            ResolvedMetrics::concentric_radius(px(f32::NAN), px(1.0), rect),
+            px(0.0)
+        );
+        assert_eq!(
+            ResolvedMetrics::concentric_radius(px(2.0), px(10.0), rect),
+            px(0.0)
+        );
+
+        let dark_ink = gpui::hsla(0.0, 0.0, 0.08, 1.0);
+        let dark_backdrop = color(0x12_16_1c);
+        assert_eq!(
+            contrast_foreground_for(gpui::white().opacity(0.9), dark_backdrop),
+            dark_ink
+        );
+        assert_eq!(
+            contrast_foreground_for(color(0x18_5c_c4), color(0xff_ff_ff)),
+            gpui::white()
+        );
     }
 }

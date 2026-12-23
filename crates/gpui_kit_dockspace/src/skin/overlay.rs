@@ -1,6 +1,8 @@
 //! Docking guides, drop previews, and pointer feedback.
 
 use dockspace::{DockSide, DragHoverState, GuideClusterScope};
+use dockspace_chrome::concentric_inner_radius;
+use dockspace_host::drag::DragHintKind;
 use gpui::{
     AnyElement, AvailableSpace, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     Styled as _, canvas, div, point, prelude::FluentBuilder as _, px, size,
@@ -10,7 +12,7 @@ use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 
 use super::{
     FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG, OverlayRenderContext,
-    ResolvedMetrics,
+    ResolvedDragHint, ResolvedMetrics,
 };
 
 const GUIDE_CENTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 5.75h12"/><path d="M8 7.75v3.5M6.25 9.5h3.5"/></svg>"#;
@@ -81,7 +83,11 @@ pub(super) fn render(
                         h_flex()
                             .when(rtl, gpui::Styled::flex_row_reverse)
                             .id("dockspace-floating-preview-title")
-                            .rounded_t((radius - border).max(px(0.0)))
+                            .rounded_t(px(concentric_inner_radius(
+                                f64::from(radius),
+                                f64::from(border),
+                                preview,
+                            ) as f32))
                             .w_full()
                             .h(title_height)
                             .flex_shrink_0()
@@ -280,97 +286,100 @@ pub(super) fn render(
     // 4. Compact cursor-anchored drag pill showing payload title + live mode hint.
     if let Some(pos) = ctx.pointer_pos
         && ctx.hover_state != Some(DragHoverState::OwnChrome)
-        && (!overlay.drop_allowed || !ctx.drag_title.is_empty())
     {
-        let mode_hint = drag_hint(labels, ctx);
-        let (bg, ink, border) = if overlay.drop_allowed {
-            (
-                colors.drag_pill_bg,
-                colors.drag_pill_ink,
-                colors.drag_pill_border,
-            )
-        } else {
-            (
-                colors.rejected_bg,
-                colors.rejected_ink,
-                colors.rejected_border,
-            )
-        };
-        let viewport = ctx.surface_bounds.size;
-        let mut pill = h_flex()
-            .id("dockspace-drag-pill")
-            .max_w(viewport.width)
-            .max_h(viewport.height)
-            .overflow_hidden()
-            .px_2()
-            .py_1()
-            .gap_1p5()
-            .items_center()
-            .rounded(skin.radius)
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .when(use_shadow, gpui::Styled::shadow_md)
-            .test_support()
-            .when(!ctx.drag_title.is_empty(), |pill| {
-                pill.child(
+        let hint = resolved_drag_hint(skin, ctx);
+        let rejected = !overlay.drop_allowed || hint == Some(DragHintKind::DropRejected);
+        if rejected || !ctx.drag_title.is_empty() {
+            let mode_hint = drag_hint_for_kind(labels, hint, ctx);
+            let (bg, ink, border) = if rejected {
+                (
+                    colors.rejected_bg,
+                    colors.rejected_ink,
+                    colors.rejected_border,
+                )
+            } else {
+                (
+                    colors.drag_pill_bg,
+                    colors.drag_pill_ink,
+                    colors.drag_pill_border,
+                )
+            };
+            let viewport = ctx.surface_bounds.size;
+            let mut pill = h_flex()
+                .id("dockspace-drag-pill")
+                .max_w(viewport.width)
+                .max_h(viewport.height)
+                .overflow_hidden()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(skin.radius)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .when(use_shadow, gpui::Styled::shadow_md)
+                .test_support()
+                .when(!ctx.drag_title.is_empty(), |pill| {
+                    pill.child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(ink)
+                            .truncate()
+                            .child(ctx.drag_title.clone()),
+                    )
+                })
+                .child(
                     div()
-                        .min_w_0()
+                        .id("dockspace-drag-hint")
+                        .test_support()
+                        .flex_shrink_0()
                         .text_xs()
-                        .font_semibold()
                         .text_color(ink)
                         .truncate()
-                        .child(ctx.drag_title.clone()),
-                )
-            })
-            .child(
-                div()
-                    .id("dockspace-drag-hint")
-                    .test_support()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(ink)
-                    .truncate()
-                    .child(if ctx.drag_title.is_empty() {
-                        mode_hint.to_owned()
-                    } else {
-                        format!("· {mode_hint}")
-                    }),
-            )
-            .into_any_element();
-        root = root.child(
-            canvas(
-                move |bounds, window, cx| {
-                    let size = pill.layout_as_root(
-                        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-                        window,
-                        cx,
-                    );
-                    let place = |cursor: Pixels, extent: Pixels, limit: Pixels, gap: Pixels| {
-                        let after = cursor + gap;
-                        let before = cursor - gap - extent;
-                        let start = if after + extent <= limit {
-                            after
+                        .child(if ctx.drag_title.is_empty() {
+                            mode_hint.to_owned()
                         } else {
-                            before
-                        };
-                        start.clamp(px(0.0), (limit - extent).max(px(0.0)))
-                    };
-                    let origin = bounds.origin
-                        + point(
-                            place(pos.x, size.width, bounds.size.width, px(14.0)),
-                            place(pos.y, size.height, bounds.size.height, px(18.0)),
+                            format!("· {mode_hint}")
+                        }),
+                )
+                .into_any_element();
+            root = root.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let size = pill.layout_as_root(
+                            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                            window,
+                            cx,
                         );
-                    pill.prepaint_at(origin, window, cx);
-                    pill
-                },
-                |_, mut pill, window, cx| pill.paint(window, cx),
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        );
+                        let place = |cursor: Pixels, extent: Pixels, limit: Pixels, gap: Pixels| {
+                            let after = cursor + gap;
+                            let before = cursor - gap - extent;
+                            let start = if after + extent <= limit {
+                                after
+                            } else {
+                                before
+                            };
+                            start.clamp(px(0.0), (limit - extent).max(px(0.0)))
+                        };
+                        let origin = bounds.origin
+                            + point(
+                                place(pos.x, size.width, bounds.size.width, px(14.0)),
+                                place(pos.y, size.height, bounds.size.height, px(18.0)),
+                            );
+                        pill.prepaint_at(origin, window, cx);
+                        pill
+                    },
+                    |_, mut pill, window, cx| pill.paint(window, cx),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        }
     }
 
     root.into_any_element()
@@ -406,28 +415,80 @@ fn guide_schematic_icon(scope: GuideClusterScope, physical_side: Option<DockSide
     Icon::default().data(bytes)
 }
 
-fn drag_hint<'a>(labels: &'a super::DockSkinLabels, ctx: &OverlayRenderContext<'_>) -> &'a str {
-    if ctx.hover_state == Some(DragHoverState::ForeignWindow) {
-        labels.another_window.as_ref()
-    } else if ctx.hover_state == Some(DragHoverState::OutsideWorkspace) {
-        labels.outside_workspace.as_ref()
-    } else if ctx.hover_state == Some(DragHoverState::PolicyRejected) || !ctx.overlay.drop_allowed {
-        labels.drop_not_allowed.as_ref()
-    } else if ctx.drag_modifiers.suppress_docking || ctx.overlay.floating_preview.is_some() {
-        if !ctx.drag_modifiers.suppress_docking {
-            labels.float_hint.as_ref()
-        } else if ctx.docking_with_shift {
-            labels.hold_shift_to_dock_hint.as_ref()
-        } else {
-            labels.release_shift_to_dock_hint.as_ref()
-        }
-    } else if !ctx.can_float {
-        labels.dock_hint.as_ref()
-    } else if ctx.docking_with_shift {
-        labels.release_shift_to_float_hint.as_ref()
-    } else {
-        labels.hold_shift_to_float_hint.as_ref()
+fn resolved_drag_hint(
+    skin: &ResolvedMetrics,
+    ctx: &OverlayRenderContext<'_>,
+) -> Option<DragHintKind> {
+    if !ctx.overlay.is_external_drag
+        && let ResolvedDragHint::Resolved(hint) = skin.drag_hint.get()
+    {
+        return hint;
     }
+    classify_drag_hint(ctx)
+}
+
+fn classify_drag_hint(ctx: &OverlayRenderContext<'_>) -> Option<DragHintKind> {
+    if matches!(
+        ctx.hover_state,
+        Some(DragHoverState::OwnChrome | DragHoverState::OutsideWorkspace)
+    ) {
+        None
+    } else if matches!(
+        ctx.hover_state,
+        Some(DragHoverState::ForeignWindow | DragHoverState::PolicyRejected)
+    ) || !ctx.overlay.drop_allowed
+    {
+        Some(DragHintKind::DropRejected)
+    } else if ctx.drag_modifiers.suppress_docking && ctx.docking_with_shift {
+        Some(DragHintKind::HoldShiftToDock)
+    } else if ctx.drag_modifiers.suppress_docking || ctx.overlay.floating_preview.is_some() {
+        Some(DragHintKind::ReleaseToFloat)
+    } else if !ctx.can_float {
+        None
+    } else if ctx.docking_with_shift {
+        Some(DragHintKind::ReleaseToFloat)
+    } else {
+        Some(DragHintKind::HoldShiftToFloat)
+    }
+}
+
+fn drag_hint_for_kind<'a>(
+    labels: &'a super::DockSkinLabels,
+    kind: Option<DragHintKind>,
+    ctx: &OverlayRenderContext<'_>,
+) -> &'a str {
+    match kind {
+        None if ctx.hover_state == Some(DragHoverState::OutsideWorkspace) => {
+            labels.outside_workspace.as_ref()
+        }
+        None => labels.dock_hint.as_ref(),
+        Some(DragHintKind::DropRejected)
+            if ctx.hover_state == Some(DragHoverState::ForeignWindow) =>
+        {
+            labels.another_window.as_ref()
+        }
+        Some(DragHintKind::DropRejected) => labels.drop_not_allowed.as_ref(),
+        Some(DragHintKind::HoldShiftToDock) => labels.hold_shift_to_dock_hint.as_ref(),
+        Some(DragHintKind::HoldShiftToFloat) => labels.hold_shift_to_float_hint.as_ref(),
+        Some(DragHintKind::ReleaseToPopOut) => labels.provisional_ghost_hint.as_ref(),
+        Some(DragHintKind::AltToRedock) => labels.dock_back.as_ref(),
+        Some(DragHintKind::ReleaseToFloat) => {
+            if ctx.drag_modifiers.suppress_docking {
+                labels.release_shift_to_dock_hint.as_ref()
+            } else if ctx.overlay.floating_preview.is_some() {
+                labels.float_hint.as_ref()
+            } else if ctx.docking_with_shift {
+                labels.release_shift_to_float_hint.as_ref()
+            } else {
+                labels.float_hint.as_ref()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn drag_hint<'a>(labels: &'a super::DockSkinLabels, ctx: &OverlayRenderContext<'_>) -> &'a str {
+    drag_hint_for_kind(labels, classify_drag_hint(ctx), ctx)
 }
 
 #[cfg(test)]
@@ -505,5 +566,17 @@ mod tests {
         };
         ctx.overlay = &preview;
         assert_eq!(drag_hint(&labels, &ctx), "浮动");
+        assert_eq!(
+            drag_hint_for_kind(&labels, Some(DragHintKind::ReleaseToPopOut), &ctx),
+            "松开以弹出"
+        );
+        assert_eq!(
+            drag_hint_for_kind(&labels, Some(DragHintKind::AltToRedock), &ctx),
+            labels.dock_back.as_ref()
+        );
+        assert_eq!(
+            drag_hint_for_kind(&labels, Some(DragHintKind::DropRejected), &ctx),
+            "禁止放置"
+        );
     }
 }

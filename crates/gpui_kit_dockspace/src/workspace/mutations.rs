@@ -323,15 +323,32 @@ impl DockWorkspace {
         Ok(changed)
     }
 
+    fn run_workspace_transition<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Dockspace) -> Result<R, DockError>,
+    ) -> Result<R, DockError> {
+        self.ensure_bound_core(cx);
+        let slots = self.existing_window_slots();
+        let (result, plan) = self.session.run_workspace_transition(
+            &mut self.dockspace,
+            &mut self.close,
+            &slots,
+            None,
+            apply,
+        )?;
+        self.finish_workspace_transition(plan, cx);
+        self.sync_and_notify(cx);
+        Ok(result)
+    }
+
     /// Replaces the docking layout and reconciles its windows.
     pub fn reset_layout(
         &mut self,
         layout: DockLayout,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
-        self.dockspace.reset_layout(layout)?;
-        self.sync_and_notify(cx);
-        Ok(())
+        self.run_workspace_transition(cx, |dockspace| dockspace.reset_layout(layout))
     }
 
     /// Moves a tab to a different index in its current container.
@@ -413,7 +430,7 @@ impl DockWorkspace {
         if resizing && !self.dockspace.is_resizing() {
             self.clear_gesture_state();
         }
-        self.resize_hover = None;
+        self.resize_hover.reset();
         self.hovered_tab = None;
         self.measured_tab_bars.remove(&surface);
         if let Some(instance) = self.current_surface_instance(surface)
@@ -663,9 +680,7 @@ impl DockWorkspace {
         is_known: impl FnMut(&ExternalKey) -> bool,
         cx: &mut Context<Self>,
     ) -> Result<RestoreReport, DockError> {
-        let report = self.dockspace.load_document(doc, keys, is_known)?;
-        self.sync_and_notify(cx);
-        Ok(report)
+        self.load_document_with_policy(doc, keys, UnknownKeyPolicy::KeepVisible, is_known, cx)
     }
 
     /// Restores a [`DockDocument`] using an explicit [`UnknownKeyPolicy`] (`feature = "serde"`),
@@ -680,10 +695,8 @@ impl DockWorkspace {
         is_known: impl FnMut(&ExternalKey) -> bool,
         cx: &mut Context<Self>,
     ) -> Result<RestoreReport, DockError> {
-        let report =
-            self.dockspace
-                .load_document_with_policy(doc, keys, unknown_policy, is_known)?;
-        self.sync_and_notify(cx);
-        Ok(report)
+        self.run_workspace_transition(cx, |dockspace| {
+            dockspace.load_document_with_policy(doc, keys, unknown_policy, is_known)
+        })
     }
 }

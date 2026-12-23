@@ -32,7 +32,7 @@ use crate::multiview_bridge::{logical_to_bounds, point_to_logical};
 use crate::panel::DockPanelHandle;
 use crate::skin::{
     DockChromeSkin, EdgeDockStripContext, FloatingChromeContext, OverlayRenderContext,
-    ResolvedMetrics, StyleScope, TabBarRenderContext, TabSlotRecorder,
+    ResolvedDragHint, ResolvedMetrics, StyleScope, TabBarRenderContext, TabSlotRecorder,
 };
 use crate::workspace::{DockWorkspace, FocusOwner, MeasuredTabBar, SurfaceInstance};
 
@@ -495,6 +495,12 @@ impl Element for DockspaceElement {
             // for outside/foreign drags, never the previous surface's guides or preview.
             let outside = SolvedOverlay::rejected();
             let ws = self.workspace.read(cx);
+            chrome.style.drag_hint.set(
+                ws.active_drag_pill()
+                    .map_or(ResolvedDragHint::Unresolved, |pill| {
+                        ResolvedDragHint::Resolved(pill.hint)
+                    }),
+            );
             let context = layout
                 .overlay
                 .as_ref()

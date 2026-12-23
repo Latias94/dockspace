@@ -11,10 +11,10 @@ use dockspace::DesktopDragInput;
 use dockspace::ViewportPlacement;
 use dockspace::{
     ActiveResizeTarget, ChromeInsets, ClosePlan, ContainerChromeQuery, DockError, DockEvent,
-    DockLayout, DockPolicy, Dockspace, DragModifiers, ExternalDropTarget, FloatingChromeQuery,
-    FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics, LogicalRect, MAIN_SURFACE,
-    NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind, SurfaceLayout, TabDropSlot,
-    TabKey,
+    DockLayout, DockPolicy, Dockspace, DragModifiers, DragStatus, ExternalDropTarget,
+    FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
+    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind,
+    SurfaceLayout, TabDropSlot, TabKey, WorkspaceInstanceId,
 };
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
@@ -28,7 +28,9 @@ use crate::skin::{DockChromeSkin, GpuiKitDockSkin};
 use dockspace_host::close::{
     CloseConflictPolicy, CloseCoordinator, ExplicitMainRootClosePolicy, PopOutCloseBehavior,
 };
-use dockspace_host::session::{CoreBinding, HostSession};
+use dockspace_host::gesture::GestureCoordinator;
+use dockspace_host::session::{HostSession, ReconcilePlan, SessionState};
+use dockspace_host::timing::{DEFAULT_HOVER_REVEAL_DELAY, HoverRevealTimer};
 
 mod close;
 mod drag_targets;
@@ -56,9 +58,29 @@ use tab_press::PressTarget;
 pub(crate) use tab_press::TabPressPart;
 
 struct ResizeHover {
-    instance: SurfaceInstance,
-    target: ActiveResizeTarget,
-    timer: Option<Task<()>>,
+    timer: HoverRevealTimer<(SurfaceInstance, ActiveResizeTarget)>,
+    hovered: Option<(SurfaceInstance, ActiveResizeTarget)>,
+    wake: Option<(Duration, Task<()>)>,
+}
+
+impl ResizeHover {
+    const fn new() -> Self {
+        Self {
+            timer: HoverRevealTimer::new(DEFAULT_HOVER_REVEAL_DELAY),
+            hovered: None,
+            wake: None,
+        }
+    }
+
+    fn reset(&mut self) -> bool {
+        self.wake = None;
+        self.hovered = None;
+        self.timer.reset()
+    }
+
+    fn hovered_instance(&self) -> Option<SurfaceInstance> {
+        self.hovered.as_ref().map(|(instance, _)| *instance)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -117,9 +139,9 @@ type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
 /// Shared GPUI entity owning a `dockspace` workspace, registered [`DockPanel`](crate::DockPanel) views,
 /// chrome skin, active gestures, and all open OS windows (main + pop-outs).
 pub struct DockWorkspace {
-    bound_core: CoreBinding,
+    session: SessionState,
+    bound_workspace: WorkspaceInstanceId,
     primary: SurfaceId,
-    host_session: HostSession,
     dockspace: Dockspace,
     panels: Rc<BTreeMap<ItemId, DockPanelHandle>>,
     skin: Arc<dyn DockChromeSkin>,
@@ -139,6 +161,7 @@ pub struct DockWorkspace {
     surface_windows: BTreeMap<SurfaceId, SurfaceWindowState>,
     next_surface_instance: u64,
     close: CloseCoordinator,
+    gestures: GestureCoordinator,
     live_preview_mount: Option<LivePreviewMount>,
     last_layouts: BTreeMap<SurfaceId, Rc<SurfaceLayout>>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
@@ -155,9 +178,10 @@ pub struct DockWorkspace {
     active_resize_cursor: Option<CursorStyle>,
     active_drag_title: SharedString,
     active_drag_modifiers: DragModifiers,
+    active_drag_status: Option<DragStatus>,
     drag_pointer: Option<(SurfaceId, Point<Pixels>)>,
     last_pointer_state: Option<(SurfaceInstance, Point<Pixels>)>,
-    resize_hover: Option<ResizeHover>,
+    resize_hover: ResizeHover,
     close_plan_handler: Option<ClosePlanHandler>,
     primary_close: Option<PrimaryClose>,
     external_drop_handler: Option<ExternalDropHandler>,
@@ -240,9 +264,9 @@ impl DockWorkspace {
             });
 
             Self {
-                bound_core: CoreBinding::capture(&dockspace),
+                session: SessionState::new(&dockspace),
+                bound_workspace: dockspace.instance_id(),
                 primary: dockspace.primary_surface(),
-                host_session: HostSession::default(),
                 dockspace,
                 panels: Rc::new(BTreeMap::new()),
                 skin: Arc::new(GpuiKitDockSkin::default()),
@@ -266,6 +290,7 @@ impl DockWorkspace {
                     CloseConflictPolicy::BlockAll,
                     ExplicitMainRootClosePolicy::Allow,
                 ),
+                gestures: GestureCoordinator::default(),
                 live_preview_mount: None,
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
@@ -282,9 +307,10 @@ impl DockWorkspace {
                 active_resize_cursor: None,
                 active_drag_title: SharedString::default(),
                 active_drag_modifiers: DragModifiers::default(),
+                active_drag_status: None,
                 drag_pointer: None,
                 last_pointer_state: None,
-                resize_hover: None,
+                resize_hover: ResizeHover::new(),
                 close_plan_handler: None,
                 primary_close: None,
                 external_drop_handler: None,
@@ -528,7 +554,7 @@ impl DockWorkspace {
         }
         // The caller can take the bound controller with mem::replace and then
         // reinstall it. Cancel the batch on its owner, never on the placeholder.
-        if self.dockspace.instance_id() == self.bound_core.workspace {
+        if self.dockspace.instance_id() == self.bound_workspace {
             self.cancel_primary_close();
         }
         self.dockspace = dockspace;
@@ -540,12 +566,16 @@ impl DockWorkspace {
     /// Returns the current host session for lifecycle tests.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub const fn host_session(&self) -> u64 {
-        self.host_session.generation()
+    pub fn host_session(&self) -> u64 {
+        self.session.session().generation()
+    }
+
+    pub(super) fn current_session(&self) -> HostSession {
+        self.session.session()
     }
 
     fn core_is_current(&self) -> bool {
-        self.bound_core == CoreBinding::capture(&self.dockspace)
+        self.session.is_current(&self.dockspace)
     }
 
     pub(crate) fn ensure_bound_core(&mut self, cx: &mut Context<Self>) {
@@ -668,18 +698,16 @@ impl DockWorkspace {
             detached: self.live_preview_mount.as_ref(),
         };
         #[cfg(feature = "motion")]
-        let motion = (self.motion_settings.mode != MotionMode::Off)
-            .then(|| self.effective_motion_preference(cx))
-            .filter(|preference| match preference {
-                MotionPreference::Full => true,
-                MotionPreference::Reduced => false,
-                MotionPreference::Unknown => !self.motion_settings.unknown_prefers_reduced_motion,
-            })
-            .map(|preference| MotionFrame {
-                now: self.now(cx),
-                settings: self.motion_settings,
-                preference,
-            });
+        let motion = {
+            let preference = self.effective_motion_preference(cx);
+            self.dockspace
+                .effective_motion_enabled(Some(self.motion_settings), preference)
+                .then(|| MotionFrame {
+                    now: self.now(cx),
+                    settings: self.motion_settings,
+                    preference,
+                })
+        };
         #[cfg(feature = "motion")]
         let mut solved = self.dockspace.solve_frame_animated(
             surface,
@@ -728,15 +756,30 @@ impl DockWorkspace {
     }
 
     fn begin_host_session(&mut self, cx: &mut Context<Self>) {
-        self.primary = self.dockspace.primary_surface();
-        self.host_session.advance();
         // Settle requests owned by a returning controller before rebinding its windows.
         self.close.cancel_detached_for(&mut self.dockspace);
-        self.cancel_primary_close();
-        self.bound_core = CoreBinding::capture(&self.dockspace);
+        let slots = self.existing_window_slots();
+        let ((), plan) = self
+            .session
+            .run_workspace_transition(&mut self.dockspace, &mut self.close, &slots, None, |_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .expect("infallible host session install");
+        self.finish_workspace_transition(plan, cx);
+    }
+
+    pub(super) fn finish_workspace_transition(
+        &mut self,
+        plan: ReconcilePlan<Option<AnyWindowHandle>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.primary = self.dockspace.primary_surface();
+        self.bound_workspace = self.dockspace.instance_id();
+        self.close.cancel_detached_for(&mut self.dockspace);
+        self.primary_close = None;
         self.reset_interaction_state();
         self.sync_gesture_capture(cx);
-        self.rebind_surface_windows(cx);
+        self.apply_reconcile_plan(plan, cx);
     }
 
     /// Publishes semantic events and queues window effects against their exact surface instance.
@@ -746,7 +789,7 @@ impl DockWorkspace {
         }
         self.cancel_stale_primary_close();
         if self.has_active_gesture() {
-            self.resize_hover = None;
+            self.resize_hover.reset();
         }
         self.sync_gesture_capture(cx);
         self.schedule_hover_timer(cx);
@@ -804,4 +847,84 @@ pub fn compute_occlusion_bounds(
 #[must_use]
 pub const fn main_surface() -> SurfaceId {
     MAIN_SURFACE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{ClosePolicy, DockNode, DockSurface, RootId};
+    use gpui::TestAppContext;
+
+    #[gpui_kit::test]
+    fn failed_reset_layout_keeps_pending_close_and_session_intact(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let policy = DockPolicy::default().with_close(ClosePolicy::Confirm);
+        let ws = cx.update(|cx| DockWorkspace::new(layout, policy, cx).unwrap());
+        let window =
+            cx.add_window(|_, cx| crate::DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    assert!(!ws.request_primary_window_close(window, cx));
+                    let token = ws.pending_close_plans()[0].pending_items[0].token;
+                    let session_before = ws.current_session();
+
+                    let mut invalid = DockLayout::new([DockSurface::new(
+                        SurfaceId::const_new::<99>(),
+                        dockspace::DockRoot::new(
+                            RootId::const_new::<1>(),
+                            DockNode::central_tabs([item]),
+                        ),
+                    )])
+                    .unwrap();
+                    invalid.surfaces[0].id = SurfaceId::const_new::<99>();
+
+                    assert!(matches!(
+                        ws.reset_layout(invalid, cx),
+                        Err(DockError::InvalidLayout(_))
+                    ));
+                    assert_eq!(ws.current_session(), session_before);
+                    assert!(ws.dockspace().is_close_token_valid(token));
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn external_drag_tracks_active_gesture_via_coordinator(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let ws = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
+        let window =
+            cx.add_window(|_, cx| crate::DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    assert!(!ws.has_active_gesture());
+                    let origin = ws.surface_origin(MAIN_SURFACE).unwrap();
+                    let pos = gpui::point(origin.x + gpui::px(80.0), origin.y + gpui::px(80.0));
+                    let _ = ws
+                        .update_external_drag(MAIN_SURFACE, pos, None, window, cx)
+                        .unwrap();
+                    assert!(ws.has_active_gesture());
+                    assert!(ws.cancel_active_gestures(cx));
+                    assert!(!ws.has_active_gesture());
+
+                    let _ = ws
+                        .update_external_drag(MAIN_SURFACE, pos, None, window, cx)
+                        .unwrap();
+                    assert!(ws.has_active_gesture());
+                    let _ = ws.finish_external_drag(false, window, cx);
+                    assert!(!ws.has_active_gesture());
+                });
+            })
+            .unwrap();
+    }
 }
