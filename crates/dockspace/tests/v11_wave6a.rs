@@ -636,6 +636,341 @@ fn close_authority_blocks_interactive_close_of_pinned_tabs_but_allows_shutdown_a
     assert!(ds.item_location(E).is_none());
 }
 
+#[test]
+fn close_node_and_sole_item_of_pinned_layout_are_rejected_while_shutdown_succeeds() {
+    let layout = DockLayout::single(
+        DockNode::composed_tabs([
+            TabDecl::Item(A),
+            DockNode::tabs([B, C]).named_tab("PinnedSub"),
+            DockNode::tabs([D, E])
+                .with_pinned_count(1)
+                .named_tab("UnpinnedSubWithPinnedChild"),
+        ])
+        .with_pinned_count(2),
+    );
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+    let main_tabs = ds.item_location(A).unwrap().node;
+    let pinned_sub = ds.item_location(B).unwrap().node;
+    let unpinned_sub = ds.item_location(D).unwrap().node;
+
+    // CloseScope::Node on a Tabs container holding pinned tabs is rejected.
+    assert!(matches!(
+        ds.can_close_scope(CloseScope::Node(main_tabs)),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.request_interactive_close(CloseScope::Node(main_tabs)),
+        Err(DockError::PolicyRejected(_))
+    ));
+
+    // Unpinned TabKey::Layout containing a pinned child is rejected interactively.
+    let unpinned_sub_key = TabKey::Layout(unpinned_sub);
+    assert!(!ds.is_tab_pinned(main_tabs, unpinned_sub_key));
+    assert!(!ds.can_close_tab(main_tabs, unpinned_sub_key));
+    assert!(matches!(
+        ds.can_close_scope(CloseScope::Node(unpinned_sub)),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.request_interactive_close(CloseScope::Node(unpinned_sub)),
+        Err(DockError::PolicyRejected(_))
+    ));
+
+    // Closing B inside 2-item pinned layout tab [B, C] is allowed while C survives.
+    assert!(ds.can_close_item(B).is_ok());
+    let res = ds.request_interactive_close(CloseScope::Item(B)).unwrap();
+    assert_eq!(res.outcome, CloseOutcome::Closed { items: vec![B] });
+
+    // Now C is the sole surviving item inside the pinned layout tab -> interactive close rejected!
+    assert!(!ds.is_tab_pinned(pinned_sub, C.into()));
+    assert!(!ds.can_close_tab(pinned_sub, C.into()));
+    assert!(matches!(
+        ds.can_close_item(C),
+        Err(DockError::PolicyRejected(
+            "cannot close the last item of a pinned layout tab"
+        ))
+    ));
+    assert!(matches!(
+        ds.request_interactive_close(CloseScope::Item(C)),
+        Err(DockError::PolicyRejected(
+            "cannot close the last item of a pinned layout tab"
+        ))
+    ));
+    assert!(ds.item_location(C).is_some());
+
+    // Shutdown authority still permits closing C and the full surface cleanly.
+    assert!(ds.can_close_for_shutdown(CloseScope::Item(C)).is_ok());
+    assert!(ds.can_close_for_shutdown(CloseScope::Surface(S)).is_ok());
+    let SurfaceCloseStart::Immediate { closed_items } = ds.begin_surface_close_batch([S]).unwrap()
+    else {
+        panic!("expected immediate shutdown close");
+    };
+    assert!(closed_items.contains(&C));
+    assert!(ds.item_location(C).is_none());
+}
+
+#[test]
+fn pinning_invalidates_pending_interactive_close_plans_but_preserves_shutdown_batch() {
+    let pop_surf = SurfaceId::const_new::<2>();
+    let pop_root = RootId::const_new::<2>();
+    let main_surface = DockSurface::new(
+        S,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::composed_tabs([
+                TabDecl::Item(A),
+                DockNode::tabs([B, C]).named_tab("Sub"),
+                TabDecl::Item(D),
+            ]),
+        ),
+    );
+    let pop_surface = DockSurface::new(pop_surf, DockRoot::new(pop_root, DockNode::tabs([E, F])));
+    let mut ds = Dockspace::from_layout(
+        DockLayout::new([main_surface, pop_surface]).unwrap(),
+        DockPolicy::default().with_close(ClosePolicy::Confirm),
+    )
+    .unwrap();
+    let main_tabs = ds.item_location(A).unwrap().node;
+    let sub_node = ds.item_location(B).unwrap().node;
+    let pop_tabs = ds.item_location(E).unwrap().node;
+
+    // 1. Pending interactive close on direct item A -> pin A -> token invalidated, A stays open.
+    let CloseOutcome::Pending(item_plan) = ds
+        .request_interactive_close(CloseScope::Item(A))
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected pending item close plan");
+    };
+    let item_token = item_plan.pending_items[0].token;
+    assert!(ds.is_close_token_valid(item_token));
+
+    ds.pin_tab(main_tabs, A.into()).unwrap();
+    assert!(!ds.is_close_token_valid(item_token));
+    assert_eq!(
+        ds.resolve_close(item_token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.item_location(A).is_some());
+
+    // Unpinning does not revive the discarded token.
+    ds.unpin_tab(main_tabs, A.into()).unwrap();
+    assert!(!ds.is_close_token_valid(item_token));
+
+    // 2. Pending interactive close on TabKey::Layout -> pin layout tab -> token invalidated.
+    let CloseOutcome::Pending(layout_plan) = ds
+        .request_interactive_close(CloseScope::Node(sub_node))
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected pending layout close plan");
+    };
+    let layout_token = layout_plan.pending_items[0].token;
+    assert!(ds.is_close_token_valid(layout_token));
+
+    ds.pin_tab(main_tabs, TabKey::Layout(sub_node)).unwrap();
+    assert!(!ds.is_close_token_valid(layout_token));
+    assert_eq!(
+        ds.resolve_close(layout_token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.item_location(B).is_some());
+    assert!(ds.item_location(C).is_some());
+
+    // 3. Pending interactive close on item B inside pinned [B, C] -> remove C -> B is now sole
+    //    survivor -> pending token becomes stale!
+    let CloseOutcome::Pending(sub_item_plan) = ds
+        .request_interactive_close(CloseScope::Item(B))
+        .unwrap()
+        .outcome
+    else {
+        panic!("expected pending sub-item close plan");
+    };
+    let sub_item_token = sub_item_plan.pending_items[0].token;
+    assert!(ds.is_close_token_valid(sub_item_token));
+    assert!(ds.remove_item(C).unwrap());
+    assert!(!ds.is_close_token_valid(sub_item_token));
+    assert_eq!(
+        ds.resolve_close(sub_item_token, CloseDecision::Approve),
+        CloseResolution::Stale
+    );
+    assert!(ds.item_location(B).is_some());
+
+    // 4. Shutdown SurfaceCloseBatch stays valid after pinning and unpinning tabs on the surface.
+    let SurfaceCloseStart::Pending {
+        mut batch,
+        new_plans,
+    } = ds.begin_surface_close_batch([pop_surf]).unwrap()
+    else {
+        panic!("expected pending surface close batch");
+    };
+    ds.pin_tab(pop_tabs, E.into()).unwrap();
+    assert!(batch.is_current(&ds, &[pop_surf]));
+    ds.unpin_tab(pop_tabs, E.into()).unwrap();
+    assert!(batch.is_current(&ds, &[pop_surf]));
+    ds.pin_tab(pop_tabs, F.into()).unwrap();
+    assert!(batch.is_current(&ds, &[pop_surf]));
+    for token in new_plans
+        .iter()
+        .flat_map(|p| p.pending_items.iter().map(|item| item.token))
+    {
+        assert!(batch.approve_token(token));
+    }
+    let closed = batch.commit(&mut ds, &[pop_surf]).unwrap();
+    assert_eq!(closed.len(), 2);
+    assert!(ds.item_location(E).is_none());
+    assert!(ds.item_location(F).is_none());
+}
+
+#[test]
+fn dragging_pinned_tab_onto_own_container_center_preserves_pin_state() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C]).with_pinned_count(2)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    let solved = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    let content_center = solved.tabs(tabs).unwrap().content_bounds.center();
+
+    // Drag pinned tab A onto its own container's DropZone::Center.
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs,
+            key: A.into(),
+        },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    let upd = DragUpdate::local(S, content_center, work(), LTR, Duration::ZERO);
+    let status = ds.update_drag(&upd, &DefaultMetrics).unwrap();
+    assert_eq!(
+        status.target,
+        Some(DragTarget::Node {
+            surface: S,
+            node: tabs,
+            zone: DropZone::Center,
+        })
+    );
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+
+    // A stays pinned inside the pinned prefix (reordered to index 1, still before unpinned C).
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![(B.into(), true), (A.into(), true), (C.into(), false)]
+    );
+    assert_eq!(ds.pinned_tab_count(tabs), 2);
+    assert!(ds.is_tab_pinned(tabs, A.into()));
+}
+
+#[test]
+fn layout_history_ignores_aborted_transaction_stamps_and_captures_real_edit() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C]).with_selected(0)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    let mut hist = LayoutHistory::with_initial(8, &ds);
+    assert_eq!(hist.len(), 1);
+
+    // 1. Mutate + record(staged) inside a rolled-back transaction at durable_version == 2.
+    let err = ds.try_transaction_with_error(|staged| {
+        staged.select_tab(tabs, B.into()).unwrap();
+        assert!(hist.record(staged));
+        Err::<(), &'static str>("rollback")
+    });
+    assert_eq!(err, Err("rollback"));
+    assert_eq!(ds.selected_tab(tabs), Some(A.into()));
+
+    // Perform a DIFFERENT real durable edit L3 at the exact same durable_version == 2.
+    ds.select_tab(tabs, C.into()).unwrap();
+    assert!(hist.record(&ds));
+    assert_eq!(hist.current(), Some(&ds.to_layout()));
+    assert!(!hist.record(&ds)); // committed fast path still deduplicates
+
+    // 2. apply_undo(staged) inside a rolled-back transaction must not poison subsequent record.
+    let err = ds.try_transaction_with_error(|staged| {
+        assert!(hist.apply_undo(staged).unwrap());
+        Err::<(), &'static str>("rollback-undo")
+    });
+    assert_eq!(err, Err("rollback-undo"));
+    // Real durable edit on ds at the exact same durable_version that staged reached!
+    ds.pin_tab(tabs, C.into()).unwrap();
+    assert!(hist.record(&ds));
+    assert_eq!(hist.current(), Some(&ds.to_layout()));
+}
+
+#[test]
+fn empty_or_whitespace_explicit_titles_fall_back_to_active_item() {
+    let fl_id = FloatingId::const_new::<20>();
+    let fl_root = RootId::const_new::<21>();
+    let surface = DockSurface::new(
+        S,
+        DockRoot::new(
+            MAIN_ROOT,
+            DockNode::composed_tabs([
+                TabDecl::Layout {
+                    title: "   ".into(),
+                    node: Box::new(DockNode::tabs([A, B]).with_selected(1)),
+                },
+                TabDecl::Layout {
+                    title: String::new(),
+                    node: Box::new(DockNode::pane(C)),
+                },
+            ]),
+        )
+        .with_title("  \t "),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, DockNode::tabs([D])).with_title("   "),
+        rect(40.0, 40.0, 240.0, 180.0),
+    ));
+    let ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let main_tabs = ds.tabs_members(ds.item_location(A).unwrap().node).unwrap();
+    assert_eq!(main_tabs.len(), 2);
+    let sub_ab = ds.item_location(A).unwrap().node;
+    let sub_c = ds.item_location(C).unwrap().node;
+    let outer_tabs = ds
+        .solve(S, work(), LTR, &DefaultMetrics)
+        .unwrap()
+        .main
+        .unwrap()
+        .tabs
+        .into_iter()
+        .find(|t| t.members.iter().any(|m| m.key == TabKey::Layout(sub_ab)))
+        .unwrap()
+        .node;
+
+    // Whitespace / empty layout tab titles fall back to their active items (B and C).
+    assert_eq!(
+        ds.drag_title_source(DragSource::Tab {
+            tabs: outer_tabs,
+            key: TabKey::Layout(sub_ab),
+        }),
+        Some(TitleSource::Item(B))
+    );
+    assert_eq!(
+        ds.drag_title_source(DragSource::Tab {
+            tabs: outer_tabs,
+            key: TabKey::Layout(sub_c),
+        }),
+        Some(TitleSource::Item(C))
+    );
+
+    // Whitespace root / surface / floating titles also fall back to their active item.
+    assert_eq!(ds.root_title_source(MAIN_ROOT), Some(TitleSource::Item(B)));
+    assert_eq!(ds.surface_title_source(S), Some(TitleSource::Item(B)));
+    assert_eq!(ds.root_title_source(fl_root), Some(TitleSource::Item(D)));
+    assert_eq!(
+        ds.drag_title_source(DragSource::Floating(fl_id)),
+        Some(TitleSource::Item(D))
+    );
+}
+
 #[cfg(feature = "serde")]
 fn build_balanced(start: u64, end: u64, depth: usize, keys: &mut ItemKeyMap) -> DockNode {
     if start == end {

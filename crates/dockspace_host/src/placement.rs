@@ -13,7 +13,7 @@ const DISPLAY_MATCH_TOLERANCE: f64 = 4.0;
 const FALLBACK_OFFSET: f64 = 48.0;
 
 fn effective_scale(scale: f64) -> f64 {
-    if scale.is_finite() {
+    if scale.is_finite() && scale > 0.0 {
         scale.max(MIN_SCALE)
     } else {
         1.0

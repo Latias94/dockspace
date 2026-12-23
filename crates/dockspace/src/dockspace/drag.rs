@@ -385,7 +385,29 @@ impl Dockspace {
                 surface,
                 node,
                 zone,
-            } => self.commit_node_drop(source, surface, node, zone, None, merge_tabs),
+            } => {
+                if zone == DropZone::Center
+                    && let DragSource::Tab { tabs, key } = source
+                    && tabs == node
+                {
+                    self.validate_node_drop(surface, node)?;
+                    self.validate_dock_target(source, node, zone)?;
+                    let mut staged = self.committed_tree_clone();
+                    staged.reorder_tab(tabs, key, usize::MAX)?;
+                    if staged.is_tab_key_visible(key) {
+                        staged.select_tab(tabs, key)?;
+                    }
+                    let changes = if matches!(self.zoomed(surface), Some(ZoomTarget::Item(_))) {
+                        let moved_items = collect_source_items(&self.tree, source);
+                        self.commit_dock_edit_revealing_payload(staged, surface, &moved_items)?
+                    } else {
+                        self.commit_structural_edit(staged)?
+                    };
+                    self.bump_revision(changes);
+                    return Ok(DragCommitOutcome::Docked);
+                }
+                self.commit_node_drop(source, surface, node, zone, None, merge_tabs)
+            }
             DragTarget::RootEdge {
                 surface,
                 root,

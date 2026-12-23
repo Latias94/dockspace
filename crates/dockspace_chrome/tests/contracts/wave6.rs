@@ -142,6 +142,24 @@ fn theme_enums_sanitizers_and_palette_tokens_work_deterministically() {
         sanitize_non_negative_or_default_f32(f32::NAN, 30.0, 96.0),
         30.0
     );
+    // Out-of-range finite fallback and non-finite fallback clamp safely into bounds.
+    assert_eq!(sanitize_bounded_f32(f32::NAN, 50.0, 1.0, 10.0), 10.0);
+    assert_eq!(sanitize_bounded_f32(f32::INFINITY, -5.0, 1.0, 10.0), 1.0);
+    assert_eq!(sanitize_bounded_f32(f32::NAN, f32::NAN, 2.0, 10.0), 2.0);
+    assert_eq!(sanitize_bounded_f64(f64::NAN, 50.0, 1.0, 10.0), 10.0);
+    assert_eq!(
+        sanitize_bounded_f64(f64::NEG_INFINITY, f64::INFINITY, 3.0, 10.0),
+        3.0
+    );
+    assert_eq!(
+        sanitize_non_negative_or_default_f32(f32::NAN, 200.0, 96.0),
+        96.0
+    );
+    assert_eq!(sanitize_non_negative_or_default_f32(-1.0, -5.0, 96.0), 0.0);
+    assert_eq!(
+        sanitize_non_negative_or_default_f32(f32::NAN, f32::NAN, 96.0),
+        0.0
+    );
 
     let defaults = TabStripConfig::default();
     let dirty = TabStripConfig {
@@ -186,6 +204,37 @@ fn theme_enums_sanitizers_and_palette_tokens_work_deterministically() {
     assert_eq!(inverted_min.max_tab_width, 200.0);
     assert_eq!(inverted_min.pinned_min_tab_width, Some(200.0));
     assert_eq!(inverted_min.pinned_max_tab_width, Some(200.0));
+
+    // All 7 spacing/extent fields stay clamped inside [0.0, max_spacing] even when inputs are
+    // non-finite and defaults exceed max_spacing or are non-finite.
+    let huge_defaults = TabStripConfig {
+        tab_horizontal_padding: 80.0,
+        close_button_extent: 80.0,
+        overflow_button_extent: 80.0,
+        spacing: f64::NAN,
+        action_spacing: -10.0,
+        leading_slot_spacing: f64::INFINITY,
+        status_slot_spacing: 50.0,
+        ..defaults
+    };
+    let non_finite_spacings = TabStripConfig {
+        tab_horizontal_padding: f64::NAN,
+        close_button_extent: f64::INFINITY,
+        overflow_button_extent: f64::NEG_INFINITY,
+        spacing: f64::NAN,
+        action_spacing: f64::NAN,
+        leading_slot_spacing: f64::INFINITY,
+        status_slot_spacing: f64::NEG_INFINITY,
+        ..defaults
+    }
+    .sanitized(huge_defaults, 4096.0, 10.0, 1.0);
+    assert_eq!(non_finite_spacings.tab_horizontal_padding, 10.0);
+    assert_eq!(non_finite_spacings.close_button_extent, 10.0);
+    assert_eq!(non_finite_spacings.overflow_button_extent, 10.0);
+    assert_eq!(non_finite_spacings.spacing, 0.0);
+    assert_eq!(non_finite_spacings.action_spacing, 0.0);
+    assert_eq!(non_finite_spacings.leading_slot_spacing, 0.0);
+    assert_eq!(non_finite_spacings.status_slot_spacing, 10.0);
 
     let dark = PaletteSeeds::dark();
     let light = PaletteSeeds::light();
@@ -578,4 +627,155 @@ fn a11y_tree_projects_regions_tabs_popups_actions_with_stable_ids_and_zero_growt
     chrome.clear_actions();
     assert_eq!(chrome.floating_actions(fl_id), []);
     assert_eq!(chrome.edge_dock_actions(left_root), []);
+}
+
+#[test]
+fn a11y_tablist_children_compute_per_element_occlusion_and_edge_dock_handle_respects_resizing() {
+    let item = |i| ItemId::try_new(i).unwrap();
+    let left_root = RootId::const_new::<30>();
+    let right_root = RootId::const_new::<31>();
+    let fl_id = FloatingId::const_new::<40>();
+    let fl_root = RootId::const_new::<41>();
+
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1), item(2), item(3)])),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(left_root, DockNode::tabs([item(4)])),
+            160.0,
+        )
+        .with_open(true),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Right,
+            DockRoot::new(right_root, DockNode::tabs([item(5)])),
+            160.0,
+        )
+        .with_open(false)
+        .with_collapsed_strip(16.0),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, DockNode::tabs([item(6)])),
+        // Covers the right half of the main tab header (x in 460..944, y in 0..60),
+        // leaving leading action, tab 1, and edge-dock handles uncovered while covering tab 3 and trailing action.
+        rect(460.0, 0.0, 484.0, 60.0),
+    ));
+
+    let mut policy = DockPolicy::new();
+    policy.locked = true;
+    policy.allow_resizing = true;
+    let mut ds = Dockspace::from_layout(DockLayout::new([surface]).unwrap(), policy).unwrap();
+    let solved = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 960.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+
+    let main_tabs = &solved.main.as_ref().unwrap().tabs[0];
+    let main_node = main_tabs.node;
+    let header = main_tabs.header_bounds.unwrap();
+    let mut chrome = ChromeSurfaceState::default();
+    let strip = TabStripRequest::new(header, &main_tabs.members)
+        .leading_actions(&[HeaderActionSlot::new(HeaderActionId::Pin, 24.0, 10)])
+        .trailing_actions(&[HeaderActionSlot::new(HeaderActionId::PaneMenu, 24.0, 10)])
+        .config(TabStripConfig {
+            min_tab_width: 140.0,
+            max_tab_width: 140.0,
+            ..TabStripConfig::default()
+        })
+        .solve(|_| TabMeasurement::new(100.0).with_closable(true));
+    assert_eq!(strip.tabs.len(), 3);
+    // Confirm test geometry: tab 1 is strictly left of x=460, tab 3 & trailing action are strictly inside [460, 780].
+    assert!(strip.tabs[0].visible_bounds.max().x() < 460.0);
+    assert!(strip.tabs[2].visible_bounds.x() >= 460.0);
+    assert!(strip.trailing_actions[0].bounds.x() >= 460.0);
+    chrome.set_strip(MAIN_SURFACE, main_node, strip);
+
+    let mut tree = A11yTree::new();
+    tree.project_into(&ds, &solved, Some(&chrome));
+
+    // Per-element occlusion inside TabList: leading action & tab 1 uncovered; tab 3, its close button, & trailing action occluded.
+    let leading_idx = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::TabStrip(main_node),
+            HeaderActionId::Pin,
+        ))
+        .unwrap();
+    let tab1_idx = tree
+        .find(A11yIdentity::Tab(main_node, TabKey::Item(item(1))))
+        .unwrap();
+    let tab3_idx = tree
+        .find(A11yIdentity::Tab(main_node, TabKey::Item(item(3))))
+        .unwrap();
+    let tab3_close_idx = tree
+        .find(A11yIdentity::TabCloseButton(
+            main_node,
+            TabKey::Item(item(3)),
+        ))
+        .unwrap();
+    let trailing_idx = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::TabStrip(main_node),
+            HeaderActionId::PaneMenu,
+        ))
+        .unwrap();
+    assert!(!tree.nodes[leading_idx].state.occluded);
+    assert!(tree.nodes[leading_idx].state.focusable);
+    assert!(!tree.nodes[tab1_idx].state.occluded);
+    assert!(tree.nodes[tab1_idx].state.focusable);
+    assert!(tree.nodes[tab3_idx].state.occluded);
+    assert!(!tree.nodes[tab3_idx].state.focusable);
+    assert!(tree.nodes[tab3_close_idx].state.occluded);
+    assert!(!tree.nodes[tab3_close_idx].state.focusable);
+    assert!(tree.nodes[trailing_idx].state.occluded);
+    assert!(!tree.nodes[trailing_idx].state.focusable);
+
+    // EdgeDockHandle with policy.locked = true and allow_resizing = true:
+    // open left drawer AND collapsed expandable right drawer handles remain enabled!
+    let left_handle = tree
+        .find(A11yIdentity::EdgeDockHandle(DockSide::Left))
+        .unwrap();
+    assert!(!tree.nodes[left_handle].state.disabled);
+    assert!(tree.nodes[left_handle].state.focusable);
+
+    let right_handle = tree
+        .find(A11yIdentity::EdgeDockHandle(DockSide::Right))
+        .unwrap();
+    assert!(!tree.nodes[right_handle].state.disabled);
+    assert!(tree.nodes[right_handle].state.focusable);
+
+    // Disabling allow_resizing disables EdgeDockHandle when projecting against a frame with handles.
+    ds.policy_mut().allow_resizing = false;
+    tree.project_into(&ds, &solved, Some(&chrome));
+    let left_handle = tree
+        .find(A11yIdentity::EdgeDockHandle(DockSide::Left))
+        .unwrap();
+    assert!(tree.nodes[left_handle].state.disabled);
+    assert!(!tree.nodes[left_handle].state.focusable);
+
+    // Collapsed non-expandable drawer (allow_edge_dock_toggle = false) disables its handle.
+    ds.policy_mut().allow_resizing = true;
+    ds.policy_mut().allow_edge_dock_toggle = false;
+    let solved_no_toggle = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 960.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    tree.project_into(&ds, &solved_no_toggle, Some(&chrome));
+    let right_handle = tree
+        .find(A11yIdentity::EdgeDockHandle(DockSide::Right))
+        .unwrap();
+    assert!(tree.nodes[right_handle].state.disabled);
+    assert!(!tree.nodes[right_handle].state.focusable);
 }

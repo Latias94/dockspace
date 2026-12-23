@@ -121,7 +121,7 @@ fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
         CHILD,
         DockRoot::new(RootId::const_new::<30>(), DockNode::tabs([item(10)])),
     );
-    let core = Dockspace::from_layout(
+    let mut core = Dockspace::from_layout(
         DockLayout::new([main_surface, child_surface]).unwrap(),
         DockPolicy::new(),
     )
@@ -252,6 +252,7 @@ fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
             drawer_style: DrawerMenuStyle::CollapseAndModeAfterZoom,
             include_pin_action: false,
             disabled_policy: DisabledPolicy::OmitDisabled,
+            ..MenuOptions::default()
         },
         &DefaultMenuHostPolicy,
     );
@@ -313,7 +314,10 @@ fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
         matches!(bare_menu[3], MenuSection::Close(ref v) if v.len() == 1 && v[0].role == MenuItemRole::Close)
     );
 
-    // 5. Floating target: single-pane includes PanelCustom, multi-pane omits it.
+    // 5. Floating target: default `floating_includes_zoom = true` emits leading Layout section
+    //    with PinTab + Zoom(Node) for single hidden-header tabs, Zoom(Item) for bare pane,
+    //    and Zoom(Root) for multi-pane; `floating_includes_zoom = false` omits Layout section.
+    let fl_tabs = core.item_location(item(6)).unwrap().node;
     let single_fl = build_menu(
         &core,
         &solved_ltr,
@@ -321,7 +325,38 @@ fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
         MenuOptions::default(),
         &DefaultMenuHostPolicy,
     );
-    assert_eq!(single_fl[1], MenuSection::PanelCustom(item(6)));
+    assert_eq!(single_fl.len(), 4);
+    assert_eq!(
+        single_fl[0],
+        MenuSection::Layout(vec![
+            MenuItem {
+                role: MenuItemRole::PinTab,
+                action: DockAction::PinTab(fl_tabs, key(6)),
+                enabled: true,
+            },
+            MenuItem {
+                role: MenuItemRole::Zoom,
+                action: DockAction::Zoom(MAIN_SURFACE, ZoomTarget::Node(fl_tabs)),
+                enabled: true,
+            },
+        ])
+    );
+    assert_eq!(single_fl[2], MenuSection::PanelCustom(item(6)));
+
+    let single_fl_no_zoom = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::Floating { id: fl_id },
+        MenuOptions {
+            floating_includes_zoom: false,
+            ..MenuOptions::default()
+        },
+        &DefaultMenuHostPolicy,
+    );
+    assert_eq!(single_fl_no_zoom.len(), 3);
+    assert!(matches!(single_fl_no_zoom[0], MenuSection::Window(_)));
+    assert_eq!(single_fl_no_zoom[1], MenuSection::PanelCustom(item(6)));
+
     let multi_fl = build_menu(
         &core,
         &solved_ltr,
@@ -329,10 +364,34 @@ fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
         MenuOptions::default(),
         &DefaultMenuHostPolicy,
     );
+    assert_eq!(
+        multi_fl[0],
+        MenuSection::Layout(vec![MenuItem {
+            role: MenuItemRole::Zoom,
+            action: DockAction::Zoom(MAIN_SURFACE, ZoomTarget::Root(fl_multi_root)),
+            enabled: true,
+        }])
+    );
     assert!(
         !multi_fl
             .iter()
             .any(|s| matches!(s, MenuSection::PanelCustom(_)))
+    );
+
+    let bare_fl_menu = build_menu(
+        &core,
+        &solved_ltr,
+        MenuTarget::Floating { id: bare_fl_id },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    assert_eq!(
+        bare_fl_menu[0],
+        MenuSection::Layout(vec![MenuItem {
+            role: MenuItemRole::Zoom,
+            action: DockAction::Zoom(MAIN_SURFACE, ZoomTarget::Item(item(9))),
+            enabled: true,
+        }])
     );
 
     // 6. TabList target exposes pinned & closable flags.
@@ -384,6 +443,75 @@ fn menus_enforce_section_order_pin_placement_rtl_drawer_styles_and_policies() {
             key: key(10)
         }
     ));
+    // Cross-surface mismatch must be rejected even when the passed surface has multiple items.
+    assert!(!pop_out_leaves_open_item(
+        &core,
+        MAIN_SURFACE,
+        DragSource::Tab {
+            tabs: child_tabs,
+            key: key(10)
+        }
+    ));
+    assert!(!pop_out_leaves_open_item(
+        &core,
+        CHILD,
+        DragSource::Tab {
+            tabs: main_tabs,
+            key: key(1)
+        }
+    ));
+
+    // 8. PanelActions during ZoomTarget::Item on a tabbed item works and uses DragSource::Tab.
+    core.zoom(MAIN_SURFACE, ZoomTarget::Item(item(2))).unwrap();
+    let zoomed_item_layout = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    let zoomed_actions = build_menu(
+        &core,
+        &zoomed_item_layout,
+        MenuTarget::PanelActions {
+            node: main_tabs,
+            key: key(2),
+        },
+        MenuOptions::default(),
+        &DefaultMenuHostPolicy,
+    );
+    assert_eq!(zoomed_actions.len(), 4);
+    assert_eq!(
+        zoomed_actions[0],
+        MenuSection::Layout(vec![MenuItem {
+            role: MenuItemRole::Unzoom,
+            action: DockAction::Unzoom(MAIN_SURFACE),
+            enabled: true,
+        }])
+    );
+    let expected_tab_source = DragSource::Tab {
+        tabs: main_tabs,
+        key: key(2),
+    };
+    assert_eq!(
+        zoomed_actions[1],
+        MenuSection::Window(vec![
+            MenuItem {
+                role: MenuItemRole::Float,
+                action: DockAction::Float(expected_tab_source),
+                enabled: true,
+            },
+            MenuItem {
+                role: MenuItemRole::PopOut,
+                action: DockAction::PopOut(expected_tab_source),
+                enabled: true,
+            },
+        ])
+    );
+    assert_eq!(zoomed_actions[2], MenuSection::PanelCustom(item(2)));
+    assert_eq!(
+        zoomed_actions[3],
+        MenuSection::Close(vec![MenuItem {
+            role: MenuItemRole::Close,
+            action: DockAction::Close(CloseScope::Item(item(2))),
+            enabled: true,
+        }])
+    );
+    core.unzoom(MAIN_SURFACE).unwrap();
 
     let child_solved = solve_in(&core, CHILD, LayoutDirection::Ltr);
     let child_menu = build_menu(
@@ -618,6 +746,19 @@ fn placement_sync_new_methods_and_provisional_coordinator_transitions() {
     // Subsequent identical observation is not re-emitted.
     assert_eq!(sync.observe(max_sample, false), None);
 
+    // Maximized suppressed baseline ignores maximized screen bounds and keeps baseline intact.
+    let max_baseline = p1.with_state(ViewportWindowState::Maximized);
+    let screen_max =
+        ViewportPlacement::physical(PhysicalRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap())
+            .with_state(ViewportWindowState::Maximized);
+    sync.clear_for_unplaced_surface(Some(max_baseline));
+    assert_eq!(sync.suppressed_baseline(), Some(max_baseline));
+    assert_eq!(sync.observe(screen_max, false), None);
+    assert_eq!(sync.suppressed_baseline(), Some(max_baseline));
+    // Unmaximizing lifts suppression and emits the new normal placement.
+    assert_eq!(sync.observe(p2, false), Some(p2));
+    assert_eq!(sync.suppressed_baseline(), None);
+
     // ProvisionalCoordinator: toolkit-managed vs native-managed fail-closed lifecycle.
     let prov_surface = SurfaceId::const_new::<99>();
     let b1 = PhysicalRect::new(10.0, 20.0, 300.0, 200.0).unwrap();
@@ -679,6 +820,36 @@ fn placement_sync_new_methods_and_provisional_coordinator_transitions() {
     );
     assert!(prov.desired().visible);
 
+    // Native-managed preview stays hidden when passthrough is requested but applied had passthrough=false.
+    assert_eq!(
+        prov.apply_effect(&DockEffect::SetSurfacePassthrough {
+            surface: prov_surface,
+            passthrough: false,
+        }),
+        ProvisionalTransition::Steady
+    );
+    let non_pass_target = prov.pending_target().unwrap();
+    assert!(!non_pass_target.passthrough);
+    assert_eq!(
+        prov.record_apply_result(non_pass_target, true, false),
+        ProvisionalTransition::Steady
+    );
+    assert!(prov.is_effectively_visible());
+    assert_eq!(
+        prov.apply_effect(&DockEffect::SetSurfacePassthrough {
+            surface: prov_surface,
+            passthrough: true,
+        }),
+        ProvisionalTransition::Steady
+    );
+    assert!(!prov.is_effectively_visible());
+    let pass_target = prov.pending_target().unwrap();
+    assert_eq!(
+        prov.record_apply_result(pass_target, true, false),
+        ProvisionalTransition::Steady
+    );
+    assert!(prov.is_effectively_visible());
+
     // Hiding emits ReleasePreviewIfHidden and drops effective visibility immediately.
     assert_eq!(
         prov.apply_effect(&DockEffect::SetSurfaceVisible {
@@ -689,13 +860,55 @@ fn placement_sync_new_methods_and_provisional_coordinator_transitions() {
     );
     assert!(!prov.is_effectively_visible());
 
-    // Fatal failure emits FailClosed and clears applied.
+    // Fatal failure latches fail-closed: no retry target, ignores subsequent non-create effects,
+    // until a fresh CreateProvisionalSurface resets the latch.
     assert_eq!(
         prov.record_apply_result(prov.desired(), false, true),
         ProvisionalTransition::FailClosed
     );
     assert_eq!(prov.applied(), None);
+    assert_eq!(prov.pending_target(), None);
     assert!(!prov.is_effectively_visible());
+    assert_eq!(
+        prov.apply_effect(&DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: true,
+        }),
+        ProvisionalTransition::Steady
+    );
+    assert_eq!(
+        prov.apply_effect(&DockEffect::MoveSurface {
+            surface: prov_surface,
+            bounds: b1,
+        }),
+        ProvisionalTransition::Steady
+    );
+    assert_eq!(prov.pending_target(), None);
+    assert!(!prov.is_effectively_visible());
+
+    // Fresh CreateProvisionalSurface resets the fail-closed latch.
+    assert_eq!(
+        prov.apply_effect(&DockEffect::CreateProvisionalSurface {
+            surface: prov_surface,
+            bounds: b2,
+            title: None,
+        }),
+        ProvisionalTransition::Steady
+    );
+    let fresh = prov.pending_target().unwrap();
+    assert_eq!(
+        fresh,
+        ProvisionalTarget {
+            bounds: b2,
+            visible: true,
+            passthrough: true,
+        }
+    );
+    assert_eq!(
+        prov.record_apply_result(fresh, true, false),
+        ProvisionalTransition::Steady
+    );
+    assert!(prov.is_effectively_visible());
 }
 
 #[cfg(feature = "chrome")]
@@ -763,6 +976,34 @@ mod multiview_placement {
                 state: ViewportWindowState::Maximized,
             })
         );
+        // Zero and negative scales fall back to 1.0 rather than clamping to 0.25.
+        for bad_scale in [0.0, -1.0] {
+            let obs_bad = observe_native_placement(
+                NativePlacementSnapshot {
+                    state: WindowPresentation::Normal,
+                    normal_bounds: Some(bounds),
+                    desktop_logical: false,
+                },
+                bad_scale,
+            );
+            assert_eq!(
+                obs_bad,
+                ObservedPlacement::Ready(ViewportPlacement {
+                    bounds,
+                    coordinate_space: ViewportCoordinateSpace::Physical,
+                    scale_factor: 1.0,
+                    state: ViewportWindowState::Normal,
+                })
+            );
+            let mon = DesktopMonitor {
+                work_area: bounds,
+                bounds,
+                scale_factor: bad_scale,
+                desktop_logical: false,
+                is_primary: true,
+            };
+            assert_eq!(mon.to_work_area().scale_factor.get(), 1.0);
+        }
         assert_eq!(
             observe_native_placement(
                 NativePlacementSnapshot {

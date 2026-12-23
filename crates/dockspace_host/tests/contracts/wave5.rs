@@ -100,6 +100,33 @@ fn drag_pill_and_external_slot_resolver_cover_modifiers_and_rejection() {
     assert_eq!(shift_dock_pill.hint, Some(DragHintKind::HoldShiftToDock));
     assert!(!shift_dock_pill.rejected);
 
+    // Shift-to-dock mode while actively docking over a target advertises ReleaseShiftToFloat,
+    // distinct from ReleaseToFloat when hovering a floating target.
+    let release_shift_pill = resolve_drag_pill(
+        &core,
+        &docked_target,
+        source,
+        DragModifiers::default(),
+        true,
+        true,
+    );
+    assert_eq!(
+        release_shift_pill.hint,
+        Some(DragHintKind::ReleaseShiftToFloat)
+    );
+    assert!(!release_shift_pill.rejected);
+
+    let float_release_pill = resolve_drag_pill(
+        &core,
+        &float_target,
+        source,
+        DragModifiers::default(),
+        false,
+        true,
+    );
+    assert_eq!(float_release_pill.hint, Some(DragHintKind::ReleaseToFloat));
+    assert!(!float_release_pill.rejected);
+
     let rejected = resolve_drag_pill(
         &core,
         &DragStatus {

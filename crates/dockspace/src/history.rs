@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::dockspace::Dockspace;
+use crate::dockspace::{Dockspace, TxGate, gates_live};
 use crate::error::DockError;
 use crate::ids::WorkspaceInstanceId;
 use crate::model::DockLayout;
@@ -25,7 +25,7 @@ pub struct LayoutHistory {
     entries: VecDeque<DockLayout>,
     cursor: usize,
     capacity: usize,
-    last_recorded: Option<(WorkspaceInstanceId, u64)>,
+    last_recorded: Option<(WorkspaceInstanceId, u64, Vec<TxGate>)>,
 }
 
 impl Default for LayoutHistory {
@@ -120,12 +120,17 @@ impl LayoutHistory {
     /// occurred since the last recording or transactional undo/redo. Returns `true` if a new
     /// snapshot was appended (truncating any redo tail), or `false` if deduplicated.
     pub fn record(&mut self, dockspace: &Dockspace) -> bool {
-        let stamp = (dockspace.instance_id(), dockspace.durable_version());
-        if self.last_recorded == Some(stamp) {
+        let instance_id = dockspace.instance_id();
+        let durable_version = dockspace.durable_version();
+        if let Some((last_id, last_ver, ref gates)) = self.last_recorded
+            && last_id == instance_id
+            && last_ver == durable_version
+            && gates_live(gates, Some(&dockspace.tx_gates))
+        {
             return false;
         }
         let pushed = self.push_layout(dockspace.to_layout());
-        self.last_recorded = Some(stamp);
+        self.last_recorded = Some((instance_id, durable_version, dockspace.tx_gates.clone()));
         pushed
     }
 
@@ -177,7 +182,11 @@ impl LayoutHistory {
         let target = self.entries[target_cursor].clone();
         dockspace.reset_layout(target)?;
         self.cursor = target_cursor;
-        self.last_recorded = Some((dockspace.instance_id(), dockspace.durable_version()));
+        self.last_recorded = Some((
+            dockspace.instance_id(),
+            dockspace.durable_version(),
+            dockspace.tx_gates.clone(),
+        ));
         Ok(true)
     }
 
@@ -195,7 +204,11 @@ impl LayoutHistory {
         let target = self.entries[target_cursor].clone();
         dockspace.reset_layout(target)?;
         self.cursor = target_cursor;
-        self.last_recorded = Some((dockspace.instance_id(), dockspace.durable_version()));
+        self.last_recorded = Some((
+            dockspace.instance_id(),
+            dockspace.durable_version(),
+            dockspace.tx_gates.clone(),
+        ));
         Ok(true)
     }
 

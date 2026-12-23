@@ -98,6 +98,12 @@ impl PlacementSync {
         self.suppressed_baseline = suppressed_baseline;
     }
 
+    /// Baseline currently suppressed after [`Self::clear_for_unplaced_surface`], if any.
+    #[must_use]
+    pub const fn suppressed_baseline(&self) -> Option<ViewportPlacement> {
+        self.suppressed_baseline
+    }
+
     /// Latest requested placement, even when applied.
     pub fn desired(&self) -> Option<PlacementWrite> {
         self.desired
@@ -130,16 +136,19 @@ impl PlacementSync {
             return None;
         }
         if let Some(baseline) = self.suppressed_baseline {
-            if minimized || sample == baseline {
+            if minimized {
                 return None;
             }
-            self.suppressed_baseline = None;
             if sample.state == ViewportWindowState::Maximized {
                 sample = ViewportPlacement {
                     state: sample.state,
                     ..baseline
                 };
             }
+            if sample == baseline {
+                return None;
+            }
+            self.suppressed_baseline = None;
             self.seed_applied(sample, false);
             return Some(sample);
         }
@@ -195,6 +204,7 @@ pub struct ProvisionalCoordinator {
     applied: Option<ProvisionalTarget>,
     native_managed: bool,
     configured: bool,
+    failed_closed: bool,
 }
 
 impl ProvisionalCoordinator {
@@ -211,6 +221,7 @@ impl ProvisionalCoordinator {
             applied: None,
             native_managed: false,
             configured: false,
+            failed_closed: false,
         }
     }
 
@@ -254,19 +265,25 @@ impl ProvisionalCoordinator {
     /// Updates desired state from a core [`DockEffect`]. Effects targeting other surfaces are
     /// ignored and yield [`ProvisionalTransition::Steady`].
     pub fn apply_effect(&mut self, effect: &DockEffect) -> ProvisionalTransition {
+        if let DockEffect::CreateProvisionalSurface {
+            surface, bounds, ..
+        } = *effect
+            && surface == self.surface
+        {
+            self.desired = ProvisionalTarget {
+                bounds,
+                visible: true,
+                passthrough: true,
+            };
+            self.applied = None;
+            self.configured = false;
+            self.failed_closed = false;
+            return ProvisionalTransition::Steady;
+        }
+        if self.failed_closed {
+            return ProvisionalTransition::Steady;
+        }
         match *effect {
-            DockEffect::CreateProvisionalSurface {
-                surface, bounds, ..
-            } if surface == self.surface => {
-                self.desired = ProvisionalTarget {
-                    bounds,
-                    visible: true,
-                    passthrough: true,
-                };
-                self.applied = None;
-                self.configured = false;
-                ProvisionalTransition::Steady
-            }
             DockEffect::MoveSurface { surface, bounds } if surface == self.surface => {
                 self.desired.bounds = bounds;
                 ProvisionalTransition::Steady
@@ -298,6 +315,9 @@ impl ProvisionalCoordinator {
     /// configuration is not yet confirmed).
     #[must_use]
     pub fn pending_target(&self) -> Option<ProvisionalTarget> {
+        if self.failed_closed {
+            return None;
+        }
         let needs_apply =
             self.applied != Some(self.desired) || (self.native_managed && !self.configured);
         needs_apply.then_some(self.desired)
@@ -310,6 +330,9 @@ impl ProvisionalCoordinator {
         succeeded: bool,
         fatal: bool,
     ) -> ProvisionalTransition {
+        if self.failed_closed {
+            return ProvisionalTransition::FailClosed;
+        }
         if succeeded {
             self.applied = Some(target);
             self.configured = true;
@@ -318,6 +341,7 @@ impl ProvisionalCoordinator {
             self.applied = None;
             self.configured = false;
             if fatal {
+                self.failed_closed = true;
                 self.desired.visible = false;
                 ProvisionalTransition::FailClosed
             } else {
@@ -329,13 +353,19 @@ impl ProvisionalCoordinator {
     /// Whether the provisional preview window should currently render/present content.
     ///
     /// Native-managed previews remain hidden (`false`) until native configuration succeeds and
-    /// visibility is applied; toolkit-managed previews mirror `desired().visible`.
+    /// visibility (plus requested passthrough) is applied; toolkit-managed previews mirror
+    /// `desired().visible`. A latched fatal failure always reports `false`.
     #[must_use]
     pub fn is_effectively_visible(&self) -> bool {
+        if self.failed_closed {
+            return false;
+        }
         if self.native_managed {
             self.desired.visible
                 && self.configured
-                && self.applied.is_some_and(|applied| applied.visible)
+                && self.applied.is_some_and(|applied| {
+                    applied.visible && (!self.desired.passthrough || applied.passthrough)
+                })
         } else {
             self.desired.visible
         }

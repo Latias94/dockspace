@@ -140,6 +140,7 @@ struct PendingPlan {
     instance: Arc<()>,
     id: CloseRequestId,
     scope: CloseScope,
+    interactive: bool,
     all_items: Vec<ItemId>,
     /// Exact item instance generation recorded when the close plan was created.
     item_generations: HashMap<ItemId, u64>,
@@ -169,6 +170,13 @@ impl PendingPlan {
         policy: &DockPolicy,
         items: &[ItemId],
     ) -> Option<HashSet<ItemId>> {
+        if self.interactive
+            && tree
+                .interactive_close_pin_block_reason(self.scope)
+                .is_some()
+        {
+            return None;
+        }
         let mut live = HashSet::with_capacity(items.len());
         live.extend(items.iter().copied());
         let mut pending = HashSet::with_capacity(self.pending_tokens.len());
@@ -276,6 +284,7 @@ impl CloseManager {
         tree: &WorkspaceTree,
         policy: &DockPolicy,
         scope: CloseScope,
+        interactive: bool,
     ) -> Result<EvaluatedClose, DockError> {
         let items = collect_scope_items(tree, scope)?;
         if let Some(existing_id) = self
@@ -287,6 +296,7 @@ impl CloseManager {
             if let Some(existing) = self.plans.get_mut(&existing_id)
                 && let Some(live) = existing.validated_items(tree, policy, &items)
             {
+                existing.interactive |= interactive;
                 existing.approved_items.retain(|item| live.contains(item));
                 existing.validated_epoch = self.state_epoch;
                 return Ok(EvaluatedClose::Existing(existing.snapshot()));
@@ -328,6 +338,7 @@ impl CloseManager {
             instance: Arc::new(()),
             id: request_id,
             scope,
+            interactive,
             all_items: items,
             item_generations,
             pending_tokens,
@@ -650,14 +661,8 @@ impl WorkspaceTree {
         policy: &DockPolicy,
         scope: CloseScope,
     ) -> Result<(), DockError> {
-        match scope {
-            CloseScope::Item(item) if self.is_tab_key_pinned(TabKey::Item(item)) => {
-                return Err(DockError::PolicyRejected("cannot close a pinned tab"));
-            }
-            CloseScope::Node(node) if self.is_tab_key_pinned(TabKey::Layout(node)) => {
-                return Err(DockError::PolicyRejected("cannot close a pinned tab"));
-            }
-            _ => {}
+        if let Some(reason) = self.interactive_close_pin_block_reason(scope) {
+            return Err(DockError::PolicyRejected(reason));
         }
         let mut populated = false;
         let result = self.visit_scope_items(scope, &mut |item| {
@@ -704,7 +709,8 @@ mod tests {
                     workspace,
                     &tree,
                     &policy,
-                    CloseScope::Surface(crate::MAIN_SURFACE)
+                    CloseScope::Surface(crate::MAIN_SURFACE),
+                    false,
                 ),
                 Err(DockError::InvalidLayout("close identifier space exhausted"))
             ));

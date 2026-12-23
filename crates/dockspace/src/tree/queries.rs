@@ -555,6 +555,137 @@ impl WorkspaceTree {
         })
     }
 
+    /// Zero-allocation recursive check for whether `node_id` or any descendant `Tabs` container
+    /// holds a pinned direct tab.
+    pub(crate) fn node_has_pinned_tab(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        match &node.kind {
+            NodeKind::Pane { .. } => false,
+            NodeKind::Tabs { children, .. } => children.iter().any(|entry| {
+                entry.pinned
+                    || match entry.key {
+                        TabKey::Item(_) => false,
+                        TabKey::Layout(sub) => self.node_has_pinned_tab(sub),
+                    }
+            }),
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .any(|child| self.node_has_pinned_tab(child.node)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .any(|&child| self.node_has_pinned_tab(child)),
+        }
+    }
+
+    pub(crate) fn node_has_at_most_one_item(&self, node_id: NodeId) -> bool {
+        let mut count = 0usize;
+        self.visit_node_items(node_id, &mut |_| {
+            count += 1;
+            if count >= 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_continue()
+    }
+
+    fn node_has_item_outside(&self, node_id: NodeId, excluded: NodeId) -> bool {
+        if node_id == excluded {
+            return false;
+        }
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        match &node.kind {
+            NodeKind::Pane { .. } => true,
+            NodeKind::Tabs { children, .. } => children.iter().any(|entry| match entry.key {
+                TabKey::Item(_) => true,
+                TabKey::Layout(sub) => self.node_has_item_outside(sub, excluded),
+            }),
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .any(|child| self.node_has_item_outside(child.node, excluded)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .any(|&child| self.node_has_item_outside(child, excluded)),
+        }
+    }
+
+    /// Zero-allocation ancestor walk checking whether `item` is the sole surviving item inside a
+    /// pinned `TabKey::Layout` ancestor.
+    pub(crate) fn item_is_sole_item_of_pinned_layout(&self, item: ItemId) -> bool {
+        let Some(loc) = self.item_location(item) else {
+            return false;
+        };
+        let mut current = loc.node;
+        while let Some(parent) = self.parent_node(current) {
+            if let Some(NodeKind::Tabs { children, .. }) = self.nodes.get(&parent).map(|n| &n.kind)
+                && children
+                    .iter()
+                    .take_while(|entry| entry.pinned)
+                    .any(|entry| entry.key == TabKey::Layout(current))
+                && self.node_has_at_most_one_item(current)
+            {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    fn node_empties_pinned_layout(&self, node_id: NodeId) -> bool {
+        if !self.nodes.contains_key(&node_id) {
+            return false;
+        }
+        let mut current = node_id;
+        while let Some(parent) = self.parent_node(current) {
+            if let Some(NodeKind::Tabs { children, .. }) = self.nodes.get(&parent).map(|n| &n.kind)
+                && children
+                    .iter()
+                    .take_while(|entry| entry.pinned)
+                    .any(|entry| entry.key == TabKey::Layout(current))
+                && !self.node_has_item_outside(current, node_id)
+            {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Returns the interactive-close rejection reason when `scope` is blocked by tab pinning.
+    /// `CloseScope::Root` and `CloseScope::Surface` are intentionally exempt so floating windows,
+    /// pop-out windows, and application shutdown can close pinned tabs cleanly.
+    pub(crate) fn interactive_close_pin_block_reason(
+        &self,
+        scope: crate::close::CloseScope,
+    ) -> Option<&'static str> {
+        match scope {
+            crate::close::CloseScope::Item(item) => {
+                if self.is_tab_key_pinned(TabKey::Item(item)) {
+                    Some("cannot close a pinned tab")
+                } else if self.item_is_sole_item_of_pinned_layout(item) {
+                    Some("cannot close the last item of a pinned layout tab")
+                } else {
+                    None
+                }
+            }
+            crate::close::CloseScope::Node(node) => {
+                if self.is_tab_key_pinned(TabKey::Layout(node)) || self.node_has_pinned_tab(node) {
+                    Some("cannot close a pinned tab")
+                } else if self.node_empties_pinned_layout(node) {
+                    Some("cannot close the last item of a pinned layout tab")
+                } else {
+                    None
+                }
+            }
+            crate::close::CloseScope::Root(_) | crate::close::CloseScope::Surface(_) => None,
+        }
+    }
+
     pub(crate) fn tabs_members(&self, node_id: NodeId) -> Option<Vec<TabMemberInfo>> {
         let mut members = Vec::new();
         self.write_tab_members_into(node_id, &mut members, &mut Vec::new())?;

@@ -250,6 +250,7 @@ impl Dockspace {
         if !self.tree.set_tab_pinned(tabs, key, pinned)? {
             return Ok(());
         }
+        self.close.discard_stale(&self.tree, &self.policy);
         self.discard_drop_target(surface);
         let changes = if visible {
             RevisionChanges::GEOMETRY | RevisionChanges::DURABLE

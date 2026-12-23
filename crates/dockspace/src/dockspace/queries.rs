@@ -332,6 +332,7 @@ impl Dockspace {
                     .find(|m| m.key == TabKey::Layout(node))?
                     .layout_title
                     .as_deref()
+                    .filter(|title| !title.trim().is_empty())
                 {
                     return Some(TitleSource::Explicit(title));
                 }
@@ -353,6 +354,7 @@ impl Dockspace {
         let root = self.tree.roots.get(&root)?;
         root.title
             .as_deref()
+            .filter(|title| !title.trim().is_empty())
             .map(TitleSource::Explicit)
             .or_else(|| {
                 self.tree

@@ -226,6 +226,10 @@ fn query_permissions() {
     let unpinned_tabs = ds.item_location(id(12)).unwrap().node;
     let unpinned_key = TabKey::Item(id(12));
     let layout_scope = layout_key.close_scope();
+    let short_layout_node = ds.item_location(id(11)).unwrap().node;
+    let short_layout_key = TabKey::Layout(short_layout_node);
+    // Pin child `id(11)` inside the unpinned `TabKey::Layout(short_layout_node)` tab.
+    ds.pin_tab(short_layout_node, TabKey::Item(id(11))).unwrap();
     zero(|| {
         assert!(ds.is_tab_pinned(tabs, item_key));
         assert!(ds.is_tab_pinned(tabs, layout_key));
@@ -234,15 +238,36 @@ fn query_permissions() {
         assert!(ds.can_unpin_tab(tabs, item_key));
         assert!(!ds.can_close_tab(tabs, item_key));
         assert!(!ds.can_close_tab(tabs, layout_key));
+        assert!(!ds.can_close_tab(tabs, short_layout_key));
         assert!(ds.can_close_tab(unpinned_tabs, unpinned_key));
         let item_caps = ds.tab_capabilities(tabs, item_key).unwrap();
         assert!(item_caps.pinned && !item_caps.can_close && item_caps.can_unpin);
         let layout_caps = ds.tab_capabilities(tabs, layout_key).unwrap();
         assert!(layout_caps.pinned && !layout_caps.can_close && layout_caps.can_unpin);
+        let short_caps = ds.tab_capabilities(tabs, short_layout_key).unwrap();
+        assert!(!short_caps.pinned && !short_caps.can_close);
         assert!(ds.can_close_item(id(10)).is_err());
         assert!(ds.can_close_scope(CloseScope::Item(id(10))).is_err());
         assert!(ds.can_close_scope(layout_scope).is_err());
+        assert!(ds.can_close_scope(CloseScope::Node(tabs)).is_err());
+        assert!(
+            ds.can_close_scope(CloseScope::Node(short_layout_node))
+                .is_err()
+        );
+        // Item inside a multi-item pinned layout tab can still close without allocating.
+        assert!(ds.can_close_item(id(1)).is_ok());
         assert!(ds.can_close_item(id(12)).is_ok());
+    });
+
+    // Unpin `id(11)` and pin `short_layout_key` itself: `id(11)` is now the sole surviving item
+    // of a pinned layout tab ancestor and must be rejected with zero allocations.
+    ds.unpin_tab(short_layout_node, TabKey::Item(id(11)))
+        .unwrap();
+    ds.pin_tab(tabs, short_layout_key).unwrap();
+    zero(|| {
+        assert!(ds.can_close_item(id(11)).is_err());
+        assert!(ds.can_close_scope(CloseScope::Item(id(11))).is_err());
+        assert!(ds.can_close_item(id(1)).is_ok());
     });
 }
 

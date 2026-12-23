@@ -12,6 +12,8 @@ pub enum DragHintKind {
     HoldShiftToFloat,
     /// Holding Shift enables docking.
     HoldShiftToDock,
+    /// Releasing Shift switches from docking back to floating in shift-to-dock mode.
+    ReleaseShiftToFloat,
     /// Release to leave a contained floating panel.
     ReleaseToFloat,
     /// Release to create a native window.
@@ -46,8 +48,8 @@ pub fn resolve_drag_pill<'a>(
     supports_tear_off: bool,
 ) -> DragPillDescriptor<'a> {
     use DragHintKind::{
-        AltToRedock, DropRejected, HoldShiftToDock, HoldShiftToFloat, ReleaseToFloat,
-        ReleaseToPopOut,
+        AltToRedock, DropRejected, HoldShiftToDock, HoldShiftToFloat, ReleaseShiftToFloat,
+        ReleaseToFloat, ReleaseToPopOut,
     };
     let mut item_count = 0;
     let valid = core
@@ -77,7 +79,7 @@ pub fn resolve_drag_pill<'a>(
             Some(DragTarget::ContainedFloat { .. }) => Some(ReleaseToFloat),
             Some(_) if modifiers.suppress_docking => Some(ReleaseToFloat),
             Some(_) if core.can_float(source).is_err() => None,
-            Some(_) if docking_with_shift => Some(ReleaseToFloat),
+            Some(_) if docking_with_shift => Some(ReleaseShiftToFloat),
             Some(_) => Some(HoldShiftToFloat),
         },
     };

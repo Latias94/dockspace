@@ -608,7 +608,9 @@ impl A11yTree {
             if let Some(handle_bounds) = dock.resize_handle {
                 let handle_occluded =
                     layout.is_rect_fully_occluded_by_upper_layers(handle_bounds, owner);
-                let disabled = !dock.open || dock.auto_collapsed || core.policy().locked;
+                let disabled = !core.policy().allow_resizing
+                    || dock.auto_collapsed
+                    || (!dock.open && !dock.can_expand());
                 let mut handle_node = A11yNode::new(
                     A11yIdentity::EdgeDockHandle(dock.side),
                     A11yRole::Splitter,
@@ -794,9 +796,16 @@ impl A11yTree {
                 let mut tablist_children = ChildAppender::new(tablist_idx);
 
                 let set_size = tabs.visible_members().count();
+                let child_occluded = |bounds: LogicalRect| {
+                    header_occluded
+                        || bounds.intersect(visible_header).is_none_or(|vis| {
+                            layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
+                        })
+                };
                 let strip = chrome.and_then(|c| c.strip(tabs.node));
                 if let Some(strip) = strip {
                     for action in &strip.leading_actions {
+                        let occluded = child_occluded(action.bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::HeaderAction(
                                 A11yActionOwner::TabStrip(tabs.node),
@@ -806,12 +815,13 @@ impl A11yTree {
                             action.bounds,
                             A11yLabelHint::HeaderAction(action.id),
                         );
-                        node.state.focusable = !header_occluded;
-                        node.state.occluded = header_occluded;
+                        node.state.focusable = !occluded;
+                        node.state.occluded = occluded;
                         tablist_children.push(&mut self.nodes, node);
                     }
 
                     for tab in &strip.tabs {
+                        let occluded = child_occluded(tab.visible_bounds);
                         let pos = tabs
                             .visible_members()
                             .position(|m| m.key == tab.key)
@@ -825,27 +835,29 @@ impl A11yTree {
                         tab_node.position = pos;
                         tab_node.state.selected = tab.selected;
                         tab_node.state.pinned = tab.pinned;
-                        tab_node.state.focusable = !header_occluded;
-                        tab_node.state.occluded = header_occluded;
+                        tab_node.state.focusable = !occluded;
+                        tab_node.state.occluded = occluded;
                         let tab_idx = tablist_children.push(&mut self.nodes, tab_node);
                         if tab.selected {
                             selected_tab_idx = Some(tab_idx);
                         }
                         if let Some(close_bounds) = tab.close_bounds() {
+                            let close_occluded = child_occluded(close_bounds);
                             let mut close_node = A11yNode::new(
                                 A11yIdentity::TabCloseButton(tabs.node, tab.key),
                                 A11yRole::Button,
                                 close_bounds,
                                 A11yLabelHint::CloseTab(tabs.node, tab.key),
                             );
-                            close_node.state.focusable = !header_occluded;
-                            close_node.state.occluded = header_occluded;
+                            close_node.state.focusable = !close_occluded;
+                            close_node.state.occluded = close_occluded;
                             let mut tab_children = ChildAppender::new(tab_idx);
                             tab_children.push(&mut self.nodes, close_node);
                         }
                     }
 
                     if let Some(bounds) = strip.scroll_backward {
+                        let occluded = child_occluded(bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::StripControl(tabs.node, StripControlKind::ScrollBackward),
                             A11yRole::Button,
@@ -853,12 +865,13 @@ impl A11yTree {
                             A11yLabelHint::StripControl(StripControlKind::ScrollBackward),
                         );
                         node.state.disabled = !strip.can_scroll_backward;
-                        node.state.focusable = strip.can_scroll_backward && !header_occluded;
-                        node.state.occluded = header_occluded;
+                        node.state.focusable = strip.can_scroll_backward && !occluded;
+                        node.state.occluded = occluded;
                         tablist_children.push(&mut self.nodes, node);
                     }
 
                     if let Some(bounds) = strip.scroll_forward {
+                        let occluded = child_occluded(bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::StripControl(tabs.node, StripControlKind::ScrollForward),
                             A11yRole::Button,
@@ -866,12 +879,13 @@ impl A11yTree {
                             A11yLabelHint::StripControl(StripControlKind::ScrollForward),
                         );
                         node.state.disabled = !strip.can_scroll_forward;
-                        node.state.focusable = strip.can_scroll_forward && !header_occluded;
-                        node.state.occluded = header_occluded;
+                        node.state.focusable = strip.can_scroll_forward && !occluded;
+                        node.state.occluded = occluded;
                         tablist_children.push(&mut self.nodes, node);
                     }
 
                     if let Some(bounds) = strip.overflow_menu {
+                        let occluded = child_occluded(bounds);
                         let expanded = open_popup_node == Some(tabs.node);
                         let mut node = A11yNode::new(
                             A11yIdentity::StripControl(tabs.node, StripControlKind::OverflowMenu),
@@ -880,8 +894,8 @@ impl A11yTree {
                             A11yLabelHint::StripControl(StripControlKind::OverflowMenu),
                         );
                         node.state.expanded = Some(expanded);
-                        node.state.focusable = !header_occluded;
-                        node.state.occluded = header_occluded;
+                        node.state.focusable = !occluded;
+                        node.state.occluded = occluded;
                         let ctrl_idx = tablist_children.push(&mut self.nodes, node);
                         if expanded {
                             *overflow_trigger_idx = Some(ctrl_idx);
@@ -889,6 +903,7 @@ impl A11yTree {
                     }
 
                     for action in &strip.trailing_actions {
+                        let occluded = child_occluded(action.bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::HeaderAction(
                                 A11yActionOwner::TabStrip(tabs.node),
@@ -898,11 +913,12 @@ impl A11yTree {
                             action.bounds,
                             A11yLabelHint::HeaderAction(action.id),
                         );
-                        node.state.focusable = !header_occluded;
-                        node.state.occluded = header_occluded;
+                        node.state.focusable = !occluded;
+                        node.state.occluded = occluded;
                         tablist_children.push(&mut self.nodes, node);
                     }
                 } else {
+                    let fallback_occluded = child_occluded(visible_header);
                     for (idx, member) in tabs.visible_members().enumerate() {
                         let mut tab_node = A11yNode::new(
                             A11yIdentity::Tab(tabs.node, member.key),
@@ -913,8 +929,8 @@ impl A11yTree {
                         tab_node.position = Some((idx + 1, set_size));
                         tab_node.state.selected = member.selected;
                         tab_node.state.pinned = member.pinned;
-                        tab_node.state.focusable = !header_occluded;
-                        tab_node.state.occluded = header_occluded;
+                        tab_node.state.focusable = !fallback_occluded;
+                        tab_node.state.occluded = fallback_occluded;
                         let tab_idx = tablist_children.push(&mut self.nodes, tab_node);
                         if member.selected {
                             selected_tab_idx = Some(tab_idx);

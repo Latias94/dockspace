@@ -66,6 +66,9 @@ pub struct MenuOptions {
     pub drawer_style: DrawerMenuStyle,
     /// Whether to include `PinTab` / `UnpinTab` in [`MenuSection::Layout`] for direct tabs.
     pub include_pin_action: bool,
+    /// Whether [`MenuTarget::Floating`] emits a leading [`MenuSection::Layout`] with zoom
+    /// (and pin/unpin for a single hidden-header tab container).
+    pub floating_includes_zoom: bool,
 }
 
 impl Default for MenuOptions {
@@ -74,6 +77,7 @@ impl Default for MenuOptions {
             disabled_policy: DisabledPolicy::ShowDisabled,
             drawer_style: DrawerMenuStyle::ModeFirst,
             include_pin_action: true,
+            floating_includes_zoom: true,
         }
     }
 }
@@ -135,7 +139,7 @@ impl MenuHostPolicy for DefaultMenuHostPolicy {}
 /// `source` is removed.
 #[must_use]
 pub fn pop_out_leaves_open_item(core: &Dockspace, surface: SurfaceId, source: DragSource) -> bool {
-    if core.can_pop_out(source).is_err() {
+    if core.drag_source_surface(source) != Ok(surface) || core.can_pop_out(source).is_err() {
         return false;
     }
     if core.surface_kind(surface) != Some(SurfaceKind::PopOut) {
@@ -297,6 +301,54 @@ pub fn build_menu(
             let Some(floating) = layout.floating(id) else {
                 return sections;
             };
+            if options.floating_includes_zoom {
+                let mut layout_items = Vec::new();
+                if options.include_pin_action
+                    && let Some(FloatingTitleTarget::Tab { tabs, key }) = floating.title_target()
+                    && layout
+                        .tabs(tabs)
+                        .is_none_or(|solved| solved.header_bounds.is_none())
+                {
+                    if core.is_tab_pinned(tabs, key) {
+                        layout_items.push(MenuItem {
+                            role: MenuItemRole::UnpinTab,
+                            action: DockAction::UnpinTab(tabs, key),
+                            enabled: core.can_unpin_tab(tabs, key),
+                        });
+                    } else {
+                        layout_items.push(MenuItem {
+                            role: MenuItemRole::PinTab,
+                            action: DockAction::PinTab(tabs, key),
+                            enabled: core.can_pin_tab(tabs, key),
+                        });
+                    }
+                }
+                if core.can_unzoom(surface) {
+                    layout_items.push(MenuItem {
+                        role: MenuItemRole::Unzoom,
+                        action: DockAction::Unzoom(surface),
+                        enabled: true,
+                    });
+                } else {
+                    let zoom_target = match floating.title_target() {
+                        Some(FloatingTitleTarget::Tab { tabs, .. }) => ZoomTarget::Node(tabs),
+                        Some(FloatingTitleTarget::Pane(item)) => ZoomTarget::Item(item),
+                        None => ZoomTarget::Root(floating.root),
+                    };
+                    layout_items.push(MenuItem {
+                        role: MenuItemRole::Zoom,
+                        action: DockAction::Zoom(surface, zoom_target),
+                        enabled: core.can_zoom(surface, zoom_target).is_ok()
+                            && policy.can_zoom(core, surface, zoom_target),
+                    });
+                }
+                push_section(
+                    &mut sections,
+                    layout_items,
+                    options.disabled_policy,
+                    MenuSection::Layout,
+                );
+            }
             let source = DragSource::Floating(id);
             let scope = CloseScope::Root(floating.root);
             let window_items = vec![
@@ -356,16 +408,20 @@ pub fn build_menu(
                 let Some(item) = key.item() else {
                     return sections;
                 };
-                let valid_bare = core.item_location(item).is_some_and(|loc| {
-                    loc.surface == surface
-                        && loc.node == node
-                        && loc.active
-                        && loc.tab_index.is_none()
-                }) && layout.pane(item).is_some();
-                if !valid_bare {
+                let Some(loc) = core
+                    .item_location(item)
+                    .filter(|loc| loc.surface == surface && loc.node == node && loc.active)
+                else {
+                    return sections;
+                };
+                if layout.pane(item).is_none() {
                     return sections;
                 }
-                DragSource::Pane(node)
+                if loc.tab_index.is_some() {
+                    DragSource::Tab { tabs: node, key }
+                } else {
+                    DragSource::Pane(node)
+                }
             } else {
                 return sections;
             };

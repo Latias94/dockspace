@@ -41,6 +41,8 @@ pub struct DockLabels {
     pub hold_shift_to_float: String,
     /// Hold Shift to dock.
     pub hold_shift_to_dock: String,
+    /// Release Shift to float.
+    pub release_shift_to_float: String,
     /// Release to float.
     pub release_to_float: String,
     /// Release to pop out.
@@ -79,6 +81,7 @@ impl Default for DockLabels {
             switch_to_docked: "Switch to Docked".into(),
             hold_shift_to_float: "Hold Shift to float".into(),
             hold_shift_to_dock: "Hold Shift to dock".into(),
+            release_shift_to_float: "Release Shift to float".into(),
             release_to_float: "Release to float".into(),
             release_to_pop_out: "Release to pop out".into(),
             alt_to_redock: "Hold Alt to redock".into(),
@@ -117,6 +120,7 @@ mod tests {
             &labels.switch_to_docked,
             &labels.hold_shift_to_float,
             &labels.hold_shift_to_dock,
+            &labels.release_shift_to_float,
             &labels.release_to_float,
             &labels.release_to_pop_out,
             &labels.alt_to_redock,

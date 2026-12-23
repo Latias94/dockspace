@@ -39,35 +39,62 @@ pub enum TabShape {
     Pill,
 }
 
-/// Clamps finite `value` into `[min, max]`, falling back to `fallback` when `value` (or bounds) is non-finite.
+/// Clamps finite `value` into `[min, max]`, falling back to `fallback` clamped to the same
+/// bounds when `value` is non-finite (or to the lower bound when `fallback` is also non-finite).
 #[must_use]
 pub fn sanitize_bounded_f32(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
-    if value.is_finite() && min.is_finite() && max.is_finite() {
+    if min.is_finite() && max.is_finite() {
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
-        value.clamp(lo, hi)
-    } else {
+        if value.is_finite() {
+            value.clamp(lo, hi)
+        } else if fallback.is_finite() {
+            fallback.clamp(lo, hi)
+        } else {
+            lo
+        }
+    } else if fallback.is_finite() {
         fallback
+    } else {
+        0.0
     }
 }
 
-/// Clamps finite `value` into `[min, max]`, falling back to `fallback` when `value` (or bounds) is non-finite.
+/// Clamps finite `value` into `[min, max]`, falling back to `fallback` clamped to the same
+/// bounds when `value` is non-finite (or to the lower bound when `fallback` is also non-finite).
 #[must_use]
 pub fn sanitize_bounded_f64(value: f64, fallback: f64, min: f64, max: f64) -> f64 {
-    if value.is_finite() && min.is_finite() && max.is_finite() {
+    if min.is_finite() && max.is_finite() {
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
-        value.clamp(lo, hi)
-    } else {
+        if value.is_finite() {
+            value.clamp(lo, hi)
+        } else if fallback.is_finite() {
+            fallback.clamp(lo, hi)
+        } else {
+            lo
+        }
+    } else if fallback.is_finite() {
         fallback
+    } else {
+        0.0
     }
 }
 
-/// Accepts finite non-negative `value` capped at `max`, falling back to `fallback` for negative or non-finite values.
+/// Accepts finite non-negative `value` capped at `max`, falling back to `fallback` clamped into
+/// `[0.0, max]` for negative or non-finite values (or `0.0` when `fallback` is also non-finite).
 #[must_use]
 pub fn sanitize_non_negative_or_default_f32(value: f32, fallback: f32, max: f32) -> f32 {
-    if value.is_finite() && value >= 0.0 && max.is_finite() && max >= 0.0 {
-        value.min(max)
-    } else {
+    if max.is_finite() && max >= 0.0 {
+        if value.is_finite() && value >= 0.0 {
+            value.min(max)
+        } else if fallback.is_finite() {
+            fallback.clamp(0.0, max)
+        } else {
+            0.0
+        }
+    } else if fallback.is_finite() && fallback >= 0.0 {
         fallback
+    } else {
+        0.0
     }
 }
 
