@@ -128,9 +128,24 @@ impl Dockspace {
         bounds: LogicalRect,
         title: Option<String>,
     ) -> Result<FloatingId, DockError> {
+        self.float_source_with_height(source, surface, bounds, title, None)
+    }
+
+    pub(super) fn float_source_with_height(
+        &mut self,
+        source: DragSource,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        title: Option<String>,
+        title_height: Option<f64>,
+    ) -> Result<FloatingId, DockError> {
         self.can_float(source)?;
         self.tree.persistent_surface(surface)?;
-        let bounds = self.clamped_floating_bounds(surface, bounds)?;
+        let bounds = self.clamped_floating_bounds_with_title_height(
+            surface,
+            bounds,
+            title_height.unwrap_or_else(|| self.effective_surface_floating_title_height(surface)),
+        )?;
         let mut staged = self.committed_tree_clone();
         let anchor = return_anchor(&staged, source);
         let (payload_node, extracted_title) = Self::detach_drag_source_from(&mut staged, source)?;

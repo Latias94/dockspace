@@ -14,7 +14,7 @@ use super::{
 use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalRect};
 use crate::ids::{FloatingId, NodeId, RootId, SplitterId, SurfaceId};
-use crate::motion::{MotionFrame, MotionMode, RectMotion, RectMotionSample, Transition};
+use crate::motion::{MotionFrame, RectMotion, RectMotionSample, Transition};
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::tree::{NodeKind, Surface, WorkspaceTree};
 
@@ -216,7 +216,7 @@ impl MotionTracker {
             motion.drop_preview = None;
             motion.drop_preview_anchor = None;
         }
-        layout.motion_active |= frame.settings.mode != MotionMode::Off
+        layout.motion_active |= frame.settings.enabled(frame.preference)
             && layout
                 .overlay
                 .as_ref()

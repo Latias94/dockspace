@@ -211,6 +211,170 @@ fn accepted_shutdown_and_delayed_removal_recheck_handle_and_membership() {
 }
 
 #[test]
+fn primary_resume_cannot_authorize_a_replacement_or_new_members() {
+    for replace in [false, true] {
+        let mut core = confirm();
+        let mut host = SessionState::new(&core);
+        let mut close = coordinator();
+        let PrimaryCommand::CancelAndWake(plans) = close.primary(&mut core, context()).unwrap()
+        else {
+            panic!()
+        };
+        for approval in plans.iter().flat_map(|p| &p.pending_items) {
+            close.resolve(
+                &mut core,
+                approval.token,
+                CloseDecision::Approve,
+                CloseContext {
+                    synchronous: false,
+                    ..context()
+                },
+            );
+        }
+        assert!(core.is_empty() && close.retiring_children());
+        if replace {
+            host.replace::<()>(&mut core, &mut confirm(), &mut close, [])
+                .unwrap();
+        } else {
+            core.add_floating_item(item(8), MAIN_SURFACE, bounds(), None)
+                .unwrap();
+        }
+        assert!(
+            matches!(close.primary(&mut core, context()).unwrap(), PrimaryCommand::CancelAndWake(plans) if !plans.is_empty())
+        );
+        assert!(!core.is_empty());
+    }
+}
+
+#[test]
+fn primary_resume_is_one_shot_and_requires_live_permission() {
+    for allowed in [false, true] {
+        let mut core = model();
+        let mut close = coordinator();
+        assert!(matches!(
+            close
+                .primary(
+                    &mut core,
+                    CloseContext {
+                        synchronous: false,
+                        ..context()
+                    }
+                )
+                .unwrap(),
+            PrimaryCommand::Resume(_)
+        ));
+        let command = close
+            .primary(
+                &mut core,
+                CloseContext {
+                    allowed,
+                    ..context()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            command,
+            if allowed {
+                PrimaryCommand::Accept(vec![])
+            } else {
+                PrimaryCommand::CancelAndWake(vec![])
+            }
+        );
+        assert_eq!(
+            close.primary(&mut core, context()).unwrap(),
+            PrimaryCommand::Accept(vec![17, 23])
+        );
+    }
+}
+
+#[test]
+fn detached_batch_is_cancelled_when_the_original_controller_returns() {
+    for reinstall in [false, true] {
+        let mut core = confirm();
+        let mut host = SessionState::new(&core);
+        let mut close = coordinator();
+        let PrimaryCommand::CancelAndWake(plans) = close.primary(&mut core, context()).unwrap()
+        else {
+            panic!()
+        };
+        let old = plans[0].pending_items[0].token;
+        let mut original = std::mem::replace(&mut core, confirm());
+        host.install::<()>(&mut core, &mut close, []).unwrap();
+        assert!(original.is_close_token_valid(old));
+        if reinstall {
+            host.replace::<()>(&mut core, &mut original, &mut close, [])
+                .unwrap();
+        } else {
+            core = original;
+            close.cancel_detached_for(&mut core);
+        }
+        assert!(!core.has_pending_closes());
+        assert_eq!(
+            core.resolve_close(old, CloseDecision::Approve),
+            CloseResolution::Stale
+        );
+    }
+}
+
+#[test]
+fn detached_approval_before_install_is_stale_and_queues_every_sibling() {
+    let mut core = confirm();
+    let mut close = coordinator();
+    let PrimaryCommand::CancelAndWake(plans) = close.primary(&mut core, context()).unwrap() else {
+        panic!()
+    };
+    let mut placeholder = confirm();
+    let old = plans[0].pending_items[0].token;
+    let reply = close.resolve(&mut placeholder, old, CloseDecision::Approve, context());
+    assert_eq!(reply.resolution, CloseResolution::Stale);
+    assert_eq!(reply.command, PrimaryCommand::None);
+    assert_eq!(core.pending_close_plans().len(), 2);
+    close.prune(&mut core, true);
+    assert!(!core.has_pending_closes());
+    assert!(core.item_location(item(1)).is_some());
+    assert!(core.item_location(item(6)).is_some());
+}
+
+#[test]
+fn ordinary_batch_resolves_together_and_cannot_bypass_primary() {
+    let mut core = confirm();
+    let mut close = coordinator();
+    let scope = CloseScope::Surface(CHILD);
+    for allowed in [false, true] {
+        let CloseOutcome::Pending(plan) = close
+            .request(&mut core, scope, CloseAuthority::Interactive, true)
+            .unwrap()
+            .outcome
+        else {
+            panic!()
+        };
+        let decisions: Vec<_> = plan
+            .pending_items
+            .iter()
+            .map(|a| (a.token, CloseDecision::Approve))
+            .collect();
+        assert_eq!(decisions.len(), 2);
+        let result = close.resolve_batch(&mut core, &decisions, allowed);
+        if allowed {
+            assert!(
+                matches!(result, CloseResolution::Completed { closed_items, .. } if closed_items.len() == 2)
+            );
+        } else {
+            assert!(matches!(result, CloseResolution::Cancelled { .. }));
+        }
+    }
+    let PrimaryCommand::CancelAndWake(plans) = close.primary(&mut core, context()).unwrap() else {
+        panic!()
+    };
+    let token = plans[0].pending_items[0].token;
+    assert_eq!(
+        close.resolve_batch(&mut core, &[(token, CloseDecision::Approve)], true),
+        CloseResolution::Stale
+    );
+    assert!(close.awaiting(&core, token));
+}
+
+#[test]
 fn interactive_explicit_and_shutdown_authority() {
     let mut core = model();
     let mut close = coordinator();
@@ -541,6 +705,24 @@ fn press_slop_and_middle_parity() {
             PressOutcome::None
         );
     }
+}
+
+#[test]
+fn last_release_records_the_matching_up_sample() {
+    let ctx = PressContext {
+        stamp: stamp(),
+        popup: None,
+    };
+    let mut tracker = PressTracker::new(PressPolicy::default());
+    tracker.press(ctx, 7, Button::Primary, sample(1., 1., 0), None, true);
+    let up = sample(3., 1., 500);
+    assert_eq!(
+        tracker.release(ctx, Some(&7), Button::Primary, up),
+        PressOutcome::Click(7)
+    );
+    assert_eq!(tracker.last_release(), Some((&7, up)));
+    tracker.cancel();
+    assert_eq!(tracker.last_release(), None);
 }
 
 #[test]

@@ -172,6 +172,19 @@ impl ChromeSurfaceState {
         Some(strip)
     }
 
+    /// Discards unpresented geometry while keeping measurements and scroll positions.
+    /// Use [`Self::prune_nodes`] separately to remove deleted model nodes.
+    pub fn retain_presented_strips(&mut self, keep_presented: impl Fn(NodeId) -> bool) {
+        for (&node, entry) in &mut self.strips {
+            if !keep_presented(node) {
+                entry.solved = None;
+            }
+        }
+        if self.popup.as_ref().is_some_and(|p| !keep_presented(p.node)) {
+            self.close_popup();
+        }
+    }
+
     /// Retains live model nodes even when absent from the current frame.
     pub fn prune_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
         self.strips.retain(|&node, _| keep(node));

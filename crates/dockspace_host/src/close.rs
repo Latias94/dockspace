@@ -1,8 +1,11 @@
 //! Close authority and command delivery. The core owns all outstanding approvals.
-use crate::session::{ExistingWindowSlot, ShutdownMode, SurfaceInstance, WindowSlotState};
+use crate::session::{
+    CoreBinding, ExistingWindowSlot, ShutdownMode, SurfaceInstance, WindowSlotState,
+};
 use dockspace::{
-    CloseDecision, CloseOutcome, ClosePlan, CloseRequestResult, CloseResolution, CloseScope,
-    CloseToken, DockError, Dockspace, SurfaceCloseBatch, SurfaceCloseStart, SurfaceId,
+    CloseDecision, CloseOutcome, ClosePlan, CloseRequestId, CloseRequestResult, CloseResolution,
+    CloseScope, CloseToken, DockError, Dockspace, SurfaceCloseBatch, SurfaceCloseStart, SurfaceId,
+    WorkspaceInstanceId,
 };
 
 /// Which windows participate in primary shutdown.
@@ -82,6 +85,8 @@ pub struct CloseCoordinator {
     conflicts: CloseConflictPolicy,
     explicit: ExplicitMainRootClosePolicy,
     batch: Option<SurfaceCloseBatch>,
+    detached_cancellations: Vec<(WorkspaceInstanceId, Vec<CloseRequestId>)>,
+    resume_primary: Option<CoreBinding>,
     shutdown: ShutdownMode,
 }
 
@@ -97,11 +102,13 @@ impl CloseCoordinator {
             conflicts,
             explicit,
             batch: None,
+            detached_cancellations: Vec::new(),
+            resume_primary: None,
             shutdown: ShutdownMode::Running,
         }
     }
 
-    /// Accepted shutdown is sticky across installations.
+    /// Child shutdown is sticky across installations and grants no primary close permission.
     pub fn shutdown(&self) -> ShutdownMode {
         self.shutdown
     }
@@ -128,15 +135,61 @@ impl CloseCoordinator {
         ids
     }
 
+    /// Veto plans left behind when a controller was temporarily swapped out.
+    pub fn cancel_detached_for(&mut self, core: &mut Dockspace) {
+        self.detached_cancellations.retain(|(workspace, requests)| {
+            if *workspace != core.instance_id() {
+                return true;
+            }
+            for &request in requests {
+                core.resolve_close_plan(request, CloseDecision::Veto);
+            }
+            false
+        });
+    }
+
     /// Cancel every outstanding plan owned by the unfinished batch, including on reinstall.
     pub fn cancel_primary(&mut self, core: &mut Dockspace) {
-        if let Some(batch) = self.batch.take() {
-            batch.cancel(core);
+        self.resume_primary = None;
+        self.cancel_detached_for(core);
+        if let Some(batch) = self.batch.take()
+            && let Some(first) = batch.plans().first()
+        {
+            let workspace = first.request_id.workspace();
+            if workspace == core.instance_id() {
+                batch.cancel(core);
+            } else {
+                let requests = batch.plans().iter().map(|p| p.request_id).collect();
+                self.detached_cancellations.push((workspace, requests));
+            }
         }
+    }
+
+    // A committed batch leaves an empty primary. Independent children never
+    // participate in that snapshot. Installation also clears the one-shot resume.
+    fn resume_matches(&self, core: &Dockspace, binding: CoreBinding) -> bool {
+        binding == CoreBinding::capture(core)
+            && match self.behavior {
+                PopOutCloseBehavior::CloseWithMain => {
+                    core.is_empty() && core.surfaces_iter().count() == 1
+                }
+                PopOutCloseBehavior::KeepIndependent => matches!(
+                    core.any_in_scope(CloseScope::Surface(core.primary_surface()), |_| true),
+                    Ok(false)
+                ),
+            }
     }
 
     /// Check at entry after changes to model or host policy.
     pub fn prune(&mut self, core: &mut Dockspace, allowed: bool) -> bool {
+        self.cancel_detached_for(core);
+        if !allowed
+            || self
+                .resume_primary
+                .is_some_and(|binding| !self.resume_matches(core, binding))
+        {
+            self.resume_primary = None;
+        }
         if self
             .batch
             .as_ref()
@@ -270,8 +323,9 @@ impl CloseCoordinator {
         None
     }
 
-    fn finish<H>(&mut self, mut ctx: CloseContext<H>) -> PrimaryCommand<H> {
+    fn finish<H>(&mut self, core: &Dockspace, mut ctx: CloseContext<H>) -> PrimaryCommand<H> {
         self.shutdown = ShutdownMode::Accepted;
+        self.resume_primary = (!ctx.synchronous).then(|| CoreBinding::capture(core));
         if self.behavior == PopOutCloseBehavior::KeepIndependent {
             ctx.children.clear();
         }
@@ -288,23 +342,54 @@ impl CloseCoordinator {
         core: &mut Dockspace,
         ctx: CloseContext<H>,
     ) -> Result<PrimaryCommand<H>, DockError> {
-        if self.shutdown == ShutdownMode::Accepted {
-            return Ok(PrimaryCommand::Accept(Vec::new()));
-        }
         if self.prune(core, ctx.allowed) || self.batch.is_some() || !ctx.allowed {
             return Ok(PrimaryCommand::CancelAndWake(Vec::new()));
         }
+        let resume = self.resume_primary.take();
         let surfaces = self.primary_surfaces(core);
         for &id in &surfaces {
             core.can_close_for_shutdown(CloseScope::Surface(id))?;
         }
+        if resume.is_some() {
+            return Ok(PrimaryCommand::Accept(Vec::new()));
+        }
         match core.begin_surface_close_batch(surfaces)? {
-            SurfaceCloseStart::Immediate { .. } => Ok(self.finish(ctx)),
+            SurfaceCloseStart::Immediate { .. } => Ok(self.finish(core, ctx)),
             SurfaceCloseStart::Pending { batch, new_plans } => {
                 self.batch = Some(batch);
                 Ok(PrimaryCommand::CancelAndWake(new_plans))
             }
         }
+    }
+
+    /// Resolve decisions for one ordinary plan after a single live scope preflight.
+    /// Primary tokens must go through [`Self::resolve`] for atomic surface shutdown.
+    pub fn resolve_batch(
+        &mut self,
+        core: &mut Dockspace,
+        decisions: &[(CloseToken, CloseDecision)],
+        allowed: bool,
+    ) -> CloseResolution {
+        self.cancel_detached_for(core);
+        let Some(&(first, _)) = decisions.first() else {
+            return CloseResolution::Stale;
+        };
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|batch| decisions.iter().any(|&(token, _)| batch.owns_token(token)))
+        {
+            return CloseResolution::Stale;
+        }
+        let valid = allowed
+            && core
+                .scope_for_token(first)
+                .is_some_and(|scope| core.can_close_for_shutdown(scope).is_ok());
+        core.resolve_close_batch(
+            decisions.iter().map(|&(token, decision)| {
+                (token, if valid { decision } else { CloseDecision::Veto })
+            }),
+        )
     }
 
     /// Resolve after rechecking the session, slot, handle and live permissions.
@@ -317,7 +402,15 @@ impl CloseCoordinator {
         ctx: CloseContext<H>,
     ) -> CloseReply<H> {
         let mut command = PrimaryCommand::None;
+        self.cancel_detached_for(core);
         let resolution = if self.batch.as_ref().is_some_and(|b| b.owns_token(token)) {
+            if token.workspace() != core.instance_id() {
+                self.cancel_primary(core);
+                return CloseReply {
+                    resolution: CloseResolution::Stale,
+                    command,
+                };
+            }
             let expected = self.primary_surfaces(core);
             let batch = self.batch.as_mut().expect("owned token");
             if batch.is_approved(token) {
@@ -335,7 +428,7 @@ impl CloseCoordinator {
                 }
                 CloseResolution::Completed { .. } => {
                     self.batch = None;
-                    command = self.finish(ctx);
+                    command = self.finish(core, ctx);
                 }
                 CloseResolution::Cancelled { .. } | CloseResolution::Stale => self.batch = None,
             }

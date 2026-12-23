@@ -757,38 +757,13 @@ impl Dockspace {
             return self.solve_frame(surface, bounds, direction, metrics);
         };
         let mut buffers = SolveBuffers::default();
-        self.animated_into(surface, bounds, direction, metrics, frame, &mut buffers)?;
+        self.solve_frame_animated_into(surface, bounds, direction, metrics, frame, &mut buffers)?;
         Ok(buffers.into_layout().unwrap())
     }
 
-    /// Advances default motion by the elapsed host time using a per-buffer monotonic clock.
+    /// Solves into reusable storage using the same absolute host clock as drag and dwell.
     #[cfg(feature = "motion")]
     pub fn solve_frame_animated_into<'a>(
-        &mut self,
-        surface: SurfaceId,
-        bounds: LogicalRect,
-        direction: LayoutDirection,
-        metrics: &dyn LayoutMetrics,
-        dt: std::time::Duration,
-        buffers: &'a mut SolveBuffers,
-    ) -> Result<&'a SurfaceLayout, DockError> {
-        buffers.now = buffers.now.saturating_add(dt);
-        self.animated_into(
-            surface,
-            bounds,
-            direction,
-            metrics,
-            MotionFrame {
-                now: buffers.now,
-                settings: crate::MotionSettings::default(),
-                preference: crate::MotionPreference::Unknown,
-            },
-            buffers,
-        )
-    }
-
-    #[cfg(feature = "motion")]
-    fn animated_into<'a>(
         &mut self,
         surface: SurfaceId,
         bounds: LogicalRect,

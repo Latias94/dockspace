@@ -84,6 +84,10 @@ impl WindowProbe<'_> {
 
 /// Queries needed to resolve one desktop sample. All handles are frame-local.
 pub trait DesktopProbeBackend {
+    /// Changes whenever a disconnect or reconnect invalidates native identities.
+    fn connection_generation(&self) -> u64 {
+        0
+    }
     /// Returns the global cursor, or none when desktop dragging is unavailable.
     fn desktop_cursor_position(&self) -> Option<PhysicalPoint>;
     /// Returns true for logical desktop coordinates such as `AppKit` points.
@@ -116,6 +120,9 @@ pub trait DesktopProbeBackend {
 pub struct SystemDesktopProbe;
 
 impl DesktopProbeBackend for SystemDesktopProbe {
+    fn connection_generation(&self) -> u64 {
+        crate::x11_connection_generation()
+    }
     fn desktop_cursor_position(&self) -> Option<PhysicalPoint> {
         if !crate::capabilities().supports_live_tear_off() {
             return None;
@@ -178,6 +185,7 @@ impl DesktopSampler {
         windows: &[WindowProbe<'_>],
         backend: &dyn DesktopProbeBackend,
     ) -> Option<DesktopDragInput> {
+        let generation = backend.connection_generation();
         let cursor = backend.desktop_cursor_position()?;
         let mut own = Vec::with_capacity(windows.len());
         let mut excluded = Vec::new();
@@ -191,6 +199,10 @@ impl DesktopSampler {
             }
         }
         let top = backend.window_at_desktop_point(cursor, &excluded);
+        // A transport error can look like a successful hit on empty desktop.
+        if generation != backend.connection_generation() {
+            return None;
+        }
         let own_hit = own.iter().any(|(key, _)| Some(*key) == top);
         let logical = backend.desktop_coordinates_are_logical();
         let mut viewports = Vec::with_capacity(own.len());
@@ -214,6 +226,9 @@ impl DesktopSampler {
             .monitors
             .get_or_refresh_with(Instant::now(), || backend.monitor_work_areas())
             .into_monitors();
+        if generation != backend.connection_generation() {
+            return None;
+        }
         let input = DesktopDragInput {
             cursor,
             hovered_surface: hovered.map(|(surface, _)| surface),
@@ -241,9 +256,15 @@ mod tests {
         logical: bool,
         cursor: Option<PhysicalPoint>,
         stacking: Vec<u64>,
+        generation: std::cell::Cell<u64>,
+        disconnect: std::cell::Cell<bool>,
+        reconnect_on_geometry: std::cell::Cell<bool>,
     }
 
     impl DesktopProbeBackend for Desktop {
+        fn connection_generation(&self) -> u64 {
+            self.generation.get()
+        }
         fn desktop_cursor_position(&self) -> Option<PhysicalPoint> {
             self.cursor
         }
@@ -256,6 +277,10 @@ mod tests {
             exclude: &[NativeWindowKey],
         ) -> Option<NativeWindowKey> {
             assert_eq!(Some(point), self.cursor);
+            if self.disconnect.take() {
+                self.generation.set(self.generation.get() + 2);
+                return None;
+            }
             self.stacking
                 .iter()
                 .copied()
@@ -267,6 +292,9 @@ mod tests {
         }
         fn window_geometry(&self, window: &WindowProbe<'_>) -> Option<NativeWindowGeometry> {
             assert!(!window.is_excluded);
+            if self.reconnect_on_geometry.take() {
+                self.generation.set(self.generation.get() + 2);
+            }
             window.geometry
         }
     }
@@ -276,6 +304,9 @@ mod tests {
             logical: false,
             cursor: PhysicalPoint::new(-40.0, 80.0).ok(),
             stacking: stacking.to_vec(),
+            generation: 1.into(),
+            disconnect: false.into(),
+            reconnect_on_geometry: false.into(),
         }
     }
 
@@ -292,6 +323,25 @@ mod tests {
         });
         w.is_focused = true;
         w
+    }
+
+    #[test]
+    fn disconnect_and_reconnect_during_hit_test_discards_the_frame() {
+        let sampler = DesktopSampler::default();
+        let backend = desktop(&[1]);
+        backend.disconnect.set(true);
+        assert!(sampler.sample_with(&[window()], &backend).is_none());
+        let next = sampler.sample_with(&[window()], &backend).unwrap();
+        assert_eq!(next.hovered_surface, Some(MAIN_SURFACE));
+    }
+
+    #[test]
+    fn geometry_from_a_new_connection_cannot_validate_an_old_hit() {
+        let sampler = DesktopSampler::default();
+        let backend = desktop(&[1]);
+        backend.reconnect_on_geometry.set(true);
+        assert!(sampler.sample_with(&[window()], &backend).is_none());
+        assert!(sampler.sample_with(&[window()], &backend).is_some());
     }
 
     #[test]

@@ -238,6 +238,11 @@ pub(super) fn build_solved_edge_dock(
         (!is_open && dock.collapsed_strip_extent > 0.0).then_some(dock_rect);
 
     let solved_tree = if is_open && let Some(root) = tree.roots.get(&dock.root) {
+        let previous = previous.or_else(|| {
+            let slots = &mut scratch.hidden_drawers;
+            let index = slots.iter().position(|(side, _)| *side == dock.side)?;
+            Some(slots.swap_remove(index).1)
+        });
         Some(solve_root_tree(
             tree,
             policy,
@@ -254,6 +259,15 @@ pub(super) fn build_solved_edge_dock(
             previous.unwrap_or_default(),
         )?)
     } else {
+        // The static target is closed, but animation may still paint its tree this frame.
+        if let Some(previous) = previous {
+            let slots = &mut scratch.hidden_drawers;
+            if let Some((_, slot)) = slots.iter_mut().find(|(side, _)| *side == dock.side) {
+                *slot = previous;
+            } else {
+                slots.push((dock.side, previous));
+            }
+        }
         None
     };
 

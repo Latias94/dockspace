@@ -12,8 +12,6 @@ use std::cell::RefCell;
 /// Reusable solver output and temporary storage. Use one per mounted surface.
 #[derive(Default)]
 pub struct SolveBuffers {
-    #[cfg(feature = "motion")]
-    pub(crate) now: std::time::Duration,
     pub(crate) output: Option<SurfaceLayout>,
     pub(crate) heights: Vec<(FloatingId, f64)>,
     pub(crate) cache: MetricsCache,
@@ -131,6 +129,7 @@ impl LayoutMetrics for Cached<'_> {
 pub(crate) struct SolverScratch {
     #[cfg(feature = "motion")]
     pub(super) animation: super::animation::AnimationScratch,
+    pub(super) hidden_drawers: Vec<(super::DockSide, SolvedTree)>,
     pub(crate) drag: crate::interaction::DragScratch,
     pub(super) main_memo: FastMap<NodeId, NodeMemo>,
     pub(super) main_shapes: FastMap<NodeId, ResolvedGridShape>,

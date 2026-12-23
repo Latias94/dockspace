@@ -169,6 +169,57 @@ fn host_clip_preserves_bands_and_degrades_close_to_body() {
 }
 
 #[test]
+fn native_unmounted_interior_and_folded_midpoints_require_resampling() {
+    let items = members(4);
+    let header = rect(0., 0., 180., 20.);
+    for direction in [Ltr, Rtl] {
+        let x = |v| if direction == Ltr { v } else { 180. - v };
+        let slot = |ordinal: usize, center| {
+            let bounds = rect(x(center) - 30., 0., 60., 20.);
+            NativeTabSlot {
+                key: items[ordinal].key,
+                ordinal,
+                full_bounds: bounds,
+                visible_bounds: bounds,
+                closable: false,
+                close_bounds: None,
+            }
+        };
+        let input = NativeTabStripInput {
+            header,
+            viewport: header,
+            slots: &[slot(0, 30.), slot(2, 150.)],
+            visible_ordinals: &[0, 1, 2],
+            member_count: 4,
+            direction,
+            rendered_direction: None,
+            blocked_regions: &[],
+        };
+        let strip = NativeTabStrip::from_slots(input);
+        assert_eq!(
+            strip.drop_hit_at(point(x(90.), 10.)),
+            TabStripDropHit::Blocked
+        );
+        assert!(matches!(
+            strip.drop_hit_at(point(x(10.), 10.)),
+            TabStripDropHit::Gap { index: 0, .. }
+        ));
+        assert!(matches!(
+            strip.drop_hit_at(point(x(170.), 10.)),
+            TabStripDropHit::Gap { index: 4, .. }
+        ));
+        let folded = NativeTabStrip::from_slots(NativeTabStripInput {
+            slots: &[slot(0, 30.), slot(1, 150.), slot(2, 90.)],
+            ..input
+        });
+        assert_eq!(
+            folded.drop_hit_at(header.center()),
+            TabStripDropHit::Blocked
+        );
+    }
+}
+
+#[test]
 fn native_ordinals_use_full_midpoints_and_the_true_end_gap() {
     let items = members(7);
     let header = rect(0., 0., 210., 20.);

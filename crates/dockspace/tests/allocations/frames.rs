@@ -333,12 +333,69 @@ fn resize_preview_and_drain() {
     }
 }
 
+fn motion(now: Duration) -> MotionFrame {
+    MotionFrame {
+        now,
+        preference: MotionPreference::Full,
+        settings: MotionSettings::default(),
+    }
+}
+
+#[test]
+fn closing_drawer_reuses_the_animated_tree() {
+    let mut ds = fixture();
+    let mut buffers = SolveBuffers::default();
+    let mut now = Duration::from_secs(30);
+    ds.solve_frame_animated_into(
+        MAIN_SURFACE,
+        bounds(),
+        DIR,
+        &DefaultMetrics,
+        motion(now),
+        &mut buffers,
+    )
+    .unwrap();
+    ds.set_edge_dock_open(MAIN_SURFACE, DockSide::Left, false)
+        .unwrap();
+    zero(|| {
+        now += Duration::from_millis(12);
+        let frame = ds
+            .solve_frame_animated_into(
+                MAIN_SURFACE,
+                bounds(),
+                DIR,
+                &DefaultMetrics,
+                motion(now),
+                &mut buffers,
+            )
+            .unwrap();
+        let drawer = frame
+            .edge_docks
+            .iter()
+            .find(|d| d.side == DockSide::Left)
+            .unwrap();
+        assert!(frame.motion_active && drawer.can_expand() && drawer.tree.is_some());
+    });
+}
+
+#[test]
+fn repeated_occlusion_queries_reuse_the_interval_storage() {
+    let ds = fixture();
+    let layout = ds
+        .solve(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics)
+        .unwrap();
+    let rect = layout.contained[0].clip_bounds;
+    zero(|| assert!(layout.is_rect_fully_occluded_by_upper_layers(rect, SurfaceHitOwner::Main)));
+}
+
 #[test]
 fn animated_frames_retain_buffers() {
     let mut ds = fixture();
     let mut buffers = SolveBuffers::default();
+    let mut now = Duration::ZERO;
     zero(|| {
         for width in [1680., 1650.] {
+            now += Duration::from_millis(16);
             let rect = LogicalRect::new(10., 20., width, 980.).unwrap();
             let frame = ds
                 .solve_frame_animated_into(
@@ -346,7 +403,7 @@ fn animated_frames_retain_buffers() {
                     rect,
                     DIR,
                     &DefaultMetrics,
-                    Duration::from_millis(16),
+                    motion(now),
                     &mut buffers,
                 )
                 .unwrap();

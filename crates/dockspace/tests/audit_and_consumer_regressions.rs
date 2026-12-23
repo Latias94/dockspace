@@ -1670,6 +1670,47 @@ fn dwell_expiry_rechecks_active_ancestors_and_live_drop_policy() {
 
 #[cfg(feature = "motion")]
 #[test]
+fn animated_buffers_share_the_host_dwell_clock_and_respect_reduced_motion() {
+    let (mut ds, _, mut update) = nested_dwell_fixture();
+    drag_item(&mut ds, item(3));
+    update.now = Duration::from_secs(30);
+    let deadline = ds
+        .update_drag(&update, &DefaultMetrics)
+        .unwrap()
+        .next_timer
+        .unwrap();
+    let mut a = SolveBuffers::default();
+    let mut b = SolveBuffers::default();
+    for (part, buffers, preference) in [
+        (1, &mut a, MotionPreference::Full),
+        (2, &mut b, MotionPreference::Reduced),
+    ] {
+        let frame = MotionFrame {
+            now: update.now + deadline.checked_sub(update.now).unwrap() * part / 4,
+            preference,
+            ..motion_frame(0)
+        };
+        let layout = ds
+            .solve_frame_animated_into(
+                MAIN_SURFACE,
+                update.surface_bounds.unwrap(),
+                update.direction,
+                &DefaultMetrics,
+                frame,
+                buffers,
+            )
+            .unwrap();
+        let dwell = layout.overlay.as_ref().unwrap().hovered_tab_dwell.unwrap();
+        assert!((f64::from(dwell.progress) - f64::from(part) / 4.).abs() < 1e-6);
+        assert_eq!(layout.motion_active, preference == MotionPreference::Full);
+        assert_eq!(ds.next_timer_deadline(), Some(deadline));
+    }
+    assert!(ds.poll_timers(deadline));
+    assert!(ds.item_location(item(2)).unwrap().active);
+}
+
+#[cfg(feature = "motion")]
+#[test]
 fn motion_off_preserves_the_discrete_dwell_deadline_without_requesting_frames() {
     let (mut ds, _, update) = nested_dwell_fixture();
     drag_item(&mut ds, item(3));

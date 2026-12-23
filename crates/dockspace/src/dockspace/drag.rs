@@ -418,7 +418,14 @@ impl Dockspace {
                 if let DragSource::Floating(floating) = source
                     && let Some(index) = target.contained.iter().position(|f| f.id == floating)
                 {
-                    let bounds = self.clamped_floating_bounds_for(surface, floating, bounds)?;
+                    let title_height = drag
+                        .floating_title_height
+                        .unwrap_or_else(|| self.effective_floating_title_height(floating));
+                    let bounds = self.clamped_floating_bounds_with_title_height(
+                        surface,
+                        bounds,
+                        title_height,
+                    )?;
                     let next_work_rect = self.last_surface_bounds.get(&surface).copied();
                     let existing = &target.contained[index];
                     let bounds_changed =
@@ -456,8 +463,14 @@ impl Dockspace {
                     }
                     return Ok(DragCommitOutcome::Floated(floating));
                 }
-                self.float_source(source, surface, bounds, None)
-                    .map(DragCommitOutcome::Floated)
+                self.float_source_with_height(
+                    source,
+                    surface,
+                    bounds,
+                    None,
+                    drag.floating_title_height,
+                )
+                .map(DragCommitOutcome::Floated)
             }
             #[cfg(feature = "multiview")]
             DragTarget::NativeTearOff { outer_bounds, .. } => {

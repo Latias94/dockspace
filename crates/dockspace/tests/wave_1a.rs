@@ -253,7 +253,7 @@ fn measurement_context_and_overflow_survive_zoom() {
 fn animation_reflow_shares_outer_measurements() {
     let mut ds = layered();
     let mut buffers = SolveBuffers::default();
-    for x in [390., 430., 430.] {
+    for (ms, x) in [(0, 390.), (16, 430.), (32, 430.)] {
         ds.set_floating_bounds(
             MAIN_SURFACE,
             FLOAT,
@@ -266,7 +266,11 @@ fn animation_reflow_shares_outer_measurements() {
             rect(),
             DIR,
             &metrics,
-            Duration::from_millis(16),
+            MotionFrame {
+                now: Duration::from_millis(ms),
+                settings: MotionSettings::default(),
+                preference: MotionPreference::Full,
+            },
             &mut buffers,
         )
         .unwrap();
@@ -295,6 +299,81 @@ fn drawer_resize_measures_each_host_query_once_per_sample() {
         );
         assert_eq!(metrics.panes.borrow().len(), 4);
     }
+}
+
+#[test]
+fn equalizing_an_implicit_auto_grid_preserves_the_wide_weights() {
+    let grid = DockNode::grid_with_weights(
+        GridShape::Auto,
+        [1., 1.],
+        [1., 2., 3.],
+        (1..=6).map(|i| DockNode::tabs([id(i)])),
+    )
+    .unwrap();
+    let mut ds = Dockspace::from_layout(DockLayout::single(grid), DockPolicy::new()).unwrap();
+    let narrow = LogicalRect::new(0., 0., 560., 700.).unwrap();
+    let wide = ds
+        .solve_frame(MAIN_SURFACE, rect(), DIR, &DefaultMetrics)
+        .unwrap();
+    assert_eq!(
+        wide.main
+            .as_ref()
+            .unwrap()
+            .grid_shapes
+            .values()
+            .next()
+            .unwrap()
+            .columns,
+        3
+    );
+    assert!(
+        wide.pane(id(1)).unwrap().layout_bounds.width()
+            < wide.pane(id(2)).unwrap().layout_bounds.width()
+    );
+    let small = ds
+        .solve_frame(MAIN_SURFACE, narrow, DIR, &DefaultMetrics)
+        .unwrap();
+    let tree = small.main.as_ref().unwrap();
+    assert_eq!(tree.grid_shapes.values().next().unwrap().columns, 2);
+    let version = ds.version();
+    assert!(
+        !ds.equalize_junction(
+            MAIN_SURFACE,
+            &tree.junctions[0].id,
+            narrow,
+            DIR,
+            &DefaultMetrics
+        )
+        .unwrap()
+    );
+    assert_eq!(ds.version(), version);
+    assert_eq!(
+        wide,
+        ds.solve_frame(MAIN_SURFACE, rect(), DIR, &DefaultMetrics)
+            .unwrap()
+    );
+}
+
+#[test]
+fn stepped_coverage_merges_redundant_floats_and_detects_a_slit() {
+    let mut layout = layered()
+        .solve(MAIN_SURFACE, rect(), DIR, &DefaultMetrics)
+        .unwrap();
+    let template = layout.contained.pop().unwrap();
+    let area = LogicalRect::new(300., 200., 200., 100.).unwrap();
+    for i in 0..10 {
+        let y = 200. + f64::from(i) * 10.;
+        let step = 50. + f64::from(i) * 10.;
+        for (x, width) in [(300., step), (300. + step, 200. - step), (310., 20.)] {
+            let mut frame = template.clone();
+            frame.id = FloatingId::try_new(layout.contained.len() as u64 + 1).unwrap();
+            frame.clip_bounds = LogicalRect::new(x, y, width, 10.).unwrap();
+            layout.contained.push(frame);
+        }
+    }
+    assert!(layout.is_rect_fully_occluded_by_upper_layers(area, SurfaceHitOwner::Main));
+    layout.contained[16].clip_bounds = LogicalRect::new(401., 250., 99., 10.).unwrap();
+    assert!(!layout.is_rect_fully_occluded_by_upper_layers(area, SurfaceHitOwner::Main));
 }
 
 #[test]
@@ -339,6 +418,39 @@ fn occlusion_and_atomic_junction() {
             .unwrap()
     );
     assert_eq!(ds.version(), version + 1);
+}
+
+#[test]
+fn static_float_commit_uses_the_confirmed_title_measurement() {
+    let mut ds = layered();
+    ds.solve_frame(MAIN_SURFACE, rect(), DIR, &Metrics::default())
+        .unwrap();
+    ds.begin_drag(
+        DragSource::Floating(FLOAT),
+        LogicalPoint::ZERO,
+        Some((240., 400.)),
+    )
+    .unwrap();
+    let mut update = DragUpdate::local(
+        MAIN_SURFACE,
+        LogicalPoint::new(200., 685.).unwrap(),
+        rect(),
+        DIR,
+        Duration::ZERO,
+    );
+    update.modifiers = DragModifiers::from_keys(true, false, false);
+    let mut buffers = SolveBuffers::default();
+    let status = ds
+        .prepare_static_drag_frame(MAIN_SURFACE, rect(), DIR, &DefaultMetrics, &mut buffers)
+        .unwrap()
+        .update_drag(&update, DragRestrictions::default())
+        .unwrap();
+    let Some(DragTarget::ContainedFloat { bounds, .. }) = status.target else {
+        panic!()
+    };
+    assert!(bounds.y() > 600.);
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Floated(FLOAT));
+    assert_eq!(ds.floating_bounds(MAIN_SURFACE, FLOAT), Some(bounds));
 }
 
 #[test]

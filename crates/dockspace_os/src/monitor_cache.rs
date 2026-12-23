@@ -27,6 +27,7 @@ impl MonitorProbeResult {
 #[derive(Debug)]
 struct MonitorSnapshot {
     at: Instant,
+    refresh_seq: u64,
     monitors: Vec<MonitorWorkArea>,
 }
 
@@ -34,6 +35,7 @@ struct MonitorSnapshot {
 struct MonitorCacheState {
     snapshot: Option<MonitorSnapshot>,
     epoch: u64,
+    refresh_seq: u64,
 }
 
 impl MonitorCacheState {
@@ -99,14 +101,18 @@ impl MonitorCache {
         probe: impl FnOnce() -> MonitorProbeResult,
     ) -> MonitorProbeResult {
         use MonitorProbeResult::{Available, Empty, Unavailable};
-        let epoch = {
-            let state = self.lock();
+        let (epoch, refresh_seq) = {
+            let mut state = self.lock();
             if let Some(snapshot) = &state.snapshot
                 && now.saturating_duration_since(snapshot.at) < self.ttl
             {
                 return Available(snapshot.monitors.clone());
             }
-            state.epoch
+            state.refresh_seq = state
+                .refresh_seq
+                .checked_add(1)
+                .expect("refresh sequence exhausted");
+            (state.epoch, state.refresh_seq)
         };
         let result = probe();
         let mut state = self.lock();
@@ -115,9 +121,14 @@ impl MonitorCache {
             _ if state.epoch != epoch => Unavailable,
             Available(monitors) if monitors.is_empty() => Empty,
             Available(monitors) if monitors.iter().all(valid_monitor) => {
-                if state.snapshot.as_ref().is_none_or(|s| now >= s.at) {
+                if state
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|s| now >= s.at && refresh_seq > s.refresh_seq)
+                {
                     state.snapshot = Some(MonitorSnapshot {
                         at: now,
+                        refresh_seq,
                         monitors: monitors.clone(),
                     });
                     return Available(monitors);
@@ -205,6 +216,24 @@ mod tests {
                 sample(200.0)
             }),
             Unavailable
+        );
+    }
+
+    #[test]
+    fn reentrant_refresh_at_the_same_instant_wins() {
+        let cache = MonitorCache::with_ttl(Duration::ZERO);
+        let now = Instant::now();
+        let result = cache.get_or_refresh_with(now, || {
+            assert_eq!(
+                cache.get_or_refresh_with(now, || sample(300.0)),
+                sample(300.0)
+            );
+            sample(200.0)
+        });
+        assert_eq!(result, sample(300.0));
+        assert_eq!(
+            cache.get_or_refresh_with(now, || Unavailable),
+            sample(300.0)
         );
     }
 

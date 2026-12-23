@@ -875,36 +875,44 @@ impl SurfaceLayout {
         owner: SurfaceHitOwner,
         excluded_source: Option<DragSource>,
     ) -> bool {
-        // Sweep the vertical slabs formed by cover edges. Within a slab the union
-        // is constant, so advancing through overlapping Y intervals proves coverage.
-        let covers = || {
-            self.upper_layer_bounds(owner, excluded_source)
-                .filter_map(|r| rect.intersect(r))
-        };
-        let mut x = rect.x();
-        while x < rect.max().x() {
-            let mut next = rect.max().x();
-            let mut y = rect.y();
-            while y < rect.max().y() {
-                let mut end = y;
-                for cover in covers() {
+        if rect.width() <= 0. || rect.height() <= 0. {
+            return false;
+        }
+        // This read-only query also runs outside a solve. Keep its scratch local to
+        // the calling thread so shared layouts stay immutable and Sync.
+        thread_local! {
+            static COVERS: std::cell::RefCell<Vec<LogicalRect>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        COVERS.with_borrow_mut(|covers| {
+            covers.clear();
+            covers.extend(
+                self.upper_layer_bounds(owner, excluded_source)
+                    .filter_map(|r| rect.intersect(r)),
+            );
+            // Every slab uses the same Y ordering. Merge its active intervals in one pass.
+            covers.sort_unstable_by(|a, b| a.y().total_cmp(&b.y()));
+            let mut x = rect.x();
+            while x < rect.max().x() {
+                let mut next = rect.max().x();
+                let mut y = rect.y();
+                for cover in covers.iter() {
                     if cover.x() > x {
                         next = next.min(cover.x());
                     } else if cover.max().x() > x {
-                        next = next.min(cover.max().x());
-                        if cover.y() <= y {
-                            end = end.max(cover.max().y());
+                        if cover.y() > y {
+                            return false;
                         }
+                        next = next.min(cover.max().x());
+                        y = y.max(cover.max().y());
                     }
                 }
-                if end <= y {
+                if y < rect.max().y() {
                     return false;
                 }
-                y = end;
+                x = next;
             }
-            x = next;
-        }
-        rect.width() > 0. && rect.height() > 0.
+            true
+        })
     }
 
     /// Iterates every active [`SolvedPane`] across edge docks, main tree, and contained floats in paint order.

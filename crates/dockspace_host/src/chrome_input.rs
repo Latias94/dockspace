@@ -265,6 +265,13 @@ impl ChromeInputStateMachine {
                     }
                     _ => target,
                 };
+                // Force an independent capture for controls with no double-click action.
+                let count = match target {
+                    Target::Strip(_, Strip::TabBody(_))
+                    | Target::Splitter(_)
+                    | Target::Junction(_) => count,
+                    _ => Some(1),
+                };
                 let outcome = self
                     .press
                     .press(ctx, target, button, p, count, target.draggable());

@@ -193,7 +193,11 @@ pub(crate) fn equalize_weights(
                 Axis::Horizontal => col_weights,
                 Axis::Vertical => row_weights,
             };
-            if all || target.len() != count {
+            // An unmatched Auto Grid shape already renders equal tracks implicitly.
+            if !all && target.len() != count {
+                return Ok(());
+            }
+            if all {
                 let next = vec![1.0 / count as f64; count];
                 if *target != next {
                     *target = next;

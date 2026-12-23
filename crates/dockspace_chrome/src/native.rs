@@ -57,6 +57,7 @@ pub struct NativeTabStrip {
     slots: Vec<NativeTabSlot>,
     visible: Vec<usize>,
     midpoints: Vec<(usize, f64)>,
+    missing_spans: Vec<std::ops::Range<f64>>,
     member_count: usize,
     direction: LayoutDirection,
     blocked: Vec<LogicalRect>,
@@ -103,16 +104,29 @@ impl NativeTabStrip {
             }
             _ => input.rendered_direction.unwrap_or(input.direction),
         };
-        let midpoints = slots
+        let mut midpoints: Vec<_> = slots
             .iter()
             .map(|s| (s.ordinal, logical_x(direction, s.full_bounds.center().x())))
             .collect();
+        let mut missing_spans = Vec::new();
+        if midpoints.windows(2).any(|pair| pair[0].1 >= pair[1].1) {
+            // A folded strip has no reliable ordering for a midpoint search.
+            midpoints.clear();
+        } else {
+            for pair in midpoints.windows(2) {
+                let next = visible.partition_point(|&ordinal| ordinal <= pair[0].0);
+                if visible.get(next) != Some(&pair[1].0) {
+                    missing_spans.push(pair[0].1..pair[1].1);
+                }
+            }
+        }
         Self {
             header: input.header,
             viewport,
             slots,
             visible,
             midpoints,
+            missing_spans,
             member_count: input.member_count,
             direction,
             blocked: input.blocked_regions.to_vec(),
@@ -172,15 +186,18 @@ impl NativeTabStrip {
         if !self.header.contains(point) || !clip.contains(point) {
             return TabStripDropHit::Outside;
         }
-        if self.blocked_at(point) || self.slots.is_empty() {
+        let position = logical_x(self.direction, point.x());
+        if self.blocked_at(point)
+            || self.midpoints.is_empty()
+            || self
+                .missing_spans
+                .iter()
+                .any(|span| span.contains(&position))
+        {
             return TabStripDropHit::Blocked;
         }
-        let index = resolve_tab_gap_index(
-            self.member_count,
-            &self.visible,
-            &self.midpoints,
-            logical_x(self.direction, point.x()),
-        );
+        let index =
+            resolve_tab_gap_index(self.member_count, &self.visible, &self.midpoints, position);
         let hovered = self
             .slots
             .iter()
@@ -193,7 +210,7 @@ impl NativeTabStrip {
     #[must_use]
     pub fn gap_x(&self, index: usize) -> Option<f64> {
         let viewport = self.viewport?;
-        if index > self.member_count {
+        if self.midpoints.is_empty() || index > self.member_count {
             return None;
         }
         let next = self.visible.partition_point(|&i| i < index);

@@ -167,6 +167,43 @@ fn popup_border_outside_close_capture_reopen_and_keyboard() {
 }
 
 #[test]
+fn rapid_scroll_clicks_each_capture_and_advance() {
+    let core = model();
+    let layout = core
+        .solve(
+            MAIN_SURFACE,
+            LogicalRect::new(0., 0., 280., 400.).unwrap(),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let mut stream = Stream::new(&layout);
+    let tabs = &layout.main.as_ref().unwrap().tabs[0];
+    let n = tabs.node;
+    for (ms, count) in [(0, None), (100, None), (200, Some(2))] {
+        let offset = stream.state.scroll_offset(n);
+        let strip = SolvedTabStrip::solve(
+            tabs.header_bounds.unwrap(),
+            &tabs.members,
+            offset,
+            layout.direction,
+            TabStripConfig::default(),
+            |_| true,
+            |_| 150.,
+        );
+        let point = strip.scroll_forward.unwrap().center();
+        stream.state.set_strip(layout.surface, n, strip);
+        let p = PointerSample {
+            point,
+            now: Duration::from_millis(ms),
+        };
+        stream.send(Event::Down(Button::Primary, p, count));
+        assert_eq!(stream.send(Event::Up(Button::Primary, p)), [Intent::Redraw]);
+        assert!(stream.state.scroll_offset(n) > offset);
+    }
+}
+
+#[test]
 fn overflow_opener_and_hover_dwell() {
     let core = model();
     let layout = core

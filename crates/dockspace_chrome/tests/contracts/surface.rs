@@ -210,6 +210,36 @@ fn floating_title_actions_raise_and_opaque_interiors_obey_z_order() {
 }
 
 #[test]
+fn unpresented_strip_loses_geometry_and_popup_but_keeps_scroll() {
+    let l = layout(true);
+    let tabs = &l.main.as_ref().unwrap().tabs[0];
+    let node = tabs.node;
+    let header = tabs.header_bounds.unwrap();
+    let mut state = ChromeSurfaceState::default();
+    state.set_measured(
+        node,
+        MeasuredTabStrip::from_measurements(&tabs.members, |_| TabMeasurement::new(190.)),
+    );
+    state
+        .reproject(l.surface, node, header, l.direction)
+        .unwrap();
+    state.set_scroll_offset(node, 50.);
+    let menu = PopupMenuRequest::new(header, l.bounds, &tabs.members)
+        .solve_with(|_| PopupRowMeasurement::default());
+    state.open_popup(OverflowPopup {
+        node,
+        frame: menu.bounds,
+        menu,
+    });
+    state.retain_presented_strips(|id| id == node);
+    assert!(state.strip(node).is_some() && state.popup().is_some());
+    state.retain_presented_strips(|_| false);
+    assert!(state.strip(node).is_none() && state.popup().is_none());
+    assert!(state.measured(node).is_some());
+    assert_eq!(state.scroll_offset(node).to_bits(), 50_f64.to_bits());
+}
+
+#[test]
 fn popup_owns_rows_padding_outer_frame_and_dismissal_until_closed() {
     let l = layout(true);
     let mut state = ChromeSurfaceState::default();

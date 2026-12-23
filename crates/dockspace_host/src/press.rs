@@ -149,6 +149,12 @@ impl<T: PartialEq + Clone> PressTracker<T> {
         self.last.as_ref().map(|(target, _)| target)
     }
 
+    /// Target, position and timestamp of the last matching primary release.
+    /// The next press consumes this history for double-click recognition.
+    pub fn last_release(&self) -> Option<(&T, PointerSample)> {
+        self.last.as_ref().map(|(target, sample)| (target, *sample))
+    }
+
     /// Supply native click count when available. Otherwise use synthetic timing.
     pub fn press(
         &mut self,
