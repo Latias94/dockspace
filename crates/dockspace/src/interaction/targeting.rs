@@ -12,6 +12,32 @@ use std::ops::ControlFlow;
 /// Malformed host input must suppress the contained-float fallback too.
 pub(crate) struct InvalidTabSlot;
 
+/// Clamps a validated tab-bar insertion index to the legal pin/unpin partition range.
+///
+/// Same-bar pinned tab drags clamp into `0..=pinned_count`; same-bar unpinned, cross-bar,
+/// and external drags clamp into `pinned_count..=children.len()`.
+pub(crate) fn clamp_tab_gap_index(
+    tree: &WorkspaceTree,
+    source: Option<DragSource>,
+    tabs_node: NodeId,
+    raw_index: usize,
+) -> usize {
+    let Some(NodeKind::Tabs { children, .. }) = tree.nodes.get(&tabs_node).map(|n| &n.kind) else {
+        return raw_index;
+    };
+    let pinned_count = crate::tree::pinned_prefix_len(children);
+    let same_bar_pinned = matches!(
+        source,
+        Some(DragSource::Tab { tabs, key })
+            if tabs == tabs_node && children.iter().any(|entry| entry.key == key && entry.pinned)
+    );
+    if same_bar_pinned {
+        raw_index.min(pinned_count)
+    } else {
+        raw_index.clamp(pinned_count, children.len())
+    }
+}
+
 /// Resolves the drop target and overlay for `point` on `surface`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_surface_drop(
@@ -55,17 +81,18 @@ pub(crate) fn resolve_surface_drop(
         && layout.tab_header_visible(tabs.node, excluded_source)
         && let Some(header_bounds) = tabs.header_bounds
     {
+        let index = clamp_tab_gap_index(tree, excluded_source, tabs.node, slot.index);
         return Ok((
             Some(DragTarget::TabGap {
                 surface: layout.surface,
                 tabs_node: tabs.node,
-                index: slot.index,
+                index,
             }),
             SolvedOverlay::for_tab_gap(
                 owner,
                 TabGapIndicator {
                     tabs_node: tabs.node,
-                    index: slot.index,
+                    index,
                     header_bounds,
                 },
             ),

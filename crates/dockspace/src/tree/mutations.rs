@@ -186,7 +186,7 @@ impl WorkspaceTree {
         }
     }
 
-    /// Reorders a direct tab inside a `Tabs` container to `new_index`.
+    /// Reorders a direct tab inside a `Tabs` container to `new_index`, clamping within its pin zone.
     pub(crate) fn reorder_tab(
         &mut self,
         tabs_node: NodeId,
@@ -209,13 +209,63 @@ impl WorkspaceTree {
                 "tab key not found in Tabs container",
             ));
         };
-        let clamped = new_index.min(children.len().saturating_sub(1));
+        let pinned_count = super::pinned_prefix_len(children);
+        let clamped = if children[old_index].pinned {
+            new_index.min(pinned_count.saturating_sub(1))
+        } else {
+            new_index.clamp(pinned_count, children.len().saturating_sub(1))
+        };
         if old_index == clamped {
             return Ok(false);
         }
         let selected_key = children.get(*selected).map(|e| e.key);
         let entry = children.remove(old_index);
         children.insert(clamped, entry);
+        if let Some(sk) = selected_key
+            && let Some(new_sel) = children.iter().position(|e| e.key == sk)
+        {
+            *selected = new_sel;
+        }
+        Ok(true)
+    }
+
+    /// Sets the pinned state of a direct tab inside `tabs_node`, maintaining the leading-prefix
+    /// partition and preserving `selected_key`. Returns `Ok(true)` if the state changed.
+    pub(crate) fn set_tab_pinned(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        pinned: bool,
+    ) -> Result<bool, DockError> {
+        let Some(node) = self.nodes.get_mut(&tabs_node) else {
+            return Err(DockError::UnknownNode(tabs_node));
+        };
+        let NodeKind::Tabs {
+            children, selected, ..
+        } = &mut node.kind
+        else {
+            return Err(DockError::InvalidLayout(
+                "target node is not a Tabs container",
+            ));
+        };
+        let Some(old_index) = children.iter().position(|e| e.key == key) else {
+            return Err(DockError::InvalidLayout(
+                "tab key not found in Tabs container",
+            ));
+        };
+        if children[old_index].pinned == pinned {
+            return Ok(false);
+        }
+        let pinned_count = super::pinned_prefix_len(children);
+        let selected_key = children.get(*selected).map(|e| e.key);
+        let mut entry = children.remove(old_index);
+        entry.pinned = pinned;
+        let target_index = if pinned {
+            pinned_count
+        } else {
+            pinned_count.saturating_sub(1)
+        };
+        children.insert(target_index, entry);
         if let Some(sk) = selected_key
             && let Some(new_sel) = children.iter().position(|e| e.key == sk)
         {
@@ -528,7 +578,10 @@ impl WorkspaceTree {
                             ..
                         }) = self.nodes.get_mut(&target_node)
                         {
-                            let base = tab_index.unwrap_or(children.len()).min(children.len());
+                            let pinned_count = super::pinned_prefix_len(children);
+                            let base = tab_index
+                                .unwrap_or(children.len())
+                                .clamp(pinned_count, children.len());
                             let mut last_key = None;
                             for (offset, entry) in entries_to_add.into_iter().enumerate() {
                                 last_key = Some(entry.key);
@@ -547,6 +600,7 @@ impl WorkspaceTree {
                         let mut entries = vec![TabEntry {
                             key: TabKey::Item(target_item),
                             layout_title: None,
+                            pinned: false,
                         }];
                         let added = self.node_to_tab_entries(
                             payload_node,
@@ -778,6 +832,7 @@ impl WorkspaceTree {
                     children: vec![TabEntry {
                         key,
                         layout_title: title,
+                        pinned: false,
                     }],
                     selected: 0,
                     mru: vec![key],
@@ -804,10 +859,14 @@ impl WorkspaceTree {
                 vec![TabEntry {
                     key: TabKey::Item(item),
                     layout_title: None,
+                    pinned: false,
                 }]
             }
-            NodeKind::Tabs { children, .. } if merge_tabs_children => {
+            NodeKind::Tabs { mut children, .. } if merge_tabs_children => {
                 self.nodes.remove(&node_id);
+                for entry in &mut children {
+                    entry.pinned = false;
+                }
                 children
             }
             NodeKind::Pane { .. }
@@ -819,6 +878,7 @@ impl WorkspaceTree {
                 vec![TabEntry {
                     key: TabKey::Layout(node_id),
                     layout_title: Some(title),
+                    pinned: false,
                 }]
             }
         }

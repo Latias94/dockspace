@@ -81,6 +81,8 @@ pub enum DockNode {
         selected: usize,
         /// Whether this container acts as the root's persistent central anchor (allowed to stay empty).
         central: bool,
+        /// Number of leading pinned tabs in `tabs` (clamped to `tabs.len()`).
+        pinned_count: usize,
     },
     /// Ordered N-ary split container with positive relative weights.
     Split {
@@ -116,6 +118,7 @@ impl DockNode {
             tabs: items.into_iter().map(TabDecl::Item).collect(),
             selected: 0,
             central: false,
+            pinned_count: 0,
         }
     }
 
@@ -126,6 +129,7 @@ impl DockNode {
             tabs: items.into_iter().map(TabDecl::Item).collect(),
             selected: 0,
             central: true,
+            pinned_count: 0,
         }
     }
 
@@ -136,6 +140,7 @@ impl DockNode {
             tabs: tabs.into_iter().collect(),
             selected: 0,
             central: false,
+            pinned_count: 0,
         }
     }
 
@@ -146,6 +151,7 @@ impl DockNode {
             tabs: tabs.into_iter().collect(),
             selected: 0,
             central: true,
+            pinned_count: 0,
         }
     }
 
@@ -154,6 +160,15 @@ impl DockNode {
     pub fn with_selected(mut self, index: usize) -> Self {
         if let Self::Tabs { selected, .. } = &mut self {
             *selected = index;
+        }
+        self
+    }
+
+    /// Sets the number of leading pinned tabs on a [`Self::Tabs`] node.
+    #[must_use]
+    pub fn with_pinned_count(mut self, count: usize) -> Self {
+        if let Self::Tabs { pinned_count, .. } = &mut self {
+            *pinned_count = count;
         }
         self
     }
@@ -915,18 +930,28 @@ pub struct TabMemberInfo {
     pub visible: bool,
     /// Whether this tab is currently selected.
     pub selected: bool,
+    /// Whether this tab is pinned at the leading edge of the tab bar.
+    pub pinned: bool,
 }
 
 impl TabMemberInfo {
-    /// Creates a visible, unselected member without a custom title.
+    /// Creates a visible, unselected, unpinned member without a custom title.
     pub const fn new(key: TabKey) -> Self {
         Self {
             key,
             item: key.item(),
             visible: true,
             selected: false,
+            pinned: false,
             layout_title: None,
         }
+    }
+
+    /// Sets whether this member is pinned at the leading edge of its tab bar.
+    #[must_use]
+    pub const fn with_pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
     }
 }
 

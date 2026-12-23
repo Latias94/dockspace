@@ -62,6 +62,7 @@ mod dockspace;
 pub mod error;
 pub mod events;
 pub mod geometry;
+pub mod history;
 pub mod ids;
 pub mod interaction;
 pub mod layout;
@@ -91,6 +92,7 @@ pub use geometry::{
     LayoutDirection, LogicalPoint, LogicalRect, LogicalSize, PaneSizing, PaneSizingBuilder,
     PaneSizingError, PhysicalPoint, PhysicalRect, PhysicalSize, ResizeEdge, ScaleFactor,
 };
+pub use history::LayoutHistory;
 pub use ids::{
     CloseRequestId, CloseToken, FloatingId, ItemId, JunctionId, MAIN_ROOT, MAIN_SURFACE, NodeId,
     RootId, SplitterId, SurfaceId, TabKey, WorkspaceInstanceId, ZeroIdError,
@@ -104,8 +106,8 @@ pub use layout::{
     FloatingChromeQuery, FloatingTitleTarget, GuideClusterScope, LayoutMetrics, PaneSizingQuery,
     ResizeEdgeSlot, ResolvedGridShape, SolveBuffers, SolvedEdgeDock, SolvedFloating,
     SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter, SolvedTabs, SolvedTree,
-    SurfaceHitOwner, SurfaceLayerRef, SurfaceLayout, SurfaceResizeHit, TabDwellIndicator,
-    TabGapIndicator, resolve_grid_shape, resolve_tab_gap_index,
+    SurfaceHitOwner, SurfaceLayerRef, SurfaceLayout, SurfaceRegion, SurfaceResizeHit,
+    TabDwellIndicator, TabGapIndicator, resolve_grid_shape, resolve_tab_gap_index,
 };
 pub use model::{
     DockLayout, DockNode, DockRoot, DockSurface, EdgeDockMode, EdgeDockPolicy, EdgeDockSpec,

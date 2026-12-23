@@ -15,8 +15,8 @@ use crate::interaction::{
     DragTarget, DragUpdate, DragViewport, DropSample, DwellTimer, ExternalDragPreview,
     ExternalDragState, ExternalDropTarget, TabDropSlot, can_dock_source_onto_node,
     can_dock_source_onto_root, can_drag_source, can_drop_into_tab_gap, can_split_root,
-    collect_source_items, compute_contained_float_rect, drag_local_sample, resolve_surface_drop,
-    step_active_drag, to_external_target, update_dwell_timer,
+    clamp_tab_gap_index, collect_source_items, compute_contained_float_rect, drag_local_sample,
+    resolve_surface_drop, step_active_drag, to_external_target, update_dwell_timer,
 };
 use crate::layout::{LayoutMetrics, SolvedOverlay, SurfaceLayout, solve_surface};
 #[cfg(feature = "multiview")]
@@ -348,6 +348,7 @@ impl Dockspace {
                 tabs_node,
                 index,
             } => {
+                let index = clamp_tab_gap_index(&self.tree, Some(source), tabs_node, index);
                 if let DragSource::Tab { tabs, key } = source
                     && tabs == tabs_node
                 {
@@ -714,6 +715,12 @@ impl Dockspace {
                     .tabs(gap.tabs_node)
                     .and_then(|tabs| tabs.header_bounds)
                     == Some(gap.header_bounds)
+                && clamp_tab_gap_index(
+                    &self.tree,
+                    source,
+                    gap.tabs_node,
+                    sample.tab_slot.map_or(gap.index, |slot| slot.index),
+                ) == gap.index
                 && can_drop_into_tab_gap(&self.tree, &self.policy, source, gap.tabs_node);
         }
         resolve_surface_drop(

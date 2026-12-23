@@ -24,6 +24,12 @@ pub(crate) use normalize::normalize_split_weights;
 pub(crate) struct TabEntry {
     pub(crate) key: TabKey,
     pub(crate) layout_title: Option<String>,
+    pub(crate) pinned: bool,
+}
+
+/// Number of leading pinned entries in a partitioned tab slice.
+pub(crate) fn pinned_prefix_len(children: &[TabEntry]) -> usize {
+    children.iter().take_while(|entry| entry.pinned).count()
 }
 
 /// One weighted child of a [`NodeKind::Split`] container.
@@ -370,20 +376,31 @@ impl WorkspaceTree {
                 selected,
                 central,
                 ..
-            } => DockNode::Tabs {
-                tabs: children
-                    .iter()
-                    .filter_map(|entry| match entry.key {
+            } => {
+                let mut tabs = Vec::with_capacity(children.len());
+                let mut pinned_count = 0;
+                for entry in children {
+                    let decl = match entry.key {
                         TabKey::Item(item) => Some(TabDecl::Item(item)),
                         TabKey::Layout(sub) => Some(TabDecl::Layout {
                             title: entry.layout_title.clone().unwrap_or_default(),
                             node: Box::new(self.export_node(sub)?),
                         }),
-                    })
-                    .collect(),
-                selected: *selected,
-                central: *central,
-            },
+                    };
+                    if let Some(decl) = decl {
+                        if entry.pinned {
+                            pinned_count += 1;
+                        }
+                        tabs.push(decl);
+                    }
+                }
+                DockNode::Tabs {
+                    tabs,
+                    selected: *selected,
+                    central: *central,
+                    pinned_count,
+                }
+            }
             NodeKind::Split { axis, children } => DockNode::Split {
                 axis: *axis,
                 children: children
@@ -497,14 +514,17 @@ impl WorkspaceTree {
                 tabs,
                 selected,
                 central,
+                pinned_count,
             } => {
                 if tabs.is_empty() && !central {
                     return Err(DockError::InvalidLayout(
                         "non-central tabs container cannot be empty",
                     ));
                 }
+                let clamped_pinned = pinned_count.min(tabs.len());
                 let mut entries = Vec::with_capacity(tabs.len());
-                for tab in tabs {
+                for (idx, tab) in tabs.into_iter().enumerate() {
+                    let pinned = idx < clamped_pinned;
                     match tab {
                         TabDecl::Item(item) => {
                             if !seen_items.insert(item) {
@@ -514,6 +534,7 @@ impl WorkspaceTree {
                             entries.push(TabEntry {
                                 key: TabKey::Item(item),
                                 layout_title: None,
+                                pinned,
                             });
                         }
                         TabDecl::Layout { title, node } => {
@@ -521,6 +542,7 @@ impl WorkspaceTree {
                             entries.push(TabEntry {
                                 key: TabKey::Layout(child_id),
                                 layout_title: Some(title),
+                                pinned,
                             });
                         }
                     }

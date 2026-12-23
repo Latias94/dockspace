@@ -542,6 +542,19 @@ impl WorkspaceTree {
         })
     }
 
+    /// Zero-allocation check for whether `key` is a direct pinned tab in any `Tabs` container.
+    pub(crate) fn is_tab_key_pinned(&self, key: TabKey) -> bool {
+        self.nodes.values().any(|node| {
+            let NodeKind::Tabs { children, .. } = &node.kind else {
+                return false;
+            };
+            children
+                .iter()
+                .take_while(|entry| entry.pinned)
+                .any(|entry| entry.key == key)
+        })
+    }
+
     pub(crate) fn tabs_members(&self, node_id: NodeId) -> Option<Vec<TabMemberInfo>> {
         let mut members = Vec::new();
         self.write_tab_members_into(node_id, &mut members, &mut Vec::new())?;
@@ -578,6 +591,7 @@ impl WorkspaceTree {
                 layout_title,
                 visible: self.is_tab_key_visible(entry.key),
                 selected: active == Some(entry.key),
+                pinned: entry.pinned,
             });
         }
         Some(())

@@ -66,6 +66,34 @@ impl MonitorWorkArea {
             is_primary,
         }
     }
+
+    /// Selects the monitor owning `rect` in the same desktop coordinate space.
+    ///
+    /// Prefers a monitor whose half-open `bounds` contains `rect.center()` (so a center on
+    /// an exact seam between adjacent displays belongs to the next display, matching
+    /// [`ViewportPlacement::resolve_for_monitors`]), breaking overlapping ties by `is_primary`
+    /// then enumeration order. When no monitor contains `rect.center()`, selects the monitor
+    /// with the smallest Euclidean distance from `bounds` to `rect.center()`, breaking ties by
+    /// `is_primary` then enumeration order.
+    #[must_use]
+    pub fn select_for_rect(monitors: &[Self], rect: PhysicalRect) -> Option<(usize, &Self)> {
+        let center = rect.center();
+        if let Some(found) = monitors
+            .iter()
+            .enumerate()
+            .filter(|(_, monitor)| monitor.bounds.contains(center))
+            .min_by(|(ia, a), (ib, b)| b.is_primary.cmp(&a.is_primary).then_with(|| ia.cmp(ib)))
+        {
+            return Some(found);
+        }
+        monitors.iter().enumerate().min_by(|(ia, a), (ib, b)| {
+            a.bounds
+                .distance_to_point(center)
+                .total_cmp(&b.bounds.distance_to_point(center))
+                .then_with(|| b.is_primary.cmp(&a.is_primary))
+                .then_with(|| ia.cmp(ib))
+        })
+    }
 }
 
 /// Host constraints for restoring a saved viewport onto the current desktop.
@@ -126,6 +154,19 @@ pub struct ResolvedPlacement {
     pub state: ViewportWindowState,
 }
 
+impl ResolvedPlacement {
+    /// Converts this resolved desktop placement into a durable [`ViewportPlacement`].
+    #[must_use]
+    pub const fn to_viewport_placement(self) -> ViewportPlacement {
+        ViewportPlacement {
+            bounds: self.bounds,
+            coordinate_space: self.coordinate_space,
+            scale_factor: self.scale_factor.get(),
+            state: self.state,
+        }
+    }
+}
+
 fn placement_monitor(
     monitors: &[MonitorWorkArea],
     center: PhysicalPoint,
@@ -173,6 +214,30 @@ fn placement_monitor(
 }
 
 impl ViewportPlacement {
+    /// Builds a normal [`ViewportPlacement`] from a desktop-space outer rectangle using the
+    /// selected monitor's backing DPI scale (falling back to `1.0` when `monitors` is empty).
+    #[must_use]
+    pub fn from_desktop_rect(
+        rect: PhysicalRect,
+        monitors: &[MonitorWorkArea],
+        desktop_logical: bool,
+    ) -> Self {
+        let coordinate_space = if desktop_logical {
+            ViewportCoordinateSpace::Logical
+        } else {
+            ViewportCoordinateSpace::Physical
+        };
+        let scale_factor = MonitorWorkArea::select_for_rect(monitors, rect)
+            .map_or(ScaleFactor::ONE, |(_, monitor)| monitor.scale_factor)
+            .get();
+        Self {
+            bounds: rect,
+            coordinate_space,
+            scale_factor,
+            state: ViewportWindowState::Normal,
+        }
+    }
+
     /// Restores logical size on the monitor containing or nearest the converted center.
     /// With monitors, coordinates in the target space retain their desktop origin.
     /// Without monitors, the fallback scale converts both logical size and origin.

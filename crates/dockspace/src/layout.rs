@@ -229,6 +229,18 @@ impl SolvedTabs {
         self.visible_members().nth(1).is_some()
     }
 
+    /// First visible tab key in logical order, if any.
+    #[must_use]
+    pub fn first_visible_key(&self) -> Option<TabKey> {
+        self.visible_members().next().map(|m| m.key)
+    }
+
+    /// Last visible tab key in logical order, if any.
+    #[must_use]
+    pub fn last_visible_key(&self) -> Option<TabKey> {
+        self.members.iter().rev().find(|m| m.visible).map(|m| m.key)
+    }
+
     /// Moves by a signed offset with wraparound, skipping hidden members.
     /// Returns None when the starting key is absent or hidden.
     pub fn adjacent_visible_key(&self, current: TabKey, delta: isize) -> Option<TabKey> {
@@ -236,6 +248,31 @@ impl SolvedTabs {
         let count = self.visible_members().count();
         let offset = delta.unsigned_abs() % count;
         let next = if delta < 0 {
+            index + count - offset
+        } else {
+            index + offset
+        };
+        self.visible_members().nth(next % count).map(|m| m.key)
+    }
+
+    /// Moves by a signed visual offset (`+1` = physical right, `-1` = physical left) with
+    /// wraparound, skipping hidden members. Under [`LayoutDirection::Rtl`], visual steps move
+    /// opposite to logical tab order. Returns `None` when `current` is absent or hidden.
+    #[must_use]
+    pub fn visual_adjacent_visible_key(
+        &self,
+        current: TabKey,
+        visual_delta: isize,
+        direction: LayoutDirection,
+    ) -> Option<TabKey> {
+        let index = self.visible_members().position(|m| m.key == current)?;
+        let count = self.visible_members().count();
+        let offset = visual_delta.unsigned_abs() % count;
+        let move_backward = match direction {
+            LayoutDirection::Ltr => visual_delta < 0,
+            LayoutDirection::Rtl => visual_delta > 0,
+        };
+        let next = if move_backward {
             index + count - offset
         } else {
             index + offset
@@ -596,6 +633,18 @@ impl SurfaceHitOwner {
             None
         }
     }
+}
+
+/// One focusable top-level region on a solved surface (main stage, open edge drawer,
+/// or contained floating frame) for region-level keyboard cycling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceRegion {
+    /// Paint and hit-test layer owning this region.
+    pub owner: SurfaceHitOwner,
+    /// Preferred focusable container node (`Tabs` or bare `Pane`) inside this region.
+    pub focus_node: NodeId,
+    /// Contained floating frame to raise when focusing this region, if it is not frontmost.
+    pub raise_floating: Option<FloatingId>,
 }
 
 /// Active drag / external-drag feedback overlay solved for a surface.

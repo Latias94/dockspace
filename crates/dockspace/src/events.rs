@@ -37,6 +37,15 @@ pub enum DockEvent {
         /// Newly selected tab key.
         tab: TabKey,
     },
+    /// Pin state of a direct tab changed inside a `Tabs` container.
+    TabPinnedChanged {
+        /// Container node owning the tab.
+        node: NodeId,
+        /// Direct tab key whose pin state changed.
+        tab: TabKey,
+        /// New pinned state.
+        pinned: bool,
+    },
     /// Application item was activated (all ancestor layout tabs selected).
     ItemActivated {
         /// Activated item.

@@ -178,6 +178,22 @@ impl WorkspaceTree {
                     self.nodes.remove(&node_id);
                     return Ok(None);
                 }
+                // Defensively enforce the leading-prefix pinned partition while preserving relative order.
+                let mut saw_unpinned = false;
+                let mut needs_partition = false;
+                for entry in &new_children {
+                    if entry.pinned {
+                        if saw_unpinned {
+                            needs_partition = true;
+                            break;
+                        }
+                    } else {
+                        saw_unpinned = true;
+                    }
+                }
+                if needs_partition {
+                    new_children.sort_by_key(|entry| !entry.pinned);
+                }
                 let mut missing_keys: HashSet<_> = new_children.iter().map(|e| e.key).collect();
                 mru.retain_mut(|key| {
                     if let Some(&new_key) = changed_keys.get(key) {

@@ -284,6 +284,9 @@ pub enum SavedNode {
         /// Persistent central anchor flag (omitted when `false`).
         #[serde(default, skip_serializing_if = "is_false")]
         central: bool,
+        /// Number of leading pinned tabs (omitted when `0`).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        pinned_count: usize,
     },
     /// Weighted N-ary split referencing child indices in [`DockDocument::nodes`].
     Split {
@@ -973,6 +976,7 @@ fn save_node(
                 tabs,
                 selected,
                 central,
+                pinned_count,
             } => {
                 let mut saved_tabs = Vec::with_capacity(tabs.len());
                 let mut pending = Vec::new();
@@ -1003,6 +1007,7 @@ fn save_node(
                     tabs: saved_tabs,
                     selected: *selected,
                     central: *central,
+                    pinned_count: (*pinned_count).min(tabs.len()),
                 }
             }
             DockNode::Split { axis, children } => {
@@ -1145,7 +1150,15 @@ fn load_node_iterative(
                 stack.push(LoadFrame::Exit(idx, in_fixed_grid));
                 match &nodes[idx] {
                     SavedNode::Pane { .. } => {}
-                    SavedNode::Tabs { tabs, .. } => {
+                    SavedNode::Tabs {
+                        tabs, pinned_count, ..
+                    } => {
+                        if *pinned_count > tabs.len() {
+                            return Err(PersistenceError::InvalidStructure(
+                                "tabs pinned_count exceeds tab count",
+                            )
+                            .into());
+                        }
                         for tab in tabs.iter().rev() {
                             if let SavedTab::Layout { node, .. } = tab {
                                 stack.push(LoadFrame::Enter(*node, in_fixed_grid));
@@ -1196,9 +1209,11 @@ fn load_node_iterative(
                         tabs,
                         selected,
                         central,
+                        pinned_count,
                     } => {
                         let mut loaded = Vec::with_capacity(tabs.len());
                         let mut adjusted_selected = 0usize;
+                        let mut loaded_pinned_count = 0usize;
                         for (orig_idx, tab) in tabs.iter().enumerate() {
                             let maybe_decl = match tab {
                                 SavedTab::Item(key) => resolve_key(
@@ -1221,6 +1236,9 @@ fn load_node_iterative(
                                 if orig_idx == *selected {
                                     adjusted_selected = loaded.len();
                                 }
+                                if orig_idx < *pinned_count {
+                                    loaded_pinned_count += 1;
+                                }
                                 loaded.push(decl);
                             }
                         }
@@ -1239,6 +1257,7 @@ fn load_node_iterative(
                                 },
                                 tabs: loaded,
                                 central: *central,
+                                pinned_count: loaded_pinned_count,
                             })
                         }
                     }

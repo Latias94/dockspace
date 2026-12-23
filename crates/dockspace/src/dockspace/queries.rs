@@ -1,16 +1,22 @@
 //! Borrowed model queries and structural identities used by hosts.
 use super::Dockspace;
-use crate::tree::{NodeKind, WorkspaceTree};
+use crate::tree::{NodeKind, WorkspaceTree, pinned_prefix_len};
 use crate::{
     ClosePolicy, CloseScope, DockEffect, DockError, DockEvent, DragSource, ItemId, LayoutDirection,
-    LogicalRect, NodeId, RootId, SurfaceId, SurfaceKind, SurfaceLayout, TabKey, TabSelection,
-    ZoomTarget,
+    LogicalRect, NodeId, RootId, SolvedTree, SurfaceHitOwner, SurfaceId, SurfaceKind,
+    SurfaceLayout, SurfaceRegion, TabKey, TabSelection, ZoomTarget,
 };
 use std::ops::ControlFlow;
 
 /// Live permissions for one direct tab member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabCapabilities {
+    /// Whether this tab is currently pinned at the leading edge of its container.
+    pub pinned: bool,
+    /// Tab can be pinned under the current policy.
+    pub can_pin: bool,
+    /// Tab can be unpinned under the current policy.
+    pub can_unpin: bool,
     /// Interactive close is permitted for all members.
     pub can_close: bool,
     /// At least one eligible member requires approval and none veto closing.
@@ -41,6 +47,8 @@ pub struct TabGapIdentity {
     pub tabs: NodeId,
     /// Index in the complete list.
     pub index: usize,
+    /// Number of leading pinned tabs in the group when the slot was captured.
+    pub pinned_count: usize,
     /// Immediate predecessor, including hidden tabs.
     pub before: Option<TabKey>,
     /// Immediate successor, including hidden tabs.
@@ -210,6 +218,49 @@ impl Dockspace {
         one
     }
 
+    /// Returns whether `key` is a pinned direct member of `tabs`.
+    #[must_use]
+    pub fn is_tab_pinned(&self, tabs: NodeId, key: TabKey) -> bool {
+        let Some(NodeKind::Tabs { children, .. }) = self.tree.nodes.get(&tabs).map(|n| &n.kind)
+        else {
+            return false;
+        };
+        children
+            .iter()
+            .take_while(|entry| entry.pinned)
+            .any(|entry| entry.key == key)
+    }
+
+    /// Returns the number of pinned tabs in `tabs` (including hidden pinned tabs), or `0` if unknown.
+    #[must_use]
+    pub fn pinned_tab_count(&self, tabs: NodeId) -> usize {
+        let Some(NodeKind::Tabs { children, .. }) = self.tree.nodes.get(&tabs).map(|n| &n.kind)
+        else {
+            return 0;
+        };
+        pinned_prefix_len(children)
+    }
+
+    /// Returns whether `key` can be pinned in `tabs` under the current policy.
+    #[must_use]
+    pub fn can_pin_tab(&self, tabs: NodeId, key: TabKey) -> bool {
+        !self.policy.locked
+            && self
+                .drag_source_surface(DragSource::Tab { tabs, key })
+                .is_ok()
+            && !self.is_tab_pinned(tabs, key)
+    }
+
+    /// Returns whether `key` can be unpinned in `tabs` under the current policy.
+    #[must_use]
+    pub fn can_unpin_tab(&self, tabs: NodeId, key: TabKey) -> bool {
+        !self.policy.locked
+            && self
+                .drag_source_surface(DragSource::Tab { tabs, key })
+                .is_ok()
+            && self.is_tab_pinned(tabs, key)
+    }
+
     /// Checks direct membership and interactive close policy.
     pub fn can_close_tab(&self, tabs: NodeId, key: TabKey) -> bool {
         self.drag_source_surface(DragSource::Tab { tabs, key })
@@ -221,9 +272,13 @@ impl Dockspace {
     pub fn tab_capabilities(&self, tabs: NodeId, key: TabKey) -> Option<TabCapabilities> {
         let source = DragSource::Tab { tabs, key };
         self.drag_source_surface(source).ok()?;
+        let pinned = self.is_tab_pinned(tabs, key);
         let scope = key.close_scope();
         let can_close = self.can_close_scope(scope).is_ok();
         Some(TabCapabilities {
+            pinned,
+            can_pin: !self.policy.locked && !pinned,
+            can_unpin: !self.policy.locked && pinned,
             can_close,
             requires_confirmation: can_close
                 && self
@@ -362,6 +417,99 @@ impl Dockspace {
             })
     }
 
+    fn first_focusable_in_tree(&self, layout: &SurfaceLayout, tree: &SolvedTree) -> Option<NodeId> {
+        if let Some(ZoomTarget::Item(item)) = layout.zoomed {
+            return layout
+                .pane(item)
+                .filter(|_| layout.is_pane_focusable(item))
+                .map(|p| p.node);
+        }
+        tree.tabs
+            .iter()
+            .filter(|t| layout.is_tabs_focusable(t.node))
+            .find(|t| t.is_central)
+            .or_else(|| tree.tabs.iter().find(|t| layout.is_tabs_focusable(t.node)))
+            .map(|t| t.node)
+            .or_else(|| {
+                tree.panes
+                    .iter()
+                    .find_map(|p| self.resolve_focus_target(layout, p.node))
+            })
+    }
+
+    /// Returns focusable top-level regions on `layout` (`Main`, open edge drawers, and
+    /// contained floating frames) for region-level keyboard navigation.
+    #[must_use]
+    pub fn focusable_regions(&self, layout: &SurfaceLayout) -> Vec<SurfaceRegion> {
+        let mut regions = Vec::new();
+        self.focusable_regions_into(layout, &mut regions);
+        regions
+    }
+
+    /// Populates `out` with focusable top-level regions on `layout`, reusing `out`'s allocation.
+    ///
+    /// When zoomed, emits at most a single [`SurfaceHitOwner::Main`] region. Otherwise emits
+    /// [`SurfaceHitOwner::Main`], open non-auto-collapsed edge docks, and contained floating
+    /// frames in order, skipping regions that are empty or fully occluded by upper layers.
+    /// Non-frontmost floating frames carry `raise_floating: Some(floating_id)`.
+    pub fn focusable_regions_into(&self, layout: &SurfaceLayout, out: &mut Vec<SurfaceRegion>) {
+        out.clear();
+        if layout.zoomed.is_some() {
+            if let Some(main) = &layout.main
+                && let Some(focus_node) = self.first_focusable_in_tree(layout, main)
+            {
+                out.push(SurfaceRegion {
+                    owner: SurfaceHitOwner::Main,
+                    focus_node,
+                    raise_floating: None,
+                });
+            }
+            return;
+        }
+        if let Some(main) = &layout.main
+            && !layout
+                .is_rect_fully_occluded_by_upper_layers(layout.main_bounds, SurfaceHitOwner::Main)
+            && let Some(focus_node) = self.first_focusable_in_tree(layout, main)
+        {
+            out.push(SurfaceRegion {
+                owner: SurfaceHitOwner::Main,
+                focus_node,
+                raise_floating: None,
+            });
+        }
+        for dock in &layout.edge_docks {
+            if !dock.open || dock.auto_collapsed {
+                continue;
+            }
+            let owner = dock.owner();
+            if layout.is_rect_fully_occluded_by_upper_layers(dock.bounds, owner) {
+                continue;
+            }
+            if let Some(tree) = &dock.tree
+                && let Some(focus_node) = self.first_focusable_in_tree(layout, tree)
+            {
+                out.push(SurfaceRegion {
+                    owner,
+                    focus_node,
+                    raise_floating: None,
+                });
+            }
+        }
+        for frame in &layout.contained {
+            let owner = SurfaceHitOwner::Floating(frame.id);
+            if layout.is_rect_fully_occluded_by_upper_layers(frame.clip_bounds, owner) {
+                continue;
+            }
+            if let Some(focus_node) = self.first_focusable_in_tree(layout, &frame.tree) {
+                out.push(SurfaceRegion {
+                    owner,
+                    focus_node,
+                    raise_floating: (!frame.is_frontmost).then_some(frame.id),
+                });
+            }
+        }
+    }
+
     /// Records both immediate neighbors and the entire visible order.
     pub fn capture_tab_gap_identity(
         &self,
@@ -375,6 +523,7 @@ impl Dockspace {
         (index <= children.len()).then(|| TabGapIdentity {
             tabs,
             index,
+            pinned_count: pinned_prefix_len(children),
             header_bounds,
             before: index.checked_sub(1).map(|i| children[i].key),
             after: children.get(index).map(|c| c.key),
@@ -398,6 +547,7 @@ impl Dockspace {
         };
         gap.header_bounds == header_bounds
             && gap.index <= children.len()
+            && gap.pinned_count == pinned_prefix_len(children)
             && gap.before == gap.index.checked_sub(1).map(|i| children[i].key)
             && gap.after == children.get(gap.index).map(|c| c.key)
             && children

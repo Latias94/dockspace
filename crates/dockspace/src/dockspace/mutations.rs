@@ -216,6 +216,65 @@ impl Dockspace {
         Ok(reordered)
     }
 
+    /// Sets whether a direct tab in `tabs` is pinned at the leading edge of its container.
+    ///
+    /// Rejects with [`DockError::PolicyRejected`] when [`DockPolicy::locked`] is `true`.
+    /// When the tab already has the requested pin state, this is an idempotent no-op with
+    /// zero revision changes and zero emitted events.
+    pub fn set_tab_pinned(
+        &mut self,
+        tabs: NodeId,
+        key: TabKey,
+        pinned: bool,
+    ) -> Result<(), DockError> {
+        self.detach_aborted_transaction();
+        let Some(node) = self.tree.nodes.get(&tabs) else {
+            return Err(DockError::UnknownNode(tabs));
+        };
+        let NodeKind::Tabs { children, .. } = &node.kind else {
+            return Err(DockError::InvalidLayout(
+                "target node is not a Tabs container",
+            ));
+        };
+        if !children.iter().any(|entry| entry.key == key) {
+            return Err(DockError::InvalidLayout(
+                "tab key not found in Tabs container",
+            ));
+        }
+        let surface = self.surface_of_node(tabs)?;
+        self.tree.persistent_surface(surface)?;
+        if self.policy.locked {
+            return Err(DockError::PolicyRejected("workspace is locked"));
+        }
+        let visible = self.tree.is_tab_key_visible(key);
+        if !self.tree.set_tab_pinned(tabs, key, pinned)? {
+            return Ok(());
+        }
+        self.discard_drop_target(surface);
+        let changes = if visible {
+            RevisionChanges::GEOMETRY | RevisionChanges::DURABLE
+        } else {
+            RevisionChanges::DURABLE
+        };
+        self.events.push(DockEvent::TabPinnedChanged {
+            node: tabs,
+            tab: key,
+            pinned,
+        });
+        self.bump_revision(changes);
+        Ok(())
+    }
+
+    /// Pins a direct tab at the leading edge of `tabs`.
+    pub fn pin_tab(&mut self, tabs: NodeId, key: TabKey) -> Result<(), DockError> {
+        self.set_tab_pinned(tabs, key, true)
+    }
+
+    /// Unpins a direct tab in `tabs`.
+    pub fn unpin_tab(&mut self, tabs: NodeId, key: TabKey) -> Result<(), DockError> {
+        self.set_tab_pinned(tabs, key, false)
+    }
+
     /// Checks whether a visible tab can be split from a container with at least two visible tabs.
     pub fn can_split_tab(&self, tabs_node: NodeId, key: TabKey) -> Result<(), DockError> {
         self.validate_tab_split(tabs_node, key).map(|_| ())

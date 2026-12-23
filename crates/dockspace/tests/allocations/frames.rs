@@ -199,20 +199,66 @@ fn differential_geometry_and_failed_publication() {
 
 #[test]
 fn query_permissions() {
-    let ds = fixture();
+    let mut ds = fixture();
     let tabs = ds.item_location(id(10)).unwrap().node;
-    let key = ds.selected_tab(tabs).unwrap();
-    let source = DragSource::Tab { tabs, key };
+    let layout_key = ds.selected_tab(tabs).unwrap();
+    let item_key = TabKey::Item(id(10));
+    let source = DragSource::Tab {
+        tabs,
+        key: layout_key,
+    };
     zero(|| {
         assert!(ds.all_items_iter().count() > 12);
-        assert!(ds.can_close_tab(tabs, key));
-        assert!(ds.tab_capabilities(tabs, key).unwrap().can_split);
+        assert!(ds.can_close_tab(tabs, layout_key));
+        assert!(ds.tab_capabilities(tabs, layout_key).unwrap().can_split);
         ds.can_drag(source).unwrap();
         ds.can_pop_out(source).unwrap();
         ds.can_float(source).unwrap();
         ds.can_close_for_shutdown(CloseScope::Surface(MAIN_SURFACE))
             .unwrap();
         assert!(ds.single_visible_source_item(source).is_none());
+    });
+
+    // Pin both a direct item tab and a direct layout tab, then verify zero allocations on all
+    // pinned queries and interactive close rejections.
+    ds.pin_tab(tabs, item_key).unwrap();
+    ds.pin_tab(tabs, layout_key).unwrap();
+    let unpinned_tabs = ds.item_location(id(12)).unwrap().node;
+    let unpinned_key = TabKey::Item(id(12));
+    let layout_scope = layout_key.close_scope();
+    zero(|| {
+        assert!(ds.is_tab_pinned(tabs, item_key));
+        assert!(ds.is_tab_pinned(tabs, layout_key));
+        assert_eq!(ds.pinned_tab_count(tabs), 2);
+        assert!(!ds.can_pin_tab(tabs, item_key));
+        assert!(ds.can_unpin_tab(tabs, item_key));
+        assert!(!ds.can_close_tab(tabs, item_key));
+        assert!(!ds.can_close_tab(tabs, layout_key));
+        assert!(ds.can_close_tab(unpinned_tabs, unpinned_key));
+        let item_caps = ds.tab_capabilities(tabs, item_key).unwrap();
+        assert!(item_caps.pinned && !item_caps.can_close && item_caps.can_unpin);
+        let layout_caps = ds.tab_capabilities(tabs, layout_key).unwrap();
+        assert!(layout_caps.pinned && !layout_caps.can_close && layout_caps.can_unpin);
+        assert!(ds.can_close_item(id(10)).is_err());
+        assert!(ds.can_close_scope(CloseScope::Item(id(10))).is_err());
+        assert!(ds.can_close_scope(layout_scope).is_err());
+        assert!(ds.can_close_item(id(12)).is_ok());
+    });
+}
+
+#[test]
+fn focusable_regions_into_does_not_allocate() {
+    let ds = fixture();
+    let layout = ds
+        .solve(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics)
+        .unwrap();
+    let mut regions = Vec::with_capacity(8);
+    zero(|| {
+        ds.focusable_regions_into(&layout, &mut regions);
+        assert_eq!(regions.len(), 5);
+        assert_eq!(regions[0].owner, SurfaceHitOwner::Main);
+        assert!(regions[3].raise_floating.is_some());
+        assert!(regions[4].raise_floating.is_none());
     });
 }
 

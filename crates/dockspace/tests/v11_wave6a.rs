@@ -1,0 +1,1250 @@
+//! Contract tests for v0.11.0 Wave 6A: first-class tab pinning, optional `LayoutHistory`,
+//! focus region/visual tab helpers, and multiview placement helpers.
+
+use std::time::Duration;
+
+use dockspace::*;
+
+const A: ItemId = ItemId::const_new::<1>();
+const B: ItemId = ItemId::const_new::<2>();
+const C: ItemId = ItemId::const_new::<3>();
+const D: ItemId = ItemId::const_new::<4>();
+const E: ItemId = ItemId::const_new::<5>();
+const F: ItemId = ItemId::const_new::<6>();
+const S: SurfaceId = MAIN_SURFACE;
+const LTR: LayoutDirection = LayoutDirection::Ltr;
+const RTL: LayoutDirection = LayoutDirection::Rtl;
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> LogicalRect {
+    LogicalRect::new(x, y, w, h).unwrap()
+}
+
+fn work() -> LogicalRect {
+    rect(0.0, 0.0, 1000.0, 600.0)
+}
+
+fn member_keys(ds: &Dockspace, tabs: NodeId) -> Vec<(TabKey, bool)> {
+    ds.tabs_members(tabs)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.key, m.pinned))
+        .collect()
+}
+
+// ============================================================================
+// 1. First-class Tab Pinning
+// ============================================================================
+
+#[test]
+fn tab_pinning_partition_selection_events_and_idempotency() {
+    let layout = DockLayout::single(
+        DockNode::tabs([A, B, C, D])
+            .with_selected(2) // C selected
+            .with_pinned_count(99), // clamps to 4 on import
+    );
+    let ds_clamped = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+    let tabs_clamped = ds_clamped.item_location(A).unwrap().node;
+    assert_eq!(ds_clamped.pinned_tab_count(tabs_clamped), 4);
+    assert!(ds_clamped.is_tab_pinned(tabs_clamped, D.into()));
+    let exported = ds_clamped.to_layout();
+    match &exported.surfaces[0].main.as_ref().unwrap().node {
+        DockNode::Tabs { pinned_count, .. } => assert_eq!(*pinned_count, 4),
+        other => panic!("expected Tabs, got {other:?}"),
+    }
+
+    // Standard pin / unpin flow starting from zero pinned tabs.
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C, D]).with_selected(2)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    assert_eq!(ds.pinned_tab_count(tabs), 0);
+    assert!(!ds.is_tab_pinned(tabs, A.into()));
+    assert!(ds.can_pin_tab(tabs, C.into()));
+    assert!(!ds.can_unpin_tab(tabs, C.into()));
+
+    // TabMemberInfo::new defaults pinned = false and supports .with_pinned(true).
+    let info = TabMemberInfo::new(A.into());
+    assert!(!info.pinned);
+    assert!(info.with_pinned(true).pinned);
+
+    // Pin selected tab C -> moves to index 0, stays selected, bumps GEOMETRY | DURABLE.
+    ds.drain_events();
+    let before = ds.revision();
+    ds.pin_tab(tabs, C.into()).unwrap();
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![
+            (C.into(), true),
+            (A.into(), false),
+            (B.into(), false),
+            (D.into(), false),
+        ]
+    );
+    assert_eq!(ds.selected_tab(tabs), Some(C.into()));
+    assert_eq!(ds.pinned_tab_count(tabs), 1);
+    assert!(ds.is_tab_pinned(tabs, C.into()));
+    assert!(!ds.can_pin_tab(tabs, C.into()));
+    assert!(ds.can_unpin_tab(tabs, C.into()));
+    assert_eq!(ds.geometry_version(), before.geometry + 1);
+    assert_eq!(ds.durable_version(), before.durable + 1);
+    assert_eq!(ds.z_order_version(), before.z_order);
+    assert_eq!(
+        ds.drain_events(),
+        vec![
+            DockEvent::TabPinnedChanged {
+                node: tabs,
+                tab: C.into(),
+                pinned: true,
+            },
+            DockEvent::LayoutChanged {
+                version: before.version + 1,
+            },
+        ]
+    );
+
+    // Idempotent no-op when already pinned.
+    let rev_after_pin = ds.revision();
+    ds.pin_tab(tabs, C.into()).unwrap();
+    assert_eq!(ds.revision(), rev_after_pin);
+    assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+
+    // Pin unselected tab D -> moves to end of pinned prefix (index 1); C remains selected.
+    ds.pin_tab(tabs, D.into()).unwrap();
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![
+            (C.into(), true),
+            (D.into(), true),
+            (A.into(), false),
+            (B.into(), false),
+        ]
+    );
+    assert_eq!(ds.selected_tab(tabs), Some(C.into()));
+    assert_eq!(ds.pinned_tab_count(tabs), 2);
+    ds.drain_events();
+
+    // Unpin C (at index 0) -> moves to start of unpinned zone (index 1 = pinned_count - 1); C remains selected!
+    let rev_before_unpin = ds.revision();
+    ds.unpin_tab(tabs, C.into()).unwrap();
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![
+            (D.into(), true),
+            (C.into(), false),
+            (A.into(), false),
+            (B.into(), false),
+        ]
+    );
+    assert_eq!(ds.selected_tab(tabs), Some(C.into()));
+    assert_eq!(ds.pinned_tab_count(tabs), 1);
+    assert_eq!(
+        ds.drain_events(),
+        vec![
+            DockEvent::TabPinnedChanged {
+                node: tabs,
+                tab: C.into(),
+                pinned: false,
+            },
+            DockEvent::LayoutChanged {
+                version: rev_before_unpin.version + 1,
+            },
+        ]
+    );
+
+    // Idempotent no-op when already unpinned.
+    let rev_after_unpin = ds.revision();
+    ds.unpin_tab(tabs, C.into()).unwrap();
+    assert_eq!(ds.revision(), rev_after_unpin);
+    assert_eq!(ds.drain_events(), [] as [DockEvent; 0]);
+
+    // Policy lock rejects pin and unpin and updates capabilities.
+    ds.policy_mut().locked = true;
+    assert!(!ds.can_pin_tab(tabs, A.into()));
+    assert!(!ds.can_unpin_tab(tabs, D.into()));
+    let caps_d = ds.tab_capabilities(tabs, D.into()).unwrap();
+    assert!(caps_d.pinned && !caps_d.can_pin && !caps_d.can_unpin && !caps_d.can_close);
+    assert!(matches!(
+        ds.pin_tab(tabs, A.into()),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.unpin_tab(tabs, D.into()),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.set_tab_pinned(tabs, D.into(), true),
+        Err(DockError::PolicyRejected(_))
+    ));
+
+    // Error handling for unknown node and missing tab key.
+    ds.policy_mut().locked = false;
+    assert!(matches!(
+        ds.pin_tab(NodeId::const_new::<999>(), A.into()),
+        Err(DockError::UnknownNode(_))
+    ));
+    assert!(matches!(
+        ds.pin_tab(tabs, E.into()),
+        Err(DockError::InvalidLayout(_))
+    ));
+}
+
+#[test]
+fn hidden_pinned_tab_bumps_durable_only_and_preserves_partition() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C]).with_selected(0)).with_hidden_items([B]),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    ds.drain_events();
+    let before = ds.revision();
+
+    // Pinning hidden tab B moves it into the leading pinned prefix and bumps DURABLE only.
+    ds.pin_tab(tabs, B.into()).unwrap();
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![(B.into(), true), (A.into(), false), (C.into(), false)]
+    );
+    assert_eq!(ds.pinned_tab_count(tabs), 1);
+    assert_eq!(ds.selected_tab(tabs), Some(A.into()));
+    assert_eq!(ds.geometry_version(), before.geometry);
+    assert_eq!(ds.z_order_version(), before.z_order);
+    assert_eq!(ds.durable_version(), before.durable + 1);
+    assert_eq!(
+        ds.drain_events(),
+        vec![
+            DockEvent::TabPinnedChanged {
+                node: tabs,
+                tab: B.into(),
+                pinned: true,
+            },
+            DockEvent::LayoutChanged {
+                version: before.version + 1,
+            },
+        ]
+    );
+
+    // Revealing B keeps it pinned at index 0.
+    ds.set_item_visibility(B, true).unwrap();
+    assert!(ds.is_tab_pinned(tabs, B.into()));
+    assert_eq!(ds.pinned_tab_count(tabs), 1);
+    assert_eq!(ds.tabs_members(tabs).unwrap()[0].key, B.into());
+    assert!(ds.tabs_members(tabs).unwrap()[0].visible);
+}
+
+#[test]
+fn reorder_tab_and_add_item_enforce_pinned_partition() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C, D]).with_pinned_count(2)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+
+    // Reordering pinned A past pinned zone clamps to index 1.
+    assert!(ds.reorder_tab(tabs, A.into(), 99).unwrap());
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![
+            (B.into(), true),
+            (A.into(), true),
+            (C.into(), false),
+            (D.into(), false),
+        ]
+    );
+    // Reordering pinned A to index 99 again is a no-op (already at pinned_count - 1).
+    assert!(!ds.reorder_tab(tabs, A.into(), 99).unwrap());
+
+    // Reordering unpinned D to index 0 clamps to pinned_count (index 2).
+    assert!(ds.reorder_tab(tabs, D.into(), 0).unwrap());
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![
+            (B.into(), true),
+            (A.into(), true),
+            (D.into(), false),
+            (C.into(), false),
+        ]
+    );
+    // Reordering unpinned D to index 0 again is a no-op (already at pinned_count).
+    assert!(!ds.reorder_tab(tabs, D.into(), 0).unwrap());
+
+    // add_item at index 0 clamps into pinned_count..=len (index 2) and inserts unpinned.
+    ds.add_item(E, tabs, DropZone::Center, Some(0)).unwrap();
+    assert_eq!(
+        member_keys(&ds, tabs),
+        vec![
+            (B.into(), true),
+            (A.into(), true),
+            (E.into(), false),
+            (D.into(), false),
+            (C.into(), false),
+        ]
+    );
+    assert_eq!(ds.pinned_tab_count(tabs), 2);
+}
+
+#[test]
+fn drag_tab_gap_clamps_for_pinned_unpinned_cross_bar_and_external_drags() {
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [
+                DockNode::tabs([A, B, C, D]).with_pinned_count(2),
+                DockNode::tabs([E, F]).with_pinned_count(1),
+            ],
+        )
+        .unwrap(),
+    );
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+    let left_tabs = ds.item_location(A).unwrap().node;
+    let right_tabs = ds.item_location(E).unwrap().node;
+    let frame = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    let left_hdr = frame.tabs(left_tabs).unwrap().header_bounds.unwrap();
+    let right_hdr = frame.tabs(right_tabs).unwrap().header_bounds.unwrap();
+
+    // 1. Same-bar pinned tab drag (A at 0 dragged to slot 4 -> clamped to 2 -> lands at index 1).
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: left_tabs,
+            key: A.into(),
+        },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    let mut upd = DragUpdate::local(S, left_hdr.center(), work(), LTR, Duration::ZERO);
+    upd.tab_slot = Some(TabDropSlot {
+        surface: S,
+        tabs_node: left_tabs,
+        index: 4,
+        hovered_tab: None,
+    });
+    let status = ds.update_drag(&upd, &DefaultMetrics).unwrap();
+    assert_eq!(
+        status.target,
+        Some(DragTarget::TabGap {
+            surface: S,
+            tabs_node: left_tabs,
+            index: 2,
+        })
+    );
+    let overlay_frame = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    assert_eq!(overlay_frame.overlay.unwrap().tab_gap.unwrap().index, 2);
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+    assert_eq!(
+        member_keys(&ds, left_tabs),
+        vec![
+            (B.into(), true),
+            (A.into(), true),
+            (C.into(), false),
+            (D.into(), false),
+        ]
+    );
+
+    // 2. Same-bar unpinned tab drag (D at 3 dragged to slot 0 -> clamped to 2 -> lands at index 2).
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: left_tabs,
+            key: D.into(),
+        },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    upd.tab_slot = Some(TabDropSlot {
+        surface: S,
+        tabs_node: left_tabs,
+        index: 0,
+        hovered_tab: None,
+    });
+    let status = ds.update_drag(&upd, &DefaultMetrics).unwrap();
+    assert_eq!(
+        status.target,
+        Some(DragTarget::TabGap {
+            surface: S,
+            tabs_node: left_tabs,
+            index: 2,
+        })
+    );
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+    assert_eq!(
+        member_keys(&ds, left_tabs),
+        vec![
+            (B.into(), true),
+            (A.into(), true),
+            (D.into(), false),
+            (C.into(), false),
+        ]
+    );
+
+    // 3. External drag onto left_tabs at slot 0 -> clamps to pinned_count (2).
+    let ext = ds
+        .update_external_drag(
+            S,
+            left_hdr.center(),
+            work(),
+            LTR,
+            Some(TabDropSlot {
+                surface: S,
+                tabs_node: left_tabs,
+                index: 0,
+                hovered_tab: None,
+            }),
+            &DefaultMetrics,
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(ext.target.unwrap().tab_index, Some(2));
+    assert_eq!(ext.overlay.tab_gap.unwrap().index, 2);
+    ds.clear_external_drag();
+
+    // 4. Cross-bar drag of pinned tab B into right_tabs at slot 0 -> clamps to right pinned_count (1) and unpins B!
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: left_tabs,
+            key: B.into(),
+        },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    let mut cross = DragUpdate::local(S, right_hdr.center(), work(), LTR, Duration::ZERO);
+    cross.tab_slot = Some(TabDropSlot {
+        surface: S,
+        tabs_node: right_tabs,
+        index: 0,
+        hovered_tab: None,
+    });
+    let status = ds.update_drag(&cross, &DefaultMetrics).unwrap();
+    assert_eq!(
+        status.target,
+        Some(DragTarget::TabGap {
+            surface: S,
+            tabs_node: right_tabs,
+            index: 1,
+        })
+    );
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+    assert_eq!(ds.pinned_tab_count(left_tabs), 1);
+    assert_eq!(
+        member_keys(&ds, right_tabs),
+        vec![(E.into(), true), (B.into(), false), (F.into(), false)]
+    );
+
+    // 5. Splitting, floating, or popping out a pinned tab unpins it naturally.
+    assert!(ds.is_tab_pinned(left_tabs, A.into()));
+    ds.split_tab(left_tabs, A.into(), DropZone::Bottom).unwrap();
+    let split_tabs = ds.item_location(A).unwrap().node;
+    assert!(!ds.is_tab_pinned(split_tabs, A.into()));
+
+    assert!(ds.is_tab_pinned(right_tabs, E.into()));
+    let floated = ds
+        .float_source(
+            DragSource::Tab {
+                tabs: right_tabs,
+                key: E.into(),
+            },
+            S,
+            rect(50.0, 50.0, 300.0, 200.0),
+            None,
+        )
+        .unwrap();
+    let float_tabs = ds.item_location(E).unwrap().node;
+    assert!(!ds.is_tab_pinned(float_tabs, E.into()));
+    assert_eq!(ds.contained_floatings(S), vec![floated]);
+
+    ds.pin_tab(float_tabs, E.into()).unwrap();
+    assert!(ds.is_tab_pinned(float_tabs, E.into()));
+    let pop = ds
+        .pop_out(
+            DragSource::Tab {
+                tabs: float_tabs,
+                key: E.into(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let pop_tabs = ds.item_location(E).unwrap().node;
+    assert_eq!(ds.item_location(E).unwrap().surface, pop);
+    assert!(!ds.is_tab_pinned(pop_tabs, E.into()));
+}
+
+#[test]
+fn tab_gap_identity_invalidates_on_in_place_pin_or_unpin() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    let hdr = ds
+        .solve(S, work(), LTR, &DefaultMetrics)
+        .unwrap()
+        .tabs(tabs)
+        .unwrap()
+        .header_bounds
+        .unwrap();
+
+    // Capture at index 0 before pinning A in place.
+    let gap = ds.capture_tab_gap_identity(tabs, 0, hdr).unwrap();
+    assert_eq!(gap.pinned_count, 0);
+    assert!(ds.validate_tab_gap_identity(&gap, hdr));
+
+    // Pin A in place: before/after/visible_tab_keys are unchanged, only pinned_count changed!
+    ds.pin_tab(tabs, A.into()).unwrap();
+    assert!(!ds.validate_tab_gap_identity(&gap, hdr));
+
+    // Re-capture at index 1 with pinned_count = 1, then unpin A in place.
+    let gap1 = ds.capture_tab_gap_identity(tabs, 1, hdr).unwrap();
+    assert_eq!(gap1.pinned_count, 1);
+    assert!(ds.validate_tab_gap_identity(&gap1, hdr));
+    ds.unpin_tab(tabs, A.into()).unwrap();
+    assert!(!ds.validate_tab_gap_identity(&gap1, hdr));
+}
+
+#[test]
+fn close_authority_blocks_interactive_close_of_pinned_tabs_but_allows_shutdown_and_programmatic() {
+    let pop_surf = SurfaceId::const_new::<2>();
+    let pop_root = RootId::const_new::<2>();
+    let float_id = FloatingId::const_new::<3>();
+    let float_root = RootId::const_new::<3>();
+
+    let main_tabs_decl = DockNode::composed_tabs([
+        TabDecl::Item(A),                             // pinned direct item
+        DockNode::tabs([B, C]).named_tab("SubGroup"), // pinned direct layout tab
+        TabDecl::Item(D),                             // unpinned direct item
+    ])
+    .with_pinned_count(2);
+
+    let main_surface = DockSurface::new(S, DockRoot::new(MAIN_ROOT, main_tabs_decl)).with_floating(
+        FloatingSpec::new(
+            float_id,
+            DockRoot::new(float_root, DockNode::tabs([E]).with_pinned_count(1)),
+            rect(40.0, 40.0, 260.0, 180.0),
+        ),
+    );
+    let popout_surface = DockSurface::new(
+        pop_surf,
+        DockRoot::new(pop_root, DockNode::tabs([F]).with_pinned_count(1)),
+    );
+
+    let mut ds = Dockspace::from_layout(
+        DockLayout::new([main_surface, popout_surface]).unwrap(),
+        DockPolicy::default().with_close(ClosePolicy::Confirm),
+    )
+    .unwrap();
+    let main_tabs = ds.item_location(A).unwrap().node;
+    let sub_layout_node = ds.item_location(B).unwrap().node;
+    let sub_key = TabKey::Layout(sub_layout_node);
+
+    // Pinned direct item A rejects interactive close.
+    assert!(!ds.can_close_tab(main_tabs, A.into()));
+    let caps_a = ds.tab_capabilities(main_tabs, A.into()).unwrap();
+    assert!(caps_a.pinned && !caps_a.can_pin && caps_a.can_unpin);
+    assert!(!caps_a.can_close && !caps_a.requires_confirmation);
+    assert!(matches!(
+        ds.can_close_item(A),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.can_close_scope(CloseScope::Item(A)),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.request_interactive_close(CloseScope::Item(A)),
+        Err(DockError::PolicyRejected(_))
+    ));
+    let solved = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    assert!(!solved.tabs(main_tabs).unwrap().can_close_active);
+
+    // Pinned direct layout tab rejects interactive close via CloseScope::Node(sub).
+    assert!(!ds.can_close_tab(main_tabs, sub_key));
+    let caps_sub = ds.tab_capabilities(main_tabs, sub_key).unwrap();
+    assert!(caps_sub.pinned && !caps_sub.can_close && !caps_sub.requires_confirmation);
+    assert!(matches!(
+        ds.can_close_scope(CloseScope::Node(sub_layout_node)),
+        Err(DockError::PolicyRejected(_))
+    ));
+    assert!(matches!(
+        ds.request_interactive_close(CloseScope::Node(sub_layout_node)),
+        Err(DockError::PolicyRejected(_))
+    ));
+    ds.select_tab(main_tabs, sub_key).unwrap();
+    assert!(
+        !ds.solve(S, work(), LTR, &DefaultMetrics)
+            .unwrap()
+            .tabs(main_tabs)
+            .unwrap()
+            .can_close_active
+    );
+
+    // Unpinned direct item B inside the pinned layout tab CAN be closed interactively.
+    assert!(ds.can_close_tab(sub_layout_node, B.into()));
+    assert!(ds.can_close_item(B).is_ok());
+
+    // Unpinned direct item D CAN be closed interactively (requires confirmation).
+    assert!(ds.can_close_tab(main_tabs, D.into()));
+    let caps_d = ds.tab_capabilities(main_tabs, D.into()).unwrap();
+    assert!(!caps_d.pinned && caps_d.can_pin && !caps_d.can_unpin);
+    assert!(caps_d.can_close && caps_d.requires_confirmation);
+    ds.select_tab(main_tabs, D.into()).unwrap();
+    assert!(
+        ds.solve(S, work(), LTR, &DefaultMetrics)
+            .unwrap()
+            .tabs(main_tabs)
+            .unwrap()
+            .can_close_active
+    );
+
+    // CloseScope::Root (floating) and CloseScope::Surface (popout) STILL close pinned tabs cleanly.
+    assert!(ds.can_close_scope(CloseScope::Root(float_root)).is_ok());
+    assert!(ds.can_close_scope(CloseScope::Surface(pop_surf)).is_ok());
+    assert!(ds.can_close_for_shutdown(CloseScope::Item(A)).is_ok());
+    assert!(ds.can_close_for_shutdown(CloseScope::Surface(S)).is_ok());
+
+    // Surface close batch closes popout containing pinned tab F cleanly.
+    let batch_start = ds.begin_surface_close_batch([pop_surf]).unwrap();
+    match batch_start {
+        SurfaceCloseStart::Pending {
+            mut batch,
+            new_plans,
+        } => {
+            for token in new_plans
+                .iter()
+                .flat_map(|p| p.pending_items.iter().map(|i| i.token))
+            {
+                assert!(batch.approve_token(token));
+            }
+            let closed = batch.commit(&mut ds, &[pop_surf]).unwrap();
+            assert_eq!(closed, vec![F]);
+        }
+        SurfaceCloseStart::Immediate { closed_items } => {
+            assert_eq!(closed_items, vec![F]);
+        }
+    }
+    assert!(ds.item_location(F).is_none());
+
+    // Programmatic remove_item and remove_items STILL close pinned tabs cleanly.
+    assert!(ds.remove_item(A).unwrap());
+    assert!(ds.item_location(A).is_none());
+    assert_eq!(ds.pinned_tab_count(main_tabs), 1);
+    assert_eq!(ds.remove_items([E]).unwrap(), vec![E]);
+    assert!(ds.item_location(E).is_none());
+}
+
+#[cfg(feature = "serde")]
+fn build_balanced(start: u64, end: u64, depth: usize, keys: &mut ItemKeyMap) -> DockNode {
+    if start == end {
+        let item = ItemId::try_new(start).unwrap();
+        keys.bind(item, format!("pane/{start}")).unwrap();
+        return DockNode::tabs([item]);
+    }
+    let mid = u64::midpoint(start, end);
+    let axis = if depth.is_multiple_of(2) {
+        Axis::Horizontal
+    } else {
+        Axis::Vertical
+    };
+    DockNode::equal_split(
+        axis,
+        [
+            build_balanced(start, mid, depth + 1, keys),
+            build_balanced(mid + 1, end, depth + 1, keys),
+        ],
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn persistence_v4_pinning_roundtrip_zero_overhead_prune_placeholder_and_validation() {
+    let mut keys = ItemKeyMap::new();
+    for (id, key) in [
+        (A, "p0"),
+        (B, "p1_unknown"),
+        (C, "p2"),
+        (D, "u3_unknown"),
+        (E, "u4"),
+    ] {
+        keys.bind(id, key).unwrap();
+    }
+
+    // 1. Zero extra bytes when pinned_count == 0 & backward compatibility without field.
+    let unpinned_doc =
+        DockDocument::from_layout(&DockLayout::single(DockNode::tabs([A, C, E])), &keys, None)
+            .unwrap();
+    let unpinned_json = unpinned_doc.to_json().unwrap();
+    assert!(
+        !unpinned_json.contains("pinned_count"),
+        "pinned_count == 0 must omit field: {unpinned_json}"
+    );
+    let legacy_json = r#"{"schema_version":4,"surfaces":[{"id":1,"main":{"id":1,"root":0}}],"nodes":[{"k":"tabs","tabs":["p0","p2"]}]}"#;
+    let mut legacy_keys = ItemKeyMap::new();
+    let (legacy_layout, _) = DockDocument::from_json(legacy_json)
+        .unwrap()
+        .into_layout(&mut legacy_keys, |_| true)
+        .unwrap();
+    match &legacy_layout.surfaces[0].main.as_ref().unwrap().node {
+        DockNode::Tabs { pinned_count, .. } => assert_eq!(*pinned_count, 0),
+        other => panic!("expected Tabs, got {other:?}"),
+    }
+
+    // 2. Round-trip with pinned_count = 3 (including hidden pinned tab).
+    let pinned_layout = DockLayout::single(DockNode::tabs([A, B, C, D, E]).with_pinned_count(3))
+        .with_hidden_items([A]);
+    let pinned_doc = DockDocument::from_layout(&pinned_layout, &keys, None).unwrap();
+    let pinned_json = pinned_doc.to_json().unwrap();
+    assert!(pinned_json.contains("\"pinned_count\":3"));
+
+    let mut rt_keys = keys.clone();
+    let (rt_layout, _) = DockDocument::from_json(&pinned_json)
+        .unwrap()
+        .into_layout(&mut rt_keys, |_| true)
+        .unwrap();
+    assert_eq!(rt_layout, pinned_layout);
+
+    // 3. UnknownKeyPolicy::Prune recalculates surviving pinned_count (p0 & p2 survive -> 2).
+    let mut prune_keys = ItemKeyMap::new();
+    let (pruned_layout, report) = DockDocument::from_json(&pinned_json)
+        .unwrap()
+        .into_layout_with_policy(&mut prune_keys, UnknownKeyPolicy::Prune, |k| {
+            !k.as_str().contains("unknown")
+        })
+        .unwrap();
+    assert_eq!(report.pruned_keys.len(), 2);
+    match &pruned_layout.surfaces[0].main.as_ref().unwrap().node {
+        DockNode::Tabs {
+            tabs, pinned_count, ..
+        } => {
+            assert_eq!(tabs.len(), 3);
+            assert_eq!(*pinned_count, 2);
+        }
+        other => panic!("expected Tabs, got {other:?}"),
+    }
+
+    // 4. UnknownKeyPolicy::HidePlaceholder preserves pinned_count = 3 losslessly.
+    let mut ph_keys = ItemKeyMap::new();
+    let (ph_layout, ph_report) = DockDocument::from_json(&pinned_json)
+        .unwrap()
+        .into_layout_with_policy(&mut ph_keys, UnknownKeyPolicy::HidePlaceholder, |k| {
+            !k.as_str().contains("unknown")
+        })
+        .unwrap();
+    assert_eq!(ph_report.unknown_keys.len(), 2);
+    match &ph_layout.surfaces[0].main.as_ref().unwrap().node {
+        DockNode::Tabs {
+            tabs, pinned_count, ..
+        } => {
+            assert_eq!(tabs.len(), 5);
+            assert_eq!(*pinned_count, 3);
+        }
+        other => panic!("expected Tabs, got {other:?}"),
+    }
+    let resaved = DockDocument::from_layout(&ph_layout, &ph_keys, None).unwrap();
+    assert_eq!(resaved, pinned_doc);
+
+    // 5. Invalid pinned_count > tabs.len() fails with InvalidStructure without mutating keys.
+    let invalid_json = r#"{"schema_version":4,"surfaces":[{"id":1,"main":{"id":1,"root":0}}],"nodes":[{"k":"tabs","tabs":["p0","p2"],"pinned_count":3}]}"#;
+    let mut untouched = ItemKeyMap::new();
+    untouched.bind(A, "existing").unwrap();
+    let before_keys = untouched.clone();
+    let err = DockDocument::from_json(invalid_json)
+        .unwrap()
+        .into_layout(&mut untouched, |_| true)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DockError::Persistence(PersistenceError::InvalidStructure(_))
+    ));
+    assert_eq!(untouched, before_keys);
+
+    // 6. 50-pane balanced budget still comfortably passes (< 6,000 compact / < 16,000 pretty).
+    let mut keys50 = ItemKeyMap::new();
+    let ds50 = Dockspace::from_layout(
+        DockLayout::single(build_balanced(1, 50, 0, &mut keys50)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let doc50 = ds50.save_document(&keys50, None).unwrap();
+    let compact = doc50.to_json().unwrap();
+    let pretty = doc50.to_json_pretty().unwrap();
+    assert!(compact.len() < 6_000, "compact was {} bytes", compact.len());
+    assert!(pretty.len() < 16_000, "pretty was {} bytes", pretty.len());
+    assert!(!compact.contains("pinned_count"));
+}
+
+// ============================================================================
+// 2. Optional Layout Undo/Redo (`LayoutHistory`)
+// ============================================================================
+
+#[test]
+fn layout_history_record_dedup_undo_redo_truncation_capacity_and_rollback() {
+    // Default capacity = 64; capacity 0 clamps to 1.
+    let default_hist = LayoutHistory::default();
+    assert_eq!(default_hist.capacity(), 64);
+    assert!(default_hist.is_empty());
+    assert_eq!(default_hist.len(), 0);
+    assert!(!default_hist.can_undo());
+    assert!(!default_hist.can_redo());
+    assert_eq!(default_hist.undo_len(), 0);
+    assert_eq!(default_hist.redo_len(), 0);
+    assert!(default_hist.current().is_none());
+
+    let mut cap1 = LayoutHistory::new(0);
+    assert_eq!(cap1.capacity(), 1);
+    assert!(cap1.record_layout(DockLayout::single(DockNode::tabs([A]))));
+    assert!(cap1.record_layout(DockLayout::single(DockNode::tabs([B]))));
+    assert_eq!(cap1.len(), 1);
+    assert!(!cap1.can_undo());
+    assert_eq!(
+        cap1.current(),
+        Some(&DockLayout::single(DockNode::tabs([B])))
+    );
+
+    // Seed with initial Dockspace and exercise O(1) fast path + value dedup + zoom invariance.
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C]).with_selected(0)),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = ds.item_location(A).unwrap().node;
+    let mut hist = LayoutHistory::with_initial(3, &ds);
+    assert_eq!(hist.len(), 1);
+    assert!(!hist.record(&ds)); // O(1) fast path
+
+    // Temporary zoom does not bump durable_version -> record is a no-op.
+    ds.zoom(S, ZoomTarget::Item(A)).unwrap();
+    assert!(!hist.record(&ds));
+    ds.unzoom(S).unwrap();
+    assert!(!hist.record(&ds));
+
+    // Durable edit 1: select B.
+    ds.select_tab(tabs, B.into()).unwrap();
+    assert!(hist.record(&ds));
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist.undo_len(), 1);
+    assert_eq!(hist.redo_len(), 0);
+
+    // Durable edit 2: select C, then back to B before recording -> PartialEq value dedup!
+    ds.select_tab(tabs, C.into()).unwrap();
+    ds.select_tab(tabs, B.into()).unwrap();
+    assert!(!hist.record(&ds));
+    assert_eq!(hist.len(), 2);
+
+    // Durable edit 3: pin C.
+    ds.pin_tab(tabs, C.into()).unwrap();
+    assert!(hist.record(&ds));
+    assert_eq!(hist.len(), 3);
+    assert_eq!(hist.undo_len(), 2);
+
+    // Transactional apply_undo restores previous snapshot & immediate record() preserves redo stack!
+    assert!(hist.apply_undo(&mut ds).unwrap());
+    assert_eq!(hist.undo_len(), 1);
+    assert_eq!(hist.redo_len(), 1);
+    let tabs = ds.item_location(A).unwrap().node;
+    assert_eq!(ds.pinned_tab_count(tabs), 0);
+    assert_eq!(ds.selected_tab(tabs), Some(B.into()));
+    assert!(!hist.record(&ds)); // must NOT wipe redo stack!
+    assert_eq!(hist.redo_len(), 1);
+
+    // Transactional apply_redo restores pinned C & immediate record() preserves cursor.
+    assert!(hist.apply_redo(&mut ds).unwrap());
+    let tabs = ds.item_location(A).unwrap().node;
+    assert_eq!(ds.pinned_tab_count(tabs), 1);
+    assert!(ds.is_tab_pinned(tabs, C.into()));
+    assert!(!hist.record(&ds));
+    assert!(!hist.apply_redo(&mut ds).unwrap()); // nothing left to redo
+
+    // Undo once, then branch with a new edit -> truncates redo tail.
+    assert!(hist.apply_undo(&mut ds).unwrap());
+    assert_eq!(hist.redo_len(), 1);
+    let tabs = ds.item_location(A).unwrap().node;
+    ds.pin_tab(tabs, A.into()).unwrap();
+    assert!(hist.record(&ds));
+    assert_eq!(hist.redo_len(), 0);
+    assert_eq!(hist.len(), 3);
+
+    // Push past capacity (3) evicts oldest snapshot.
+    ds.select_tab(tabs, C.into()).unwrap();
+    assert!(hist.record(&ds));
+    assert_eq!(hist.len(), 3);
+    assert_eq!(hist.undo_len(), 2);
+
+    // Manual undo / redo stepping.
+    let prev = hist.undo().unwrap().clone();
+    assert_eq!(hist.redo_len(), 1);
+    let next = hist.redo().unwrap().clone();
+    assert_ne!(prev, next);
+    assert_eq!(hist.redo_len(), 0);
+
+    // Transactional rollback: mismatched primary surface fails reset_layout without moving cursor.
+    let bad_surface = SurfaceId::const_new::<99>();
+    let bad_layout = DockLayout::new([DockSurface::new(
+        bad_surface,
+        DockRoot::new(MAIN_ROOT, DockNode::pane(A)),
+    )])
+    .unwrap();
+    let mut rollback_hist = LayoutHistory::new(4);
+    assert!(rollback_hist.record_layout(bad_layout));
+    assert!(rollback_hist.record(&ds));
+    assert_eq!(rollback_hist.undo_len(), 1);
+    assert_eq!(rollback_hist.redo_len(), 0);
+    let ds_before = ds.to_layout();
+    assert!(rollback_hist.apply_undo(&mut ds).is_err());
+    assert_eq!(ds.to_layout(), ds_before);
+    assert_eq!(rollback_hist.undo_len(), 1);
+    assert_eq!(rollback_hist.redo_len(), 0);
+    assert_eq!(rollback_hist.current(), Some(&ds_before));
+
+    // Also verify rollback on apply_redo.
+    let mut redo_rollback = LayoutHistory::new(4);
+    assert!(redo_rollback.record(&ds));
+    assert!(
+        redo_rollback.record_layout(
+            DockLayout::new([DockSurface::new(
+                bad_surface,
+                DockRoot::new(MAIN_ROOT, DockNode::pane(A)),
+            )])
+            .unwrap()
+        )
+    );
+    assert!(redo_rollback.undo().is_some());
+    assert_eq!(redo_rollback.undo_len(), 0);
+    assert_eq!(redo_rollback.redo_len(), 1);
+    assert!(redo_rollback.apply_redo(&mut ds).is_err());
+    assert_eq!(redo_rollback.undo_len(), 0);
+    assert_eq!(redo_rollback.redo_len(), 1);
+
+    // Clear resets everything.
+    hist.clear();
+    assert!(hist.is_empty());
+    assert_eq!(hist.undo_len(), 0);
+    assert_eq!(hist.redo_len(), 0);
+    assert!(hist.current().is_none());
+    assert!(!hist.apply_undo(&mut ds).unwrap());
+}
+
+// ============================================================================
+// 3. Focus Helpers (`SolvedTabs` & `focusable_regions(_into)`)
+// ============================================================================
+
+#[test]
+fn solved_tabs_first_last_and_rtl_visual_adjacent_keys() {
+    let ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C, D, E])).with_hidden_items([A, C, E]),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let solved = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    let tabs = &solved.main.as_ref().unwrap().tabs[0];
+
+    // Visible tabs in logical order: [B, D].
+    assert_eq!(tabs.first_visible_key(), Some(B.into()));
+    assert_eq!(tabs.last_visible_key(), Some(D.into()));
+
+    // Three visible tabs [A, C, D] with B hidden for directional stepping.
+    let ds3 = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([A, B, C, D])).with_hidden_items([B]),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let solved3 = ds3.solve(S, work(), RTL, &DefaultMetrics).unwrap();
+    let tabs3 = &solved3.main.as_ref().unwrap().tabs[0];
+    assert_eq!(tabs3.first_visible_key(), Some(A.into()));
+    assert_eq!(tabs3.last_visible_key(), Some(D.into()));
+
+    // LTR: visually A | C | D.
+    assert_eq!(
+        tabs3.visual_adjacent_visible_key(A.into(), 1, LTR),
+        Some(C.into())
+    );
+    assert_eq!(
+        tabs3.visual_adjacent_visible_key(A.into(), -1, LTR),
+        Some(D.into())
+    );
+    // RTL: visually D | C | A -> +1 (physical right) goes logically backward, -1 (physical left) goes logically forward.
+    assert_eq!(
+        tabs3.visual_adjacent_visible_key(A.into(), -1, RTL),
+        Some(C.into())
+    );
+    assert_eq!(
+        tabs3.visual_adjacent_visible_key(A.into(), 1, RTL),
+        Some(D.into())
+    );
+    assert_eq!(
+        tabs3.visual_adjacent_visible_key(D.into(), 1, RTL),
+        Some(C.into())
+    );
+    assert_eq!(
+        tabs3.visual_adjacent_visible_key(C.into(), 0, RTL),
+        Some(C.into())
+    );
+    // Overflow-free on isize::MIN in both LTR and RTL.
+    assert!(
+        tabs3
+            .visual_adjacent_visible_key(A.into(), isize::MIN, LTR)
+            .is_some()
+    );
+    assert!(
+        tabs3
+            .visual_adjacent_visible_key(A.into(), isize::MIN, RTL)
+            .is_some()
+    );
+    // Hidden or absent current returns None.
+    assert_eq!(tabs3.visual_adjacent_visible_key(B.into(), 1, LTR), None);
+    assert_eq!(tabs3.visual_adjacent_visible_key(F.into(), 1, RTL), None);
+
+    // Empty central anchor has None for first/last.
+    let empty = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let empty_solved = empty.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    let empty_tabs = &empty_solved.main.as_ref().unwrap().tabs[0];
+    assert_eq!(empty_tabs.first_visible_key(), None);
+    assert_eq!(empty_tabs.last_visible_key(), None);
+}
+
+struct WideMain;
+
+impl LayoutMetrics for WideMain {
+    fn pane_sizing(&self, item: ItemId) -> PaneSizing {
+        if item == A {
+            PaneSizing::builder().min_width(900.0).build().unwrap()
+        } else {
+            PaneSizing::default()
+        }
+    }
+}
+
+#[test]
+fn focusable_regions_handles_zoom_auto_collapse_occlusion_and_non_frontmost_floats() {
+    let left_root = RootId::const_new::<10>();
+    let right_root = RootId::const_new::<11>();
+    let back_float = FloatingId::const_new::<20>();
+    let back_root = RootId::const_new::<20>();
+    let front_float = FloatingId::const_new::<21>();
+    let front_root = RootId::const_new::<21>();
+
+    let surface = DockSurface::new(S, DockRoot::new(MAIN_ROOT, DockNode::central_tabs([A])))
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Left,
+                DockRoot::new(left_root, DockNode::tabs([B])),
+                200.0,
+            )
+            .with_auto_collapse_below_main_min(true),
+        )
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Right,
+                DockRoot::new(right_root, DockNode::tabs([C])),
+                200.0,
+            )
+            .with_open(false),
+        )
+        .with_floating(FloatingSpec::new(
+            back_float,
+            DockRoot::new(back_root, DockNode::tabs([D])),
+            rect(300.0, 100.0, 260.0, 200.0),
+        ))
+        .with_floating(FloatingSpec::new(
+            front_float,
+            DockRoot::new(front_root, DockNode::tabs([E])),
+            rect(420.0, 140.0, 260.0, 200.0),
+        ));
+
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let main_tabs = ds.item_location(A).unwrap().node;
+    let left_tabs = ds.item_location(B).unwrap().node;
+    let back_tabs = ds.item_location(D).unwrap().node;
+    let front_tabs = ds.item_location(E).unwrap().node;
+
+    // 1. Unzoomed with open Left drawer, closed Right drawer, and two partially overlapping floats.
+    let layout = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    let regions = ds.focusable_regions(&layout);
+    assert_eq!(
+        regions,
+        vec![
+            SurfaceRegion {
+                owner: SurfaceHitOwner::Main,
+                focus_node: main_tabs,
+                raise_floating: None,
+            },
+            SurfaceRegion {
+                owner: SurfaceHitOwner::DockedEdge(left_root),
+                focus_node: left_tabs,
+                raise_floating: None,
+            },
+            SurfaceRegion {
+                owner: SurfaceHitOwner::Floating(back_float),
+                focus_node: back_tabs,
+                raise_floating: Some(back_float),
+            },
+            SurfaceRegion {
+                owner: SurfaceHitOwner::Floating(front_float),
+                focus_node: front_tabs,
+                raise_floating: None,
+            },
+        ]
+    );
+
+    // 2. Auto-collapsed Left drawer is skipped when main min width forces auto-collapse.
+    let narrow = ds.solve(S, work(), LTR, &WideMain).unwrap();
+    assert!(narrow.auto_collapsed_edge_docks.contains(&DockSide::Left));
+    let mut reused = Vec::with_capacity(8);
+    ds.focusable_regions_into(&narrow, &mut reused);
+    assert!(
+        !reused
+            .iter()
+            .any(|r| r.owner == SurfaceHitOwner::DockedEdge(left_root))
+    );
+    assert_eq!(reused.len(), 3);
+
+    // 3. Fully occluded back float and main stage are skipped.
+    ds.set_floating_bounds(S, front_float, work()).unwrap();
+    let occluded_layout = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    ds.focusable_regions_into(&occluded_layout, &mut reused);
+    assert_eq!(
+        reused,
+        vec![SurfaceRegion {
+            owner: SurfaceHitOwner::Floating(front_float),
+            focus_node: front_tabs,
+            raise_floating: None,
+        }]
+    );
+
+    // 4. Zoomed surface yields a single Main region (both Node and Item zoom).
+    ds.zoom(S, ZoomTarget::Node(left_tabs)).unwrap();
+    let zoom_node = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    assert_eq!(
+        ds.focusable_regions(&zoom_node),
+        vec![SurfaceRegion {
+            owner: SurfaceHitOwner::Main,
+            focus_node: left_tabs,
+            raise_floating: None,
+        }]
+    );
+    ds.zoom(S, ZoomTarget::Item(A)).unwrap();
+    let zoom_item = ds.solve(S, work(), LTR, &DefaultMetrics).unwrap();
+    assert_eq!(
+        ds.focusable_regions(&zoom_item),
+        vec![SurfaceRegion {
+            owner: SurfaceHitOwner::Main,
+            focus_node: main_tabs,
+            raise_floating: None,
+        }]
+    );
+}
+
+// ============================================================================
+// 4. Multiview Placement Helpers
+// ============================================================================
+
+#[cfg(feature = "multiview")]
+#[test]
+fn multiview_select_for_rect_seam_tie_break_and_placement_conversions() {
+    let area = |x, y, w, h| PhysicalRect::new(x, y, w, h).unwrap();
+    let scale = |s| ScaleFactor::new(s).unwrap();
+
+    // Empty monitors -> None; from_desktop_rect falls back to scale 1.0 honoring desktop_logical.
+    let sample_rect = area(100.0, 100.0, 800.0, 600.0);
+    assert_eq!(MonitorWorkArea::select_for_rect(&[], sample_rect), None);
+    let fallback_logical = ViewportPlacement::from_desktop_rect(sample_rect, &[], true);
+    assert_eq!(
+        fallback_logical,
+        ViewportPlacement::logical(sample_rect, 1.0).unwrap()
+    );
+    let fallback_physical = ViewportPlacement::from_desktop_rect(sample_rect, &[], false);
+    assert_eq!(fallback_physical, ViewportPlacement::physical(sample_rect));
+
+    // Seam test: left primary [0, 1920), right secondary [1920, 3840).
+    // Rect centered exactly at x = 1920.0 belongs to right (index 1) due to half-open contains!
+    let left = area(0.0, 0.0, 1920.0, 1080.0);
+    let right = area(1920.0, 0.0, 1920.0, 1080.0);
+    let adjacent = [
+        MonitorWorkArea::physical(left, left, scale(1.0), true),
+        MonitorWorkArea::physical(right, right, scale(2.0), false),
+    ];
+    let seam_rect = area(1720.0, 200.0, 400.0, 300.0); // center = (1920, 350)
+    assert_eq!(
+        MonitorWorkArea::select_for_rect(&adjacent, seam_rect),
+        Some((1, &adjacent[1]))
+    );
+    let from_seam = ViewportPlacement::from_desktop_rect(seam_rect, &adjacent, false);
+    assert_eq!(
+        from_seam.coordinate_space,
+        ViewportCoordinateSpace::Physical
+    );
+    assert_eq!(from_seam.scale_factor, 2.0);
+    assert_eq!(from_seam.state, ViewportWindowState::Normal);
+
+    // Equidistant offscreen tie-break: secondary on left [0, 1000), primary on right [1100, 2100).
+    // Center at (1050, 500) is distance 50 from both -> primary (index 1) wins!
+    let gap_monitors = [
+        MonitorWorkArea::physical(
+            area(0.0, 0.0, 1000.0, 1000.0),
+            area(0.0, 0.0, 1000.0, 1000.0),
+            scale(1.25),
+            false,
+        ),
+        MonitorWorkArea::physical(
+            area(1100.0, 0.0, 1000.0, 1000.0),
+            area(1100.0, 0.0, 1000.0, 1000.0),
+            scale(1.5),
+            true,
+        ),
+    ];
+    let equidistant = area(950.0, 400.0, 200.0, 200.0); // center = (1050, 500)
+    assert_eq!(
+        MonitorWorkArea::select_for_rect(&gap_monitors, equidistant),
+        Some((1, &gap_monitors[1]))
+    );
+
+    // Equidistant with equal primary flag -> lower index wins deterministically.
+    let tied_secondary = [
+        MonitorWorkArea::physical(
+            area(0.0, 0.0, 1000.0, 1000.0),
+            area(0.0, 0.0, 1000.0, 1000.0),
+            scale(1.25),
+            false,
+        ),
+        MonitorWorkArea::physical(
+            area(1100.0, 0.0, 1000.0, 1000.0),
+            area(1100.0, 0.0, 1000.0, 1000.0),
+            scale(1.5),
+            false,
+        ),
+    ];
+    assert_eq!(
+        MonitorWorkArea::select_for_rect(&tied_secondary, equidistant),
+        Some((0, &tied_secondary[0]))
+    );
+
+    // ResolvedPlacement::to_viewport_placement round-trip preserves state, scale, and space.
+    let logical_monitors = [MonitorWorkArea::logical_desktop(
+        area(0.0, 0.0, 1440.0, 900.0),
+        area(0.0, 0.0, 1440.0, 900.0),
+        scale(2.0),
+        true,
+    )];
+    let saved = ViewportPlacement::from_desktop_rect(
+        area(120.0, 80.0, 600.0, 400.0),
+        &logical_monitors,
+        true,
+    )
+    .with_state(ViewportWindowState::Maximized);
+    let resolved = saved
+        .resolve_for_monitors(
+            &logical_monitors,
+            PlacementOptions::new(ViewportCoordinateSpace::Logical),
+        )
+        .unwrap();
+    assert_eq!(resolved.to_viewport_placement(), saved);
+}

@@ -753,7 +753,8 @@ pub(crate) use source::{
 mod targeting;
 pub(crate) use targeting::{
     active_node_item, can_dock_source_onto_node, can_dock_source_onto_root, can_drop_at_center,
-    can_drop_into_tab_gap, can_split_node, can_split_root, resolve_surface_drop,
+    can_drop_into_tab_gap, can_split_node, can_split_root, clamp_tab_gap_index,
+    resolve_surface_drop,
 };
 mod session;
 pub(crate) use session::{

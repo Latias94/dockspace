@@ -650,6 +650,15 @@ impl WorkspaceTree {
         policy: &DockPolicy,
         scope: CloseScope,
     ) -> Result<(), DockError> {
+        match scope {
+            CloseScope::Item(item) if self.is_tab_key_pinned(TabKey::Item(item)) => {
+                return Err(DockError::PolicyRejected("cannot close a pinned tab"));
+            }
+            CloseScope::Node(node) if self.is_tab_key_pinned(TabKey::Layout(node)) => {
+                return Err(DockError::PolicyRejected("cannot close a pinned tab"));
+            }
+            _ => {}
+        }
         let mut populated = false;
         let result = self.visit_scope_items(scope, &mut |item| {
             populated = true;
