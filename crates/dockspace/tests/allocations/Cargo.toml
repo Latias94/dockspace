@@ -13,4 +13,8 @@ path = "preflight.rs"
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
-dockspace = { path = "../..", default-features = false }
+dockspace = { path = "../..", default-features = false, features = ["motion", "multiview"] }
+
+[[test]]
+name = "frames"
+path = "frames.rs"

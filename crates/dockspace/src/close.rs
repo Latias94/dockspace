@@ -40,6 +40,23 @@ impl TabKey {
     }
 }
 
+/// How an asynchronous approval plan was obtained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingOrigin {
+    /// The request created a new plan.
+    Created,
+    /// The request adopted a live plan for the same scope.
+    Reused,
+}
+/// Close outcome including whether the host should initiate approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseRequestResult {
+    /// Result of evaluating the request.
+    pub outcome: CloseOutcome,
+    /// Present exactly when approval is pending.
+    pub pending_origin: Option<PendingOrigin>,
+}
+
 impl From<TabKey> for CloseScope {
     fn from(key: TabKey) -> Self {
         key.close_scope()
@@ -483,19 +500,25 @@ impl CloseManager {
         }
     }
 
+    pub(crate) fn scope_for_token(
+        &self,
+        tree: &WorkspaceTree,
+        policy: &DockPolicy,
+        token: CloseToken,
+    ) -> Option<CloseScope> {
+        let plan = self.plans.get(self.token_to_plan.get(&token)?)?;
+        (self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
+            || plan.live_items(tree, policy).is_some())
+        .then_some(plan.scope)
+    }
+
     pub(crate) fn is_token_valid(
         &self,
         tree: &WorkspaceTree,
         policy: &DockPolicy,
         token: CloseToken,
     ) -> bool {
-        self.token_to_plan
-            .get(&token)
-            .and_then(|id| self.plans.get(id))
-            .is_some_and(|plan| {
-                self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
-                    || plan.live_items(tree, policy).is_some()
-            })
+        self.scope_for_token(tree, policy, token).is_some()
     }
 
     pub(crate) fn is_plan_valid(
@@ -512,6 +535,22 @@ impl CloseManager {
                 && (self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
                     || plan.live_items(tree, policy).is_some())
         })
+    }
+
+    pub(crate) fn pending_plan_for_scope(
+        &self,
+        tree: &WorkspaceTree,
+        policy: &DockPolicy,
+        scope: CloseScope,
+    ) -> Option<ClosePlan> {
+        self.plans
+            .values()
+            .find(|plan| {
+                plan.scope == scope
+                    && (self.state_epoch.is_some() && plan.validated_epoch == self.state_epoch
+                        || plan.live_items(tree, policy).is_some())
+            })
+            .map(PendingPlan::snapshot)
     }
 
     pub(crate) fn live_plans<'a>(

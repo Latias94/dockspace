@@ -395,6 +395,37 @@ pub struct DesktopDragInput {
 }
 
 impl DesktopDragInput {
+    /// Translates logical work areas and pointer coordinates to zero-origin mounted surfaces.
+    #[must_use]
+    pub fn normalize_surface_local(
+        mut self,
+        mounted_size: impl Fn(SurfaceId) -> Option<LogicalSize>,
+    ) -> Self {
+        for v in &mut self.viewports {
+            let bounds = v.logical_bounds;
+            if self.hovered_surface == Some(v.surface)
+                && let Some(point) = self.hovered_local_pos
+            {
+                if !bounds.contains(point) {
+                    self.over_own_chrome |= !self.over_foreign_window;
+                    self.hovered_surface = None;
+                    self.hovered_local_pos = None;
+                } else if bounds.min() != LogicalPoint::ZERO {
+                    self.hovered_local_pos =
+                        LogicalPoint::new(point.x() - bounds.x(), point.y() - bounds.y()).ok();
+                }
+            }
+            let size = mounted_size(v.surface)
+                .filter(|s| {
+                    (s.width() - bounds.width()).abs() <= 1e-3
+                        && (s.height() - bounds.height()).abs() <= 1e-3
+                })
+                .unwrap_or_else(|| bounds.size());
+            v.logical_bounds =
+                LogicalRect::from_min_size(LogicalPoint::ZERO, size).expect("validated dimensions");
+        }
+        self
+    }
     /// Finds the monitor containing `self.cursor`, falling back to the primary monitor or first available.
     #[must_use]
     pub fn target_monitor(&self) -> Option<&MonitorWorkArea> {

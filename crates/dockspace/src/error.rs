@@ -140,3 +140,77 @@ pub enum DockError {
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
 }
+
+/// Stable error classifications without payloads or message parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DockErrorReason {
+    /// Corresponds to [`DockError::Geometry`].
+    Geometry,
+    /// Corresponds to [`DockError::Sizing`].
+    Sizing,
+    /// Corresponds to [`DockError::DuplicateItem`].
+    DuplicateItem,
+    /// Corresponds to [`DockError::DuplicateSurface`].
+    DuplicateSurface,
+    /// Corresponds to [`DockError::DuplicateRoot`].
+    DuplicateRoot,
+    /// Corresponds to [`DockError::DuplicateFloating`].
+    DuplicateFloating,
+    /// Corresponds to [`DockError::InvalidLayout`].
+    InvalidLayout,
+    /// Corresponds to [`DockError::InvalidWeights`].
+    InvalidWeights,
+    /// Corresponds to [`DockError::UnknownSurface`].
+    UnknownSurface,
+    /// Corresponds to [`DockError::UnknownRoot`].
+    UnknownRoot,
+    /// Corresponds to [`DockError::UnknownNode`].
+    UnknownNode,
+    /// Corresponds to [`DockError::UnknownItem`].
+    UnknownItem,
+    /// Corresponds to [`DockError::UnknownFloating`].
+    UnknownFloating,
+    /// Corresponds to [`DockError::UnknownSplitter`].
+    UnknownSplitter,
+    /// Corresponds to [`DockError::StaleCloseToken`].
+    StaleCloseToken,
+    /// Corresponds to [`DockError::PolicyRejected`].
+    PolicyRejected,
+    /// Corresponds to [`DockError::ItemHidden`].
+    ItemHidden,
+    /// Corresponds to [`DockError::GestureConflict`].
+    GestureConflict,
+    /// Corresponds to [`DockError::InvalidMove`].
+    InvalidMove,
+    /// Corresponds to [`DockError::Persistence`].
+    Persistence,
+}
+
+impl DockError {
+    /// Classifies the error without inspecting its diagnostic string.
+    pub const fn reason(&self) -> DockErrorReason {
+        match self {
+            Self::Geometry(_) => DockErrorReason::Geometry,
+            Self::Sizing(_) => DockErrorReason::Sizing,
+            Self::DuplicateItem(_) => DockErrorReason::DuplicateItem,
+            Self::DuplicateSurface(_) => DockErrorReason::DuplicateSurface,
+            Self::DuplicateRoot(_) => DockErrorReason::DuplicateRoot,
+            Self::DuplicateFloating(_) => DockErrorReason::DuplicateFloating,
+            Self::InvalidLayout(_) => DockErrorReason::InvalidLayout,
+            Self::InvalidWeights => DockErrorReason::InvalidWeights,
+            Self::UnknownSurface(_) => DockErrorReason::UnknownSurface,
+            Self::UnknownRoot(_) => DockErrorReason::UnknownRoot,
+            Self::UnknownNode(_) => DockErrorReason::UnknownNode,
+            Self::UnknownItem(_) => DockErrorReason::UnknownItem,
+            Self::UnknownFloating(_) => DockErrorReason::UnknownFloating,
+            Self::UnknownSplitter(_) => DockErrorReason::UnknownSplitter,
+            Self::StaleCloseToken(_) => DockErrorReason::StaleCloseToken,
+            Self::PolicyRejected(_) => DockErrorReason::PolicyRejected,
+            Self::ItemHidden(_) => DockErrorReason::ItemHidden,
+            Self::GestureConflict(_) => DockErrorReason::GestureConflict,
+            Self::InvalidMove(_) => DockErrorReason::InvalidMove,
+            Self::Persistence(_) => DockErrorReason::Persistence,
+        }
+    }
+}

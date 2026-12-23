@@ -6,8 +6,8 @@ use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, ResizeEdge};
 use crate::ids::{FloatingId, JunctionId, NodeId, SplitterId, SurfaceId, TabKey};
 use crate::layout::{
-    FrozenLayout, LayoutMetrics, ResolvedGridShape, RootChrome, SurfaceLayout,
-    compute_grid_track_bounds, measure_node_bounds, solve_edge_dock_budget, solve_surface,
+    FrozenLayout, LayoutMetrics, ResolvedGridShape, SurfaceLayout, solve_edge_dock_budget,
+    solve_surface,
 };
 use crate::policy::{DockPolicy, LayoutConfig, ResizePropagation};
 use crate::tree::{NodeKind, WorkspaceTree, normalize_split_weights};
@@ -77,6 +77,7 @@ pub(crate) enum ActiveResize {
         /// Scoped snapshot recording ONLY nodes actually mutated by this gesture.
         initial_weights: BTreeMap<NodeId, SavedNodeWeights>,
         frozen: FrozenLayout,
+        scratch: Box<ResizeScratch>,
     },
     Junction {
         surface: SurfaceId,
@@ -87,6 +88,7 @@ pub(crate) enum ActiveResize {
         /// Scoped snapshot recording ONLY nodes actually mutated by this gesture.
         initial_weights: BTreeMap<NodeId, SavedNodeWeights>,
         frozen: FrozenLayout,
+        scratch: Box<ResizeScratch>,
     },
     EdgeDock {
         surface: SurfaceId,
@@ -99,6 +101,7 @@ pub(crate) enum ActiveResize {
         /// Actual rendered extent of the drawer at pointer-down (eliminates dead drag zone when clamped).
         initial_displayed_extent: f64,
         started_open: bool,
+        scratch: Box<ResizeScratch>,
     },
     FloatingMove {
         surface: SurfaceId,
@@ -194,134 +197,6 @@ impl ActiveResize {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum SavedNodeWeights {
-    Split {
-        children: Vec<NodeId>,
-        weights: Vec<f64>,
-    },
-    Grid {
-        children: Vec<NodeId>,
-        rows: Vec<f64>,
-        cols: Vec<f64>,
-    },
-}
-
-/// Records `node_id`'s pre-gesture weights into `snapshot` if not already captured.
-pub(crate) fn record_node_weights_if_absent(
-    snapshot: &mut BTreeMap<NodeId, SavedNodeWeights>,
-    tree: &WorkspaceTree,
-    node_id: NodeId,
-) {
-    if snapshot.contains_key(&node_id) {
-        return;
-    }
-    let Some(node) = tree.nodes.get(&node_id) else {
-        return;
-    };
-    match &node.kind {
-        NodeKind::Split { children, .. } => {
-            snapshot.insert(
-                node_id,
-                SavedNodeWeights::Split {
-                    children: children.iter().map(|c| c.node).collect(),
-                    weights: children.iter().map(|c| c.weight).collect(),
-                },
-            );
-        }
-        NodeKind::Grid {
-            row_weights,
-            col_weights,
-            children,
-            ..
-        } => {
-            snapshot.insert(
-                node_id,
-                SavedNodeWeights::Grid {
-                    children: children.clone(),
-                    rows: row_weights.clone(),
-                    cols: col_weights.clone(),
-                },
-            );
-        }
-        _ => {}
-    }
-}
-
-/// Only nodes touched by the gesture participate in the comparison.
-pub(crate) fn weights_changed_from_snapshot(
-    tree: &WorkspaceTree,
-    snapshot: &BTreeMap<NodeId, SavedNodeWeights>,
-) -> bool {
-    snapshot.iter().any(
-        |(id, saved)| match (tree.nodes.get(id).map(|node| &node.kind), saved) {
-            (Some(NodeKind::Split { children, .. }), SavedNodeWeights::Split { weights, .. }) => {
-                children
-                    .iter()
-                    .map(|child| child.weight)
-                    .ne(weights.iter().copied())
-            }
-            (
-                Some(NodeKind::Grid {
-                    row_weights,
-                    col_weights,
-                    ..
-                }),
-                SavedNodeWeights::Grid { rows, cols, .. },
-            ) => row_weights != rows || col_weights != cols,
-            _ => true,
-        },
-    )
-}
-
-/// Restores saved weights snapshot ONLY for matching nodes whose child signatures still match.
-pub(crate) fn restore_weights_snapshot(
-    tree: &mut WorkspaceTree,
-    snapshot: &BTreeMap<NodeId, SavedNodeWeights>,
-) {
-    for (id, saved) in snapshot {
-        let Some(node) = tree.nodes.get_mut(id) else {
-            continue;
-        };
-        match (&mut node.kind, saved) {
-            (
-                NodeKind::Split { children, .. },
-                SavedNodeWeights::Split {
-                    children: saved_ids,
-                    weights,
-                },
-            ) if children.len() == weights.len()
-                && children.len() == saved_ids.len()
-                && children
-                    .iter()
-                    .zip(saved_ids)
-                    .all(|(c, sid)| c.node == *sid) =>
-            {
-                for (c, &w) in children.iter_mut().zip(weights) {
-                    c.weight = w;
-                }
-            }
-            (
-                NodeKind::Grid {
-                    row_weights,
-                    col_weights,
-                    children,
-                    ..
-                },
-                SavedNodeWeights::Grid {
-                    children: saved_ids,
-                    rows,
-                    cols,
-                },
-            ) if children == saved_ids => {
-                row_weights.clone_from(rows);
-                col_weights.clone_from(cols);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn find_layout_grid_shape(layout: &SurfaceLayout, node: NodeId) -> Option<ResolvedGridShape> {
     layout
         .main
@@ -341,8 +216,15 @@ fn find_layout_grid_shape(layout: &SurfaceLayout, node: NodeId) -> Option<Resolv
         })
 }
 
-fn solved_grid_extents(layout: &SurfaceLayout, grid: NodeId, axis: Axis, count: usize) -> Vec<f64> {
-    let mut extents = vec![0.0; count];
+fn solved_grid_extents(
+    layout: &SurfaceLayout,
+    grid: NodeId,
+    axis: Axis,
+    count: usize,
+    extents: &mut Vec<f64>,
+) {
+    extents.clear();
+    extents.resize(count, 0.);
     let reversed = axis == Axis::Horizontal && layout.direction == LayoutDirection::Rtl;
     for divider in layout.all_splitters() {
         if let SplitterId::GridTrack {
@@ -357,140 +239,186 @@ fn solved_grid_extents(layout: &SurfaceLayout, grid: NodeId, axis: Axis, count: 
             extents[index + usize::from(!reversed)] = divider.after_bounds.axis_extent(axis);
         }
     }
-    extents
 }
-
-/// Computes the feasible `[min_delta, max_delta]` logical displacement interval for `splitter` on `layout`.
-#[allow(clippy::too_many_arguments)]
-fn compute_splitter_feasible_delta_range(
-    tree: &WorkspaceTree,
-    policy: &DockPolicy,
-    config: &LayoutConfig,
-    layout: &SurfaceLayout,
-    splitter: SplitterId,
-    metrics: &dyn LayoutMetrics,
-    shapes: &BTreeMap<NodeId, ResolvedGridShape>,
-) -> Result<(f64, f64), DockError> {
-    let solved = layout
-        .all_splitters()
-        .find(|s| s.id == splitter)
-        .ok_or(DockError::UnknownSplitter(splitter))?;
-    let chrome = RootChrome::new(
-        tree.persistent_surface(layout.surface)?,
-        &tree.roots[&solved.root],
-    );
-    if !solved.operable {
-        return Ok((0.0, 0.0));
+#[derive(Default)]
+pub(crate) struct ResizeScratch {
+    buffers: crate::SolveBuffers,
+    pub(crate) preview: BTreeMap<NodeId, SavedNodeWeights>,
+    tracks: ResizeTracks,
+}
+// Cloned sessions retain their origin and live model but need no previous scratch.
+impl Clone for ResizeScratch {
+    fn clone(&self) -> Self {
+        Self::default()
     }
-    match splitter {
-        SplitterId::Split { node, index } => {
-            let Some(container_rect) = layout.node_bounds(node) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            let (axis, child_nodes) = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Split { axis, children }) => {
-                    (*axis, children.iter().map(|c| c.node).collect::<Vec<_>>())
+}
+impl std::fmt::Debug for ResizeScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResizeScratch")
+    }
+}
+impl ResizeScratch {
+    pub(crate) fn save_preview(&mut self, tree: &WorkspaceTree, id: NodeId) {
+        record_node_weights_if_absent(&mut self.preview, tree, id);
+        match (
+            self.preview.get_mut(&id),
+            tree.nodes.get(&id).map(|n| &n.kind),
+        ) {
+            (
+                Some(SavedNodeWeights::Split { weights, .. }),
+                Some(NodeKind::Split { children, .. }),
+            ) => {
+                weights.clear();
+                weights.extend(children.iter().map(|c| c.weight));
+            }
+            (
+                Some(SavedNodeWeights::Grid { rows, cols, .. }),
+                Some(NodeKind::Grid {
+                    row_weights,
+                    col_weights,
+                    ..
+                }),
+            ) => {
+                rows.clone_from(row_weights);
+                cols.clone_from(col_weights);
+            }
+            _ => {}
+        }
+    }
+}
+#[derive(Default)]
+struct ResizeTracks {
+    children: Vec<NodeId>,
+    indices: Vec<usize>,
+    extents: Vec<f64>,
+    old: Vec<f64>,
+    mins: Vec<f64>,
+    maxs: Vec<Option<f64>>,
+    seen: Vec<bool>,
+    frontier: Frontier,
+}
+#[derive(Default)]
+struct Frontier {
+    visible: Vec<usize>,
+    extents: Vec<f64>,
+}
+impl ResizeTracks {
+    fn load(
+        &mut self,
+        tree: &WorkspaceTree,
+        layout: &SurfaceLayout,
+        splitter: SplitterId,
+    ) -> Result<(Axis, usize), DockError> {
+        self.children.clear();
+        self.indices.clear();
+        self.extents.clear();
+        self.mins.clear();
+        self.maxs.clear();
+        let unknown = DockError::UnknownSplitter(splitter);
+        match splitter {
+            SplitterId::Split { node, index } => {
+                let Some(NodeKind::Split { axis, children }) =
+                    tree.nodes.get(&node).map(|n| &n.kind)
+                else {
+                    return Err(unknown);
+                };
+                for (i, child) in children.iter().enumerate() {
+                    self.children.push(child.node);
+                    if !tree.is_node_visible(child.node) {
+                        continue;
+                    }
+                    self.indices.push(i);
+                    let b = layout.measured(child.node).ok_or_else(|| unknown.clone())?;
+                    self.extents.push(
+                        layout
+                            .node_bounds(child.node)
+                            .ok_or_else(|| unknown.clone())?
+                            .axis_extent(*axis),
+                    );
+                    self.mins.push(b.axis_min(*axis));
+                    self.maxs.push(b.axis_max(*axis));
                 }
-                _ => return Err(DockError::UnknownSplitter(splitter)),
-            };
-            let visible_indices: Vec<usize> = child_nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, cid)| tree.is_node_visible(**cid))
-                .map(|(i, _)| i)
-                .collect();
-            let Some(vis_pos) = visible_indices.iter().position(|&orig| orig == index) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            if vis_pos + 1 >= visible_indices.len() {
-                return Err(DockError::UnknownSplitter(splitter));
+                let position = self
+                    .indices
+                    .iter()
+                    .position(|&i| i == index)
+                    .filter(|&i| i + 1 < self.indices.len())
+                    .ok_or(unknown)?;
+                Ok((*axis, position))
             }
-            let n = visible_indices.len();
-            let mut extents = Vec::with_capacity(n);
-            let mut mins = Vec::with_capacity(n);
-            let mut maxs = Vec::with_capacity(n);
-            for &orig_i in &visible_indices {
-                let cid = child_nodes[orig_i];
-                let rect = layout.node_bounds(cid).unwrap_or(container_rect);
-                let b = measure_node_bounds(
-                    tree,
-                    policy,
-                    config,
-                    chrome,
-                    cid,
-                    metrics,
-                    shapes,
-                    container_rect,
-                );
-                extents.push(rect.axis_extent(axis));
-                mins.push(b.axis_min(axis));
-                maxs.push(b.axis_max(axis));
+            SplitterId::GridTrack { node, axis, index } => {
+                let shape = find_layout_grid_shape(layout, node).ok_or_else(|| unknown.clone())?;
+                let count = match axis {
+                    Axis::Horizontal => shape.columns,
+                    Axis::Vertical => shape.rows,
+                };
+                if index >= count.saturating_sub(1) {
+                    return Err(unknown);
+                }
+                let Some(NodeKind::Grid { children, .. }) = tree.nodes.get(&node).map(|n| &n.kind)
+                else {
+                    return Err(unknown);
+                };
+                self.children.extend_from_slice(children);
+                self.mins.resize(count, 0.);
+                self.maxs.resize(count, None);
+                self.seen.clear();
+                self.seen.resize(count, false);
+                for (i, &id) in children
+                    .iter()
+                    .take(shape.rows.saturating_mul(shape.columns))
+                    .enumerate()
+                {
+                    if !tree.is_node_visible(id) {
+                        continue;
+                    }
+                    let b = layout.measured(id).ok_or_else(|| unknown.clone())?;
+                    let t = match axis {
+                        Axis::Horizontal => i % shape.columns,
+                        Axis::Vertical => i / shape.columns,
+                    };
+                    self.mins[t] = self.mins[t].max(b.axis_min(axis));
+                    let max = b.axis_max(axis);
+                    self.maxs[t] = if self.seen[t] {
+                        self.maxs[t].zip(max).map(|(a, b)| a.max(b))
+                    } else {
+                        max
+                    }
+                    .map(|v| v.max(self.mins[t]));
+                    self.seen[t] = true;
+                }
+                solved_grid_extents(layout, node, axis, count, &mut self.extents);
+                Ok((axis, index))
             }
-            Ok(track_feasible_delta_range(
-                &extents,
-                &mins,
-                &maxs,
-                vis_pos,
-                config.resize_propagation,
-            ))
-        }
-        SplitterId::GridTrack { node, axis, index } => {
-            let Some(container_rect) = layout.node_bounds(node) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            let resolved =
-                find_layout_grid_shape(layout, node).ok_or(DockError::UnknownSplitter(splitter))?;
-            let track_count = match axis {
-                Axis::Horizontal => resolved.columns,
-                Axis::Vertical => resolved.rows,
-            };
-            if index + 1 >= track_count {
-                return Err(DockError::UnknownSplitter(splitter));
-            }
-            let Some(NodeKind::Grid { children, .. }) =
-                tree.nodes.get(&node).map(|node| &node.kind)
-            else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            let (col_mins, col_maxs, row_mins, row_maxs) = compute_grid_track_bounds(
-                tree,
-                policy,
-                config,
-                chrome,
-                children,
-                resolved,
-                metrics,
-                shapes,
-                container_rect,
-            );
-            let (mins, maxs) = match axis {
-                Axis::Horizontal => (col_mins, col_maxs),
-                Axis::Vertical => (row_mins, row_maxs),
-            };
-            let extents = solved_grid_extents(layout, node, axis, track_count);
-            Ok(track_feasible_delta_range(
-                &extents,
-                &mins,
-                &maxs,
-                index,
-                config.resize_propagation,
-            ))
         }
     }
-}
-
-fn track_feasible_delta_range(
-    extents: &[f64],
-    mins: &[f64],
-    maxs: &[Option<f64>],
-    index: usize,
-    propagation: ResizePropagation,
-) -> (f64, f64) {
-    let mut pos_ext = extents.to_vec();
-    let max_pos = redistribute_tracks(&mut pos_ext, mins, maxs, index, 1e12, propagation);
-    let mut neg_ext = extents.to_vec();
-    let max_neg = redistribute_tracks(&mut neg_ext, mins, maxs, index, -1e12, propagation);
-    (max_neg.min(0.0), max_pos.max(0.0))
+    fn feasible(
+        &mut self,
+        tree: &WorkspaceTree,
+        layout: &SurfaceLayout,
+        arm: SplitterId,
+        propagation: ResizePropagation,
+    ) -> Result<(f64, f64), DockError> {
+        let (_, index) = self.load(tree, layout, arm)?;
+        self.old.clone_from(&self.extents);
+        let pos = redistribute_tracks(
+            &mut self.extents,
+            &self.mins,
+            &self.maxs,
+            index,
+            1e12,
+            propagation,
+        );
+        let neg = redistribute_tracks(
+            &mut self.old,
+            &self.mins,
+            &self.maxs,
+            index,
+            -1e12,
+            propagation,
+        );
+        Ok((neg.min(0.), pos.max(0.)))
+    }
 }
 
 /// Applies an atomic multi-arm junction displacement `(dx, dy)` by intersecting feasible delta ranges
@@ -509,11 +437,12 @@ pub(crate) fn apply_junction_delta(
     metrics: &dyn LayoutMetrics,
     frozen: &FrozenLayout,
     snapshot: &mut BTreeMap<NodeId, SavedNodeWeights>,
+    scratch: &mut ResizeScratch,
 ) -> Result<bool, DockError> {
     if !policy.allow_resizing {
         return Err(DockError::PolicyRejected("resizing is disabled"));
     }
-    let layout = solve_surface(
+    let (layout, _) = scratch.buffers.solve_gesture(
         tree,
         policy,
         config,
@@ -523,82 +452,49 @@ pub(crate) fn apply_junction_delta(
         metrics,
         frozen,
     )?;
-    let shapes = layout.grid_shapes(&frozen.grids);
-
-    let mut h_arms = Vec::new();
-    let mut v_arms = Vec::new();
+    let tracks = &mut scratch.tracks;
+    let mut ranges = [(f64::NEG_INFINITY, f64::INFINITY); 2];
     for &arm in &junction.arms {
-        if let Some(solved) = layout.all_splitters().find(|s| s.id == arm) {
-            if !solved.operable {
-                return Ok(false);
-            }
-            match solved.axis {
-                Axis::Horizontal => h_arms.push(arm),
-                Axis::Vertical => v_arms.push(arm),
-            }
+        let solved = layout
+            .all_splitters()
+            .find(|s| s.id == arm)
+            .ok_or(DockError::UnknownSplitter(arm))?;
+        if !solved.operable {
+            return Ok(false);
         }
+        let (lo, hi) = tracks.feasible(tree, layout, arm, config.resize_propagation)?;
+        let range = &mut ranges[usize::from(solved.axis == Axis::Vertical)];
+        range.0 = range.0.max(lo);
+        range.1 = range.1.min(hi);
     }
-
-    // Intersect feasible [min, max] delta intervals across all arms sharing each axis.
-    let mut h_lo = f64::NEG_INFINITY;
-    let mut h_hi = f64::INFINITY;
-    for &arm in &h_arms {
-        let (lo, hi) = compute_splitter_feasible_delta_range(
-            tree, policy, config, &layout, arm, metrics, &shapes,
-        )?;
-        h_lo = h_lo.max(lo);
-        h_hi = h_hi.min(hi);
-    }
-    let horiz_delta = if !h_arms.is_empty() && h_lo <= h_hi && dx.is_finite() {
-        dx.clamp(h_lo, h_hi)
-    } else {
-        0.0
-    };
-
-    let mut v_lo = f64::NEG_INFINITY;
-    let mut v_hi = f64::INFINITY;
-    for &arm in &v_arms {
-        let (lo, hi) = compute_splitter_feasible_delta_range(
-            tree, policy, config, &layout, arm, metrics, &shapes,
-        )?;
-        v_lo = v_lo.max(lo);
-        v_hi = v_hi.min(hi);
-    }
-    let vert_delta = if !v_arms.is_empty() && v_lo <= v_hi && dy.is_finite() {
-        dy.clamp(v_lo, v_hi)
-    } else {
-        0.0
-    };
-
     let mut any = false;
-    if horiz_delta.abs() >= 1e-6 {
-        for &arm in &h_arms {
-            any |= apply_splitter_delta_on_layout(
-                tree,
-                policy,
-                config,
-                &layout,
-                &shapes,
-                arm,
-                horiz_delta,
-                metrics,
-                Some(snapshot),
-            )?;
+    for (i, (axis, delta)) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)]
+        .into_iter()
+        .enumerate()
+    {
+        let (lo, hi) = ranges[i];
+        if !delta.is_finite() || lo > hi {
+            continue;
         }
-    }
-    if vert_delta.abs() >= 1e-6 {
-        for &arm in &v_arms {
-            any |= apply_splitter_delta_on_layout(
-                tree,
-                policy,
-                config,
-                &layout,
-                &shapes,
-                arm,
-                vert_delta,
-                metrics,
-                Some(snapshot),
-            )?;
+        let delta = delta.clamp(lo, hi);
+        if delta.abs() < 1e-6 {
+            continue;
+        }
+        for &arm in &junction.arms {
+            if layout
+                .all_splitters()
+                .any(|s| s.id == arm && s.axis == axis)
+            {
+                any |= apply_splitter_delta_on_layout(
+                    tree,
+                    config,
+                    layout,
+                    arm,
+                    delta,
+                    Some(snapshot),
+                    tracks,
+                )?;
+            }
         }
     }
     Ok(any)
@@ -619,6 +515,7 @@ pub(crate) fn apply_splitter_delta(
     metrics: &dyn LayoutMetrics,
     frozen: &FrozenLayout,
     snapshot: Option<&mut BTreeMap<NodeId, SavedNodeWeights>>,
+    scratch: &mut ResizeScratch,
 ) -> Result<bool, DockError> {
     if !policy.allow_resizing {
         return Err(DockError::PolicyRejected("resizing is disabled"));
@@ -627,7 +524,7 @@ pub(crate) fn apply_splitter_delta(
         return Ok(false);
     }
 
-    let layout = solve_surface(
+    let (layout, _) = scratch.buffers.solve_gesture(
         tree,
         policy,
         config,
@@ -637,94 +534,52 @@ pub(crate) fn apply_splitter_delta(
         metrics,
         frozen,
     )?;
-    let shapes = layout.grid_shapes(&frozen.grids);
-    apply_splitter_delta_on_layout(
-        tree, policy, config, &layout, &shapes, splitter, delta_px, metrics, snapshot,
-    )
+    let tracks = &mut scratch.tracks;
+    apply_splitter_delta_on_layout(tree, config, layout, splitter, delta_px, snapshot, tracks)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_splitter_delta_on_layout(
     tree: &mut WorkspaceTree,
-    policy: &DockPolicy,
     config: &LayoutConfig,
     layout: &SurfaceLayout,
-    shapes: &BTreeMap<NodeId, ResolvedGridShape>,
     splitter: SplitterId,
     delta_px: f64,
-    metrics: &dyn LayoutMetrics,
     mut snapshot: Option<&mut BTreeMap<NodeId, SavedNodeWeights>>,
+    tracks: &mut ResizeTracks,
 ) -> Result<bool, DockError> {
     let solved = layout
         .all_splitters()
         .find(|s| s.id == splitter)
         .ok_or(DockError::UnknownSplitter(splitter))?;
-    let chrome = RootChrome::new(
-        tree.persistent_surface(layout.surface)?,
-        &tree.roots[&solved.root],
-    );
     if !solved.operable {
         return Ok(false);
     }
-
+    let (axis, vis_pos) = tracks.load(tree, layout, splitter)?;
+    let ResizeTracks {
+        children: child_nodes,
+        indices: visible_indices,
+        extents,
+        mins,
+        maxs,
+        old: old_extents,
+        frontier,
+        ..
+    } = tracks;
+    old_extents.clone_from(extents);
+    let applied = redistribute_tracks(
+        extents,
+        mins,
+        maxs,
+        vis_pos,
+        delta_px,
+        config.resize_propagation,
+    );
+    if applied.abs() < 1e-6 {
+        return Ok(false);
+    }
     match splitter {
-        SplitterId::Split { node, index } => {
-            let Some(container_rect) = layout.node_bounds(node) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            let (axis, child_nodes) = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Split { axis, children }) => {
-                    (*axis, children.iter().map(|c| c.node).collect::<Vec<_>>())
-                }
-                _ => return Err(DockError::UnknownSplitter(splitter)),
-            };
-            let visible_indices: Vec<usize> = child_nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, cid)| tree.is_node_visible(**cid))
-                .map(|(i, _)| i)
-                .collect();
-            let Some(vis_pos) = visible_indices.iter().position(|&orig| orig == index) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            if vis_pos + 1 >= visible_indices.len() {
-                return Err(DockError::UnknownSplitter(splitter));
-            }
-            let n = visible_indices.len();
-            let mut extents = Vec::with_capacity(n);
-            let mut mins = Vec::with_capacity(n);
-            let mut maxs = Vec::with_capacity(n);
-            for &orig_i in &visible_indices {
-                let cid = child_nodes[orig_i];
-                let rect = layout.node_bounds(cid).unwrap_or(container_rect);
-                let b = measure_node_bounds(
-                    tree,
-                    policy,
-                    config,
-                    chrome,
-                    cid,
-                    metrics,
-                    shapes,
-                    container_rect,
-                );
-                extents.push(rect.axis_extent(axis));
-                mins.push(b.axis_min(axis));
-                maxs.push(b.axis_max(axis));
-            }
-
-            let old_extents = extents.clone();
-            let applied = redistribute_tracks(
-                &mut extents,
-                &mins,
-                &maxs,
-                vis_pos,
-                delta_px,
-                config.resize_propagation,
-            );
-            if applied.abs() < 1e-6 {
-                return Ok(false);
-            }
-
+        SplitterId::Split { node, .. } => {
             // Preserve pixel sizes of distant touching-frontier descendants when an ancestor split resizes.
             for (vi, &orig_i) in visible_indices.iter().enumerate() {
                 let child_delta = extents[vi] - old_extents[vi];
@@ -740,6 +595,7 @@ fn apply_splitter_delta_on_layout(
                         layout,
                         config,
                         snapshot.as_deref_mut(),
+                        frontier,
                     );
                 }
             }
@@ -767,54 +623,10 @@ fn apply_splitter_delta_on_layout(
             }
             Ok(true)
         }
-        SplitterId::GridTrack { node, axis, index } => {
-            let Some(container_rect) = layout.node_bounds(node) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
+        SplitterId::GridTrack { node, index, .. } => {
             let resolved =
                 find_layout_grid_shape(layout, node).ok_or(DockError::UnknownSplitter(splitter))?;
-
-            let track_count = match axis {
-                Axis::Horizontal => resolved.columns,
-                Axis::Vertical => resolved.rows,
-            };
-            if index + 1 >= track_count {
-                return Err(DockError::UnknownSplitter(splitter));
-            }
-            let children = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Grid { children, .. }) => children.clone(),
-                _ => return Err(DockError::UnknownSplitter(splitter)),
-            };
-
-            let (col_mins, col_maxs, row_mins, row_maxs) = compute_grid_track_bounds(
-                tree,
-                policy,
-                config,
-                chrome,
-                &children,
-                resolved,
-                metrics,
-                shapes,
-                container_rect,
-            );
-            let (mins, maxs) = match axis {
-                Axis::Horizontal => (col_mins, col_maxs),
-                Axis::Vertical => (row_mins, row_maxs),
-            };
-            let mut extents = solved_grid_extents(layout, node, axis, track_count);
-            let old_extents = extents.clone();
-            let applied = redistribute_tracks(
-                &mut extents,
-                &mins,
-                &maxs,
-                index,
-                delta_px,
-                config.resize_propagation,
-            );
-            if applied.abs() < 1e-6 {
-                return Ok(false);
-            }
-
+            let children = child_nodes;
             // Preserve touching-frontier descendants inside resized grid tracks.
             for (ci, cid) in children.iter().enumerate() {
                 if !tree.is_node_visible(*cid) {
@@ -841,6 +653,7 @@ fn apply_splitter_delta_on_layout(
                         layout,
                         config,
                         snapshot.as_deref_mut(),
+                        frontier,
                     );
                 }
             }
@@ -856,11 +669,12 @@ fn apply_splitter_delta_on_layout(
                     ..
                 }) = tree.nodes.get_mut(&node).map(|n| &mut n.kind)
                 {
-                    let norm: Vec<f64> = extents.iter().map(|e| (e / sum).max(1e-6)).collect();
-                    match axis {
-                        Axis::Horizontal => *col_weights = norm,
-                        Axis::Vertical => *row_weights = norm,
-                    }
+                    let target = match axis {
+                        Axis::Horizontal => col_weights,
+                        Axis::Vertical => row_weights,
+                    };
+                    target.clear();
+                    target.extend(extents.iter().map(|e| (e / sum).max(1e-6)));
                 }
             }
             Ok(true)
@@ -979,717 +793,14 @@ fn redistribute_tracks(
     }
 }
 
-/// Touching-frontier adjustment: when a subtree changes size along `axis` from `old_extent` to `new_extent`,
-/// absorb the delta in the touching edge child/track (`last` if `from_end`, else `first`) while preserving
-/// far-side siblings' pixel extents. Recurses across same-axis `Split`, orthogonal `Split`, `Grid`, and active `TabKey::Layout`.
-#[allow(clippy::too_many_arguments)]
-fn adjust_touching_descendant(
-    tree: &mut WorkspaceTree,
-    node_id: NodeId,
-    axis: Axis,
-    old_extent: f64,
-    new_extent: f64,
-    from_end: bool,
-    layout: &SurfaceLayout,
-    config: &LayoutConfig,
-    mut snapshot: Option<&mut BTreeMap<NodeId, SavedNodeWeights>>,
-) {
-    if old_extent <= 1e-6 || new_extent <= 1e-6 || (new_extent - old_extent).abs() <= 1e-6 {
-        return;
-    }
-    let Some(kind) = tree.nodes.get(&node_id).map(|n| n.kind.clone()) else {
-        return;
-    };
-    match kind {
-        NodeKind::Pane { .. } => {}
-        NodeKind::Tabs {
-            children, selected, ..
-        } => {
-            let active = children
-                .get(selected)
-                .filter(|e| tree.is_tab_key_visible(e.key))
-                .or_else(|| children.iter().find(|e| tree.is_tab_key_visible(e.key)));
-            if let Some(entry) = active
-                && let TabKey::Layout(sub) = entry.key
-            {
-                let sub_old = layout
-                    .node_bounds(sub)
-                    .map_or(old_extent, |r| r.axis_extent(axis));
-                let delta = new_extent - old_extent;
-                let sub_new = (sub_old + delta).max(1.0);
-                adjust_touching_descendant(
-                    tree, sub, axis, sub_old, sub_new, from_end, layout, config, snapshot,
-                );
-            }
-        }
-        NodeKind::Split {
-            axis: sub_axis,
-            children,
-        } if sub_axis == axis => {
-            let visible_indices: Vec<usize> = children
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| tree.is_node_visible(c.node))
-                .map(|(i, _)| i)
-                .collect();
-            if visible_indices.len() < 2 {
-                if let Some(&only) = visible_indices.first() {
-                    adjust_touching_descendant(
-                        tree,
-                        children[only].node,
-                        axis,
-                        old_extent,
-                        new_extent,
-                        from_end,
-                        layout,
-                        config,
-                        snapshot,
-                    );
-                }
-                return;
-            }
-            let sep = config.nominal_separator();
-            let total_sep = sep * ((visible_indices.len() - 1) as f64);
-            let old_avail = (old_extent - total_sep).max(1.0);
-            let mut vis_extents: Vec<f64> = visible_indices
-                .iter()
-                .map(|&orig_i| {
-                    layout
-                        .node_bounds(children[orig_i].node)
-                        .map_or(old_avail * children[orig_i].weight, |r| r.axis_extent(axis))
-                })
-                .collect();
-            let edge_vi = if from_end {
-                visible_indices.len() - 1
-            } else {
-                0
-            };
-            let delta = new_extent - old_extent;
-            if vis_extents[edge_vi] + delta > 1.0 {
-                let prev = vis_extents[edge_vi];
-                vis_extents[edge_vi] += delta;
-                let sum: f64 = vis_extents.iter().sum();
-                if sum > 1e-6 {
-                    if let Some(snap) = snapshot.as_deref_mut() {
-                        record_node_weights_if_absent(snap, tree, node_id);
-                    }
-                    if let Some(NodeKind::Split {
-                        children: mut_children,
-                        ..
-                    }) = tree.nodes.get_mut(&node_id).map(|n| &mut n.kind)
-                    {
-                        let vis_weight_sum: f64 = visible_indices
-                            .iter()
-                            .map(|&orig_i| mut_children[orig_i].weight)
-                            .sum();
-                        for (vi, &orig_i) in visible_indices.iter().enumerate() {
-                            mut_children[orig_i].weight = (vis_weight_sum
-                                * (vis_extents[vi] / sum).max(1e-6))
-                            .max(f64::MIN_POSITIVE);
-                        }
-                        normalize_split_weights(mut_children);
-                    }
-                }
-                let edge_child = children[visible_indices[edge_vi]].node;
-                adjust_touching_descendant(
-                    tree,
-                    edge_child,
-                    axis,
-                    prev,
-                    vis_extents[edge_vi],
-                    from_end,
-                    layout,
-                    config,
-                    snapshot,
-                );
-            }
-        }
-        NodeKind::Split { children, .. } => {
-            // Orthogonal split: every visible child spans the full extent along `axis`.
-            for c in children {
-                if tree.is_node_visible(c.node) {
-                    adjust_touching_descendant(
-                        tree,
-                        c.node,
-                        axis,
-                        old_extent,
-                        new_extent,
-                        from_end,
-                        layout,
-                        config,
-                        snapshot.as_deref_mut(),
-                    );
-                }
-            }
-        }
-        NodeKind::Grid { children, .. } => {
-            let Some(resolved) = find_layout_grid_shape(layout, node_id) else {
-                return;
-            };
-            let track_count = match axis {
-                Axis::Horizontal => resolved.columns,
-                Axis::Vertical => resolved.rows,
-            };
-            if track_count < 2 {
-                for cid in children {
-                    if tree.is_node_visible(cid) {
-                        adjust_touching_descendant(
-                            tree,
-                            cid,
-                            axis,
-                            old_extent,
-                            new_extent,
-                            from_end,
-                            layout,
-                            config,
-                            snapshot.as_deref_mut(),
-                        );
-                    }
-                }
-                return;
-            }
-            let mut track_extents = solved_grid_extents(layout, node_id, axis, track_count);
-            let edge_t = if from_end { track_count - 1 } else { 0 };
-            let delta = new_extent - old_extent;
-            if track_extents[edge_t] + delta > 1.0 {
-                let prev = track_extents[edge_t];
-                track_extents[edge_t] += delta;
-                let sum: f64 = track_extents.iter().sum();
-                if sum > 1e-6 {
-                    if let Some(snap) = snapshot.as_deref_mut() {
-                        record_node_weights_if_absent(snap, tree, node_id);
-                    }
-                    if let Some(NodeKind::Grid {
-                        row_weights: rw,
-                        col_weights: cw,
-                        ..
-                    }) = tree.nodes.get_mut(&node_id).map(|n| &mut n.kind)
-                    {
-                        let norm: Vec<f64> =
-                            track_extents.iter().map(|e| (e / sum).max(1e-6)).collect();
-                        match axis {
-                            Axis::Horizontal => *cw = norm,
-                            Axis::Vertical => *rw = norm,
-                        }
-                    }
-                }
-                // Recurse into visible cells lying on the touching edge track.
-                for (ci, cid) in children.iter().enumerate() {
-                    if !tree.is_node_visible(*cid) {
-                        continue;
-                    }
-                    let r = ci / resolved.columns;
-                    let c = ci % resolved.columns;
-                    if r >= resolved.rows {
-                        break;
-                    }
-                    let t = match axis {
-                        Axis::Horizontal => c,
-                        Axis::Vertical => r,
-                    };
-                    if t == edge_t {
-                        adjust_touching_descendant(
-                            tree,
-                            *cid,
-                            axis,
-                            prev,
-                            track_extents[edge_t],
-                            from_end,
-                            layout,
-                            config,
-                            snapshot.as_deref_mut(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Applies a discrete semantic adjustment (`Delta`, `Minimum`, `Maximum`, `Equalize`, `Preferred`) to `splitter`.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn apply_splitter_adjustment(
-    tree: &mut WorkspaceTree,
-    policy: &DockPolicy,
-    config: &LayoutConfig,
-    surface_id: SurfaceId,
-    splitter: SplitterId,
-    adjustment: SplitterAdjustment,
-    surface_bounds: LogicalRect,
-    direction: LayoutDirection,
-    metrics: &dyn LayoutMetrics,
-) -> Result<bool, DockError> {
-    if !policy.allow_resizing {
-        return Err(DockError::PolicyRejected("resizing is disabled"));
-    }
-    let empty_frozen = FrozenLayout::default();
-    let layout = solve_surface(
-        tree,
-        policy,
-        config,
-        surface_id,
-        surface_bounds,
-        direction,
-        metrics,
-        &empty_frozen,
-    )?;
-    let solved = layout
-        .all_splitters()
-        .find(|s| s.id == splitter)
-        .ok_or(DockError::UnknownSplitter(splitter))?;
-    let chrome = RootChrome::new(
-        tree.persistent_surface(layout.surface)?,
-        &tree.roots[&solved.root],
-    );
-    if !solved.operable {
-        return Ok(false);
-    }
-    let shapes = layout.grid_shapes(&empty_frozen.grids);
-
-    let mut snapshot = BTreeMap::new();
-    let node = match splitter {
-        SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
-    };
-    record_node_weights_if_absent(&mut snapshot, tree, node);
-    let delta = match (adjustment, splitter) {
-        (SplitterAdjustment::Delta(delta), _) => Some(delta),
-        (SplitterAdjustment::Minimum, _) => Some(-1e9),
-        (SplitterAdjustment::Maximum, _) => Some(1e9),
-        (SplitterAdjustment::Preferred, SplitterId::Split { index, .. }) => {
-            let container = layout
-                .node_bounds(node)
-                .ok_or(DockError::UnknownSplitter(splitter))?;
-            let (axis, child_nodes) = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Split { axis, children }) => {
-                    (*axis, children.iter().map(|c| c.node).collect::<Vec<_>>())
-                }
-                _ => return Err(DockError::UnknownSplitter(splitter)),
-            };
-            let visible_indices: Vec<usize> = child_nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, cid)| tree.is_node_visible(**cid))
-                .map(|(i, _)| i)
-                .collect();
-            let Some(vis_pos) = visible_indices.iter().position(|&orig| orig == index) else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            if vis_pos + 1 >= visible_indices.len() {
-                return Err(DockError::UnknownSplitter(splitter));
-            }
-            let left_node = child_nodes[visible_indices[vis_pos]];
-            let right_node = child_nodes[visible_indices[vis_pos + 1]];
-
-            let lb = measure_node_bounds(
-                tree, policy, config, chrome, left_node, metrics, &shapes, container,
-            );
-            let rb = measure_node_bounds(
-                tree, policy, config, chrome, right_node, metrics, &shapes, container,
-            );
-            let cur_l = layout
-                .node_bounds(left_node)
-                .map_or(0.0, |r| r.axis_extent(axis));
-            let cur_r = layout
-                .node_bounds(right_node)
-                .map_or(0.0, |r| r.axis_extent(axis));
-            let pair = cur_l + cur_r;
-            if pair <= 1e-6 {
-                return Ok(false);
-            }
-            let lo = lb
-                .axis_min(axis)
-                .max(rb.axis_max(axis).map_or(0.0, |rmax| (pair - rmax).max(0.0)));
-            let hi = (pair - rb.axis_min(axis))
-                .min(lb.axis_max(axis).unwrap_or(pair))
-                .max(0.0);
-            if lo > hi + 1e-6 {
-                return Ok(false);
-            }
-            let lo = lo.min(hi);
-            let desired_l = match (lb.axis_pref(axis), rb.axis_pref(axis)) {
-                (Some(pl), Some(pr)) if pl + pr > 1e-6 => (pair * (pl / (pl + pr))).clamp(lo, hi),
-                (Some(pl), None) => pl.clamp(lo, hi),
-                (None, Some(pr)) => (pair - pr).clamp(lo, hi),
-                _ => (pair * 0.5).clamp(lo, hi),
-            };
-            Some(desired_l - cur_l)
-        }
-        (SplitterAdjustment::Equalize { all }, _) => {
-            equalize_weights(tree, &layout, splitter, all)?;
-            None
-        }
-        (SplitterAdjustment::Preferred, SplitterId::GridTrack { .. }) => {
-            equalize_weights(tree, &layout, splitter, false)?;
-            None
-        }
-    };
-    if let Some(delta) = delta.filter(|d| d.is_finite() && d.abs() >= 1e-6) {
-        // Descendants on the moving frontier record their own weights before mutation.
-        apply_splitter_delta_on_layout(
-            tree,
-            policy,
-            config,
-            &layout,
-            &shapes,
-            splitter,
-            delta,
-            metrics,
-            Some(&mut snapshot),
-        )?;
-    }
-    Ok(weights_changed_from_snapshot(tree, &snapshot))
-}
-
-// Equality here is about stored values. Legal weights can be smaller than any fixed tolerance.
-#[allow(clippy::float_cmp)]
-fn equalize_weights(
-    tree: &mut WorkspaceTree,
-    layout: &SurfaceLayout,
-    splitter: SplitterId,
-    all: bool,
-) -> Result<(), DockError> {
-    match splitter {
-        SplitterId::Split { node, index } => {
-            let Some(NodeKind::Split { children, .. }) = tree.nodes.get(&node).map(|n| &n.kind)
-            else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            let visible: Vec<_> = children
-                .iter()
-                .enumerate()
-                .filter_map(|(i, child)| tree.is_node_visible(child.node).then_some(i))
-                .collect();
-            let pos = visible
-                .iter()
-                .position(|&i| i == index)
-                .ok_or(DockError::UnknownSplitter(splitter))?;
-            let pair = visible
-                .get(pos..pos + 2)
-                .ok_or(DockError::UnknownSplitter(splitter))?;
-            let indices = if all { visible.as_slice() } else { pair };
-            if indices
-                .iter()
-                .all(|&i| children[i].weight == children[index].weight)
-            {
-                return Ok(());
-            }
-            let equal = if all {
-                indices.iter().map(|&i| children[i].weight).sum::<f64>() / indices.len() as f64
-            } else {
-                f64::midpoint(children[index].weight, children[pair[1]].weight)
-            };
-            if let Some(NodeKind::Split { children, .. }) =
-                tree.nodes.get_mut(&node).map(|n| &mut n.kind)
-            {
-                for &i in indices {
-                    children[i].weight = equal;
-                }
-                normalize_split_weights(children);
-            }
-        }
-        SplitterId::GridTrack { node, axis, index } => {
-            let shape =
-                find_layout_grid_shape(layout, node).ok_or(DockError::UnknownSplitter(splitter))?;
-            let count = match axis {
-                Axis::Horizontal => shape.columns,
-                Axis::Vertical => shape.rows,
-            };
-            if index + 1 >= count {
-                return Err(DockError::UnknownSplitter(splitter));
-            }
-            let Some(NodeKind::Grid {
-                row_weights,
-                col_weights,
-                ..
-            }) = tree.nodes.get_mut(&node).map(|n| &mut n.kind)
-            else {
-                return Err(DockError::UnknownSplitter(splitter));
-            };
-            let target = match axis {
-                Axis::Horizontal => col_weights,
-                Axis::Vertical => row_weights,
-            };
-            if all || target.len() != count {
-                let next = vec![1.0 / count as f64; count];
-                if *target != next {
-                    *target = next;
-                }
-            } else if target[index] != target[index + 1] {
-                let avg = f64::midpoint(target[index], target[index + 1]);
-                target[index..=index + 1].fill(avg);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Extracts the logical `(before, after)` extents for `splitter` regardless of RTL mirroring.
-fn logical_pair_extents(
-    tree: &WorkspaceTree,
-    layout: &SurfaceLayout,
-    splitter: SplitterId,
-) -> Option<(f64, f64)> {
-    match splitter {
-        SplitterId::Split { node, index } => {
-            let (axis, child_nodes) = match tree.nodes.get(&node).map(|n| &n.kind) {
-                Some(NodeKind::Split { axis, children }) => {
-                    (*axis, children.iter().map(|c| c.node).collect::<Vec<_>>())
-                }
-                _ => return None,
-            };
-            let visible_indices: Vec<usize> = child_nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, cid)| tree.is_node_visible(**cid))
-                .map(|(i, _)| i)
-                .collect();
-            let vis_pos = visible_indices.iter().position(|&orig| orig == index)?;
-            if vis_pos + 1 >= visible_indices.len() {
-                return None;
-            }
-            let before = layout
-                .node_bounds(child_nodes[visible_indices[vis_pos]])?
-                .axis_extent(axis);
-            let after = layout
-                .node_bounds(child_nodes[visible_indices[vis_pos + 1]])?
-                .axis_extent(axis);
-            Some((before, after))
-        }
-        SplitterId::GridTrack { axis, .. } => {
-            let solved = layout.all_splitters().find(|s| s.id == splitter)?;
-            let rtl = axis == Axis::Horizontal && layout.direction == LayoutDirection::Rtl;
-            let b = solved.before_bounds.axis_extent(axis);
-            let a = solved.after_bounds.axis_extent(axis);
-            if rtl { Some((a, b)) } else { Some((b, a)) }
-        }
-    }
-}
-
-/// Computes the feasible `[min, max]` normalized range for `splitter` (for accessibility sliders).
-///
-/// Uses logical sibling order in both LTR and RTL and each endpoint's own adjacent pair denominator
-/// so `0.0 <= min <= current <= max <= 1.0` holds even under [`ResizePropagation::Outward`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn query_splitter_range(
-    tree: &WorkspaceTree,
-    policy: &DockPolicy,
-    config: &LayoutConfig,
-    surface_id: SurfaceId,
-    splitter: SplitterId,
-    surface_bounds: LogicalRect,
-    direction: LayoutDirection,
-    metrics: &dyn LayoutMetrics,
-) -> Result<SplitterRange, DockError> {
-    let empty_frozen = FrozenLayout::default();
-    let layout = solve_surface(
-        tree,
-        policy,
-        config,
-        surface_id,
-        surface_bounds,
-        direction,
-        metrics,
-        &empty_frozen,
-    )?;
-    let _solved = layout
-        .all_splitters()
-        .find(|s| s.id == splitter)
-        .ok_or(DockError::UnknownSplitter(splitter))?;
-    let pair_ratio = |t: &WorkspaceTree, l: &SurfaceLayout| -> Option<f64> {
-        let (before, after) = logical_pair_extents(t, l, splitter)?;
-        let denom = before + after;
-        if denom <= 1e-6 {
-            Some(0.5)
-        } else {
-            Some((before / denom).clamp(0.0, 1.0))
-        }
-    };
-    let current = pair_ratio(tree, &layout).unwrap_or(0.5);
-
-    let mut min_clone = tree.clone();
-    let _ = apply_splitter_delta(
-        &mut min_clone,
-        policy,
-        config,
-        surface_id,
-        splitter,
-        -1e9,
-        surface_bounds,
-        direction,
-        metrics,
-        &empty_frozen,
-        None,
-    );
-    let min_layout = solve_surface(
-        &min_clone,
-        policy,
-        config,
-        surface_id,
-        surface_bounds,
-        direction,
-        metrics,
-        &empty_frozen,
-    )?;
-    let min_frac = pair_ratio(&min_clone, &min_layout).unwrap_or(current);
-
-    let mut max_clone = tree.clone();
-    let _ = apply_splitter_delta(
-        &mut max_clone,
-        policy,
-        config,
-        surface_id,
-        splitter,
-        1e9,
-        surface_bounds,
-        direction,
-        metrics,
-        &empty_frozen,
-        None,
-    );
-    let max_layout = solve_surface(
-        &max_clone,
-        policy,
-        config,
-        surface_id,
-        surface_bounds,
-        direction,
-        metrics,
-        &empty_frozen,
-    )?;
-    let max_frac = pair_ratio(&max_clone, &max_layout).unwrap_or(current);
-
-    let lo = min_frac.min(current);
-    let hi = max_frac.max(current);
-    Ok(SplitterRange {
-        current,
-        min: lo,
-        max: hi,
-    })
-}
-
-/// Applies pointer resize to an edge dock, honoring `policy.allow_edge_dock_toggle`,
-/// `main_root`'s actual minimum bounds, displayed start width, and sample-independent reopen width.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_edge_dock_resize(
-    tree: &mut WorkspaceTree,
-    policy: &DockPolicy,
-    config: &LayoutConfig,
-    surface_id: SurfaceId,
-    side: DockSide,
-    direction: LayoutDirection,
-    surface_bounds: LogicalRect,
-    origin: LogicalPoint,
-    initial_stored_size: f64,
-    initial_displayed_extent: f64,
-    started_open: bool,
-    pointer: LogicalPoint,
-    metrics: &dyn LayoutMetrics,
-) -> Result<bool, DockError> {
-    let physical = side.physical(direction);
-    let surface = tree
-        .surfaces
-        .get(&surface_id)
-        .ok_or(DockError::UnknownSurface(surface_id))?;
-    let dock = surface
-        .edge_docks
-        .get(&side)
-        .ok_or(DockError::InvalidLayout("edge dock not present on surface"))?;
-    let signed_delta = match physical {
-        DockSide::Left => pointer.x() - origin.x(),
-        DockSide::Right => origin.x() - pointer.x(),
-        DockSide::Top => pointer.y() - origin.y(),
-        DockSide::Bottom => origin.y() - pointer.y(),
-    };
-    let raw_extent = initial_displayed_extent + signed_delta;
-    let can_toggle = dock.collapsible && policy.allow_edge_dock_toggle;
-    let open = if signed_delta == 0.0 {
-        started_open
-    } else if can_toggle {
-        let collapse_midpoint = f64::midpoint(dock.min_size, dock.collapsed_strip_extent);
-        let snap_threshold = collapse_midpoint.max(config.edge_dock_collapse_threshold);
-        raw_extent >= snap_threshold
-    } else {
-        dock.open
-    };
-    let extent = if signed_delta == 0.0 {
-        initial_stored_size
-    } else if open {
-        let requested = raw_extent.clamp(dock.min_size, dock.max_size.unwrap_or(f64::MAX));
-        let budget = solve_edge_dock_budget(
-            tree,
-            policy,
-            config,
-            surface,
-            surface_bounds.inset(config.surface_padding)?,
-            direction,
-            metrics,
-            &FrozenLayout::default(),
-            Some((side, requested)),
-        )?;
-        budget
-            .open_extent(side)
-            .unwrap_or(requested)
-            .clamp(dock.min_size, requested)
-    } else if can_toggle {
-        // Preserve the pre-drag reopen size across intermediate pointer samples.
-        initial_stored_size
-    } else {
-        dock.size
-    };
-    let changed = dock.open != open || (dock.size - extent).abs() > 1e-6;
-    let dock = tree
-        .surfaces
-        .get_mut(&surface_id)
-        .and_then(|s| s.edge_docks.get_mut(&side))
-        .expect("located edge dock");
-    dock.open = open;
-    dock.size = extent;
-    Ok(changed)
-}
-
-/// Computes resized bounds for a contained floating frame dragged by `edge`.
-pub(crate) fn compute_floating_resized_bounds(
-    initial: LogicalRect,
-    edge: ResizeEdge,
-    dx: f64,
-    dy: f64,
-    surface_bounds: Option<LogicalRect>,
-    config: &LayoutConfig,
-    title_height: f64,
-) -> Result<LogicalRect, DockError> {
-    let min_w = config.minimum_floating_size.width();
-    let min_h = config.minimum_floating_size.height();
-    let mut x0 = initial.x();
-    let mut y0 = initial.y();
-    let mut x1 = initial.max().x();
-    let mut y1 = initial.max().y();
-
-    if edge.affects_left() {
-        x0 = (x0 + dx).min(x1 - min_w);
-    }
-    if edge.affects_right() {
-        x1 = (x1 + dx).max(x0 + min_w);
-    }
-    if edge.affects_top() {
-        y0 = (y0 + dy).min(y1 - min_h);
-    }
-    if edge.affects_bottom() {
-        y1 = (y1 + dy).max(y0 + min_h);
-    }
-    let resized = LogicalRect::new(x0, y0, (x1 - x0).max(min_w), (y1 - y0).max(min_h))?;
-    let clamped = crate::interaction::clamp_floating_bounds_with_title_height(
-        resized,
-        surface_bounds,
-        config,
-        title_height,
-    )?;
-    if edge.affects_top() {
-        // Keep the bottom edge pinned when the title bar hits a surface boundary.
-        let bottom = y1.max(clamped.y() + min_h);
-        return Ok(LogicalRect::from_min_max(
-            clamped.min(),
-            LogicalPoint::new(clamped.max().x(), bottom)?,
-        )?);
-    }
-    Ok(clamped)
-}
+mod snapshots;
+pub(crate) use snapshots::{
+    SavedNodeWeights, record_node_weights_if_absent, restore_weights_snapshot,
+    weights_changed_from_snapshot,
+};
+mod frontier;
+use frontier::adjust_touching_descendant;
+mod adjustment;
+pub(crate) use adjustment::{apply_splitter_adjustment, equalize_weights, query_splitter_range};
+mod frames;
+pub(crate) use frames::{apply_edge_dock_resize, compute_floating_resized_bounds};

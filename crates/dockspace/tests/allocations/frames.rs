@@ -1,0 +1,392 @@
+#![forbid(unsafe_code)]
+use dockspace::*;
+use std::time::Duration;
+const DIR: LayoutDirection = LayoutDirection::Ltr;
+fn id(i: u64) -> ItemId {
+    ItemId::try_new(i).unwrap()
+}
+
+fn bounds() -> LogicalRect {
+    LogicalRect::new(10., 20., 1680., 980.).unwrap()
+}
+
+fn fixture() -> Dockspace {
+    let pane = |i| DockNode::tabs([id(i)]);
+    let shape = GridShape::Fixed {
+        rows: 2.try_into().unwrap(),
+        columns: 2.try_into().unwrap(),
+    };
+    let nested = DockNode::grid(GridShape::Auto, (1..=6).map(pane)).unwrap();
+    let grid = DockNode::grid(shape, [nested, pane(7), pane(8), pane(9)]).unwrap();
+    let group = DockNode::central_composed_tabs([
+        grid.named_tab("long layout ".repeat(140)),
+        TabDecl::Item(id(10)),
+        pane(11).named_tab("short"),
+    ]);
+    let main = DockNode::split(
+        Axis::Horizontal,
+        [
+            (group, 4.),
+            (DockNode::tabs([id(12), id(13)]), 2.),
+            (pane(14), 1.),
+        ],
+    )
+    .unwrap();
+    let mut s = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, main));
+    for (i, side) in [(20, DockSide::Left), (30, DockSide::Bottom)] {
+        let node = DockNode::grid(shape, (i..i + 4).map(pane)).unwrap();
+        s = s.with_edge_dock(EdgeDockSpec::new(
+            side,
+            DockRoot::new(RootId::try_new(i).unwrap(), node),
+            200.,
+        ));
+    }
+    for (i, width) in [(40, 200), (50, 8)] {
+        s = s.with_floating(FloatingSpec::new(
+            FloatingId::try_new(i).unwrap(),
+            DockRoot::new(RootId::try_new(i).unwrap(), pane(i))
+                .with_title("Floating title".repeat(width)),
+            LogicalRect::new(920. + (i - 40) as f64 * 26., 600., 250., 170.).unwrap(),
+        ));
+    }
+    Dockspace::from_layout(
+        DockLayout::new([s]).unwrap(),
+        DockPolicy::default().with_enforce_class_affinity(true),
+    )
+    .unwrap()
+}
+
+fn zero(mut sample: impl FnMut()) {
+    for _ in 0..3 {
+        sample();
+    }
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..5 {
+            sample();
+        }
+    });
+    assert_eq!(
+        (allocations.count_total, allocations.bytes_total),
+        (0, 0),
+        "{allocations:?}"
+    );
+}
+
+#[test]
+fn reused_layout_and_z_order() {
+    let mut ds = fixture();
+    let mut buf = SolveBuffers::default();
+    let mut events = Vec::new();
+    zero(|| {
+        for i in [40, 50] {
+            let _ = ds
+                .bring_floating_to_front(MAIN_SURFACE, FloatingId::try_new(i).unwrap())
+                .unwrap();
+            events.clear();
+            ds.drain_events_into(&mut events);
+            let layout = ds
+                .solve_into(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics, &mut buf)
+                .unwrap();
+            assert_eq!(layout.contained.len(), 2);
+            assert!(!layout.main.as_ref().unwrap().junctions.is_empty());
+            assert_eq!(layout.main.as_ref().unwrap().grid_shapes.len(), 2);
+            let frame = ds
+                .solve_frame_into(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics, &mut buf)
+                .unwrap();
+            assert_eq!(frame.edge_docks.len(), 2);
+        }
+    });
+}
+
+// PartialEq alone would miss the sign of zero. Compare endpoints directly and
+// avoid depending on Debug ordering of any private solver maps.
+fn geometry_bits(layout: &SurfaceLayout) -> Vec<u64> {
+    let mut bits = vec![
+        layout.min_required_size.width().to_bits(),
+        layout.min_required_size.height().to_bits(),
+    ];
+    let mut record = |r: LogicalRect| {
+        bits.extend([r.min().x(), r.min().y(), r.max().x(), r.max().y()].map(f64::to_bits));
+    };
+    record(layout.bounds);
+    record(layout.padded_bounds);
+    record(layout.main_bounds);
+    for dock in &layout.edge_docks {
+        record(dock.bounds);
+        for r in [dock.resize_handle, dock.collapsed_strip_bounds]
+            .into_iter()
+            .flatten()
+        {
+            record(r);
+        }
+    }
+    for float in &layout.contained {
+        record(float.outer_bounds);
+        record(float.clip_bounds);
+        record(float.title_bounds);
+        record(float.content_bounds);
+        for slot in &float.resize_edges {
+            record(slot.hit_bounds);
+        }
+    }
+    for tree in layout.layers().filter_map(|layer| layer.tree) {
+        if let Some(bounds) = tree.bounds {
+            record(bounds);
+        }
+        for &bounds in tree.node_bounds.values() {
+            record(bounds);
+        }
+        for tabs in &tree.tabs {
+            record(tabs.bounds);
+            if let Some(header) = tabs.header_bounds {
+                record(header);
+            }
+            record(tabs.content_bounds);
+            record(tabs.content_clip);
+        }
+        for pane in &tree.panes {
+            record(pane.layout_bounds);
+            record(pane.clip_bounds);
+        }
+        for splitter in &tree.splitters {
+            record(splitter.before_bounds);
+            record(splitter.after_bounds);
+            record(splitter.draw_bounds);
+            record(splitter.hit_bounds);
+        }
+        for junction in &tree.junctions {
+            record(junction.hit_bounds);
+        }
+    }
+    for pane in layout.all_panes() {
+        for size in [pane.sizing.width(), pane.sizing.height()] {
+            bits.push(size.minimum().to_bits());
+            bits.extend(size.maximum().map(f64::to_bits));
+            bits.extend(size.preferred().map(f64::to_bits));
+        }
+    }
+    bits
+}
+
+#[test]
+fn differential_geometry_and_failed_publication() {
+    let ds = fixture();
+    let mut buf = SolveBuffers::default();
+    for w in [1680., 920., 180., 9., 1680.] {
+        for dir in [DIR, LayoutDirection::Rtl] {
+            let rect = LogicalRect::new(-10., 2., w, 760.).unwrap();
+            let fresh = ds.solve(MAIN_SURFACE, rect, dir, &DefaultMetrics).unwrap();
+            let reused = ds
+                .solve_into(MAIN_SURFACE, rect, dir, &DefaultMetrics, &mut buf)
+                .unwrap();
+            assert_eq!(&fresh, reused);
+            assert_eq!(geometry_bits(&fresh), geometry_bits(reused));
+        }
+    }
+    assert!(
+        ds.solve_into(
+            SurfaceId::try_new(999).unwrap(),
+            bounds(),
+            DIR,
+            &DefaultMetrics,
+            &mut buf
+        )
+        .is_err()
+    );
+    assert!(buf.layout().is_none());
+    assert!(buf.into_layout().is_none());
+}
+
+#[test]
+fn query_permissions() {
+    let ds = fixture();
+    let tabs = ds.item_location(id(10)).unwrap().node;
+    let key = ds.selected_tab(tabs).unwrap();
+    let source = DragSource::Tab { tabs, key };
+    zero(|| {
+        assert!(ds.all_items_iter().count() > 12);
+        assert!(ds.can_close_tab(tabs, key));
+        assert!(ds.tab_capabilities(tabs, key).unwrap().can_split);
+        ds.can_drag(source).unwrap();
+        ds.can_pop_out(source).unwrap();
+        ds.can_float(source).unwrap();
+        ds.can_close_for_shutdown(CloseScope::Surface(MAIN_SURFACE))
+            .unwrap();
+        assert!(ds.single_visible_source_item(source).is_none());
+    });
+}
+
+#[test]
+fn live_guide_overlay_and_static_drag() {
+    let mut ds = fixture();
+    let mut buf = SolveBuffers::default();
+    let source = DragSource::Tabs(ds.item_location(id(14)).unwrap().node);
+    ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
+    {
+        let mut frame = ds
+            .prepare_static_drag_frame(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics, &mut buf)
+            .unwrap();
+        let p = frame.layout().pane(id(12)).unwrap().layout_bounds.center();
+        zero(|| {
+            for dx in [-5., 1., 6.] {
+                let point = LogicalPoint::new(p.x() + dx, p.y()).unwrap();
+                let update = DragUpdate::local(MAIN_SURFACE, point, bounds(), DIR, Duration::ZERO);
+                let status = frame
+                    .update_drag(&update, DragRestrictions::default())
+                    .unwrap();
+                assert!(
+                    matches!(status.target, Some(DragTarget::Node { .. })),
+                    "{status:?}"
+                );
+            }
+        });
+    }
+    zero(|| {
+        for x in [1050., 1052., 1054.] {
+            let update = DragUpdate::local(
+                MAIN_SURFACE,
+                LogicalPoint::new(x, 350.).unwrap(),
+                bounds(),
+                DIR,
+                Duration::ZERO,
+            );
+            assert!(
+                ds.update_drag(&update, &DefaultMetrics)
+                    .unwrap()
+                    .target
+                    .is_some()
+            );
+        }
+    });
+    zero(|| {
+        let frame = ds
+            .solve_frame_into(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics, &mut buf)
+            .unwrap();
+        let overlay = frame.overlay.as_ref().unwrap();
+        assert!(overlay.drop_allowed);
+        assert!(!overlay.guide_clusters.is_empty());
+    });
+}
+
+#[test]
+fn resize_preview_and_drain() {
+    for mode in 0..4 {
+        let mut ds = fixture();
+        let mut buf = SolveBuffers::default();
+        let mut events = Vec::new();
+        let mut effects = Vec::new();
+        let layout = ds
+            .solve(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics)
+            .unwrap();
+        let main = layout.main.unwrap();
+        let origin = LogicalPoint::new(800., 360.).unwrap();
+        if mode == 3 {
+            ds.begin_edge_dock_resize(
+                MAIN_SURFACE,
+                DockSide::Left,
+                origin,
+                bounds(),
+                DIR,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        } else if mode == 0 {
+            ds.begin_junction_resize(
+                MAIN_SURFACE,
+                main.junctions[0].id.clone(),
+                origin,
+                bounds(),
+                DIR,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        } else {
+            let divider = main
+                .splitters
+                .iter()
+                .find(|s| matches!(s.id, SplitterId::Split { .. }) == (mode == 1))
+                .unwrap();
+            ds.begin_splitter_resize(
+                MAIN_SURFACE,
+                divider.id,
+                origin,
+                bounds(),
+                DIR,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        }
+        zero(|| {
+            for dx in [5., -8., 13.] {
+                let point = LogicalPoint::new(origin.x() + dx, origin.y() + dx).unwrap();
+                assert!(ds.update_resize(point, &DefaultMetrics).unwrap());
+                let layout = ds
+                    .solve_frame_into(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics, &mut buf)
+                    .unwrap();
+                assert_eq!(layout.main.as_ref().unwrap().grid_shapes, main.grid_shapes);
+                events.clear();
+                effects.clear();
+                ds.drain_events_into(&mut events);
+                ds.drain_effects_into(&mut effects);
+            }
+        });
+    }
+}
+
+#[test]
+fn animated_frames_retain_buffers() {
+    let mut ds = fixture();
+    let mut buffers = SolveBuffers::default();
+    zero(|| {
+        for width in [1680., 1650.] {
+            let rect = LogicalRect::new(10., 20., width, 980.).unwrap();
+            let frame = ds
+                .solve_frame_animated_into(
+                    MAIN_SURFACE,
+                    rect,
+                    DIR,
+                    &DefaultMetrics,
+                    Duration::from_millis(16),
+                    &mut buffers,
+                )
+                .unwrap();
+            assert_eq!(frame.contained.len(), 2);
+        }
+    });
+}
+
+#[test]
+fn native_preview_effects_retain_both_queues() {
+    let mut ds = fixture();
+    let source = DragSource::Tabs(ds.item_location(id(14)).unwrap().node);
+    ds.begin_drag(source, LogicalPoint::ZERO, None).unwrap();
+    let mut effects = Vec::new();
+    let mut update = DragUpdate::local(
+        MAIN_SURFACE,
+        LogicalPoint::ZERO,
+        bounds(),
+        DIR,
+        Duration::ZERO,
+    );
+    update.desktop = Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(500., 10.).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: Vec::new(),
+        viewports: Vec::new(),
+    });
+    zero(|| {
+        for x in [500., 520., 510.] {
+            update.desktop.as_mut().unwrap().cursor = PhysicalPoint::new(x, 10.).unwrap();
+            assert!(matches!(
+                ds.update_drag(&update, &DefaultMetrics).unwrap().target,
+                Some(DragTarget::NativeTearOff { .. })
+            ));
+            effects.clear();
+            ds.drain_effects_into(&mut effects);
+            assert!(!effects.is_empty());
+        }
+    });
+}

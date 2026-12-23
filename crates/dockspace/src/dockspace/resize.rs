@@ -17,6 +17,66 @@ use crate::resize::{
 use crate::tree::WorkspaceTree;
 
 impl Dockspace {
+    /// Equalizes adjacent tracks for every arm of one canonical junction in a single commit.
+    pub fn equalize_junction(
+        &mut self,
+        surface: SurfaceId,
+        junction: impl std::borrow::Borrow<JunctionId>,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<bool, DockError> {
+        let junction = junction.borrow();
+        self.tree.persistent_surface(surface)?;
+        if !self.policy.allow_resizing {
+            return Err(DockError::PolicyRejected("resizing is disabled"));
+        }
+        let conflicts = junction
+            .arms
+            .iter()
+            .any(|&arm| self.resize_conflicts_with_splitter(surface, arm));
+        let mut staged = if conflicts {
+            self.committed_tree_clone()
+        } else {
+            self.tree.clone()
+        };
+        let layout = self.solve_committed_resize(&staged, surface, bounds, direction, metrics)?;
+        let solved = layout
+            .all_junctions()
+            .find(|j| &j.id == junction)
+            .ok_or(DockError::InvalidLayout("unknown or noncanonical junction"))?;
+        if !solved.operable {
+            return Err(DockError::PolicyRejected("junction is not operable"));
+        }
+        let mut snapshot = BTreeMap::new();
+        for &arm in &junction.arms {
+            let divider = layout
+                .all_splitters()
+                .find(|s| s.id == arm && s.root == junction.root)
+                .ok_or(DockError::UnknownSplitter(arm))?;
+            if !divider.operable {
+                return Err(DockError::PolicyRejected("junction arm is not operable"));
+            }
+            let node = match arm {
+                SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+            };
+            record_node_weights_if_absent(&mut snapshot, &staged, node);
+        }
+        for &arm in &junction.arms {
+            crate::resize::equalize_weights(&mut staged, &layout, arm, false)?;
+        }
+        if !weights_changed_from_snapshot(&staged, &snapshot) {
+            return Ok(false);
+        }
+        if conflicts {
+            self.cancel_resize();
+        }
+        self.tree = staged;
+        self.discard_drop_target(surface);
+        self.bump_revalidated_revision(RevisionChanges::GEOMETRY | RevisionChanges::DURABLE);
+        Ok(true)
+    }
+
     /// Returns whether a splitter, junction, edge-dock, or floating resize/move gesture is active.
     #[must_use]
     pub const fn is_resizing(&self) -> bool {
@@ -126,6 +186,7 @@ impl Dockspace {
             direction,
             surface_bounds,
             initial_weights: BTreeMap::new(),
+            scratch: Box::default(),
             frozen: FrozenLayout::capture(&layout, &self.tree.surfaces[&surface], &self.config),
         });
         Ok(())
@@ -170,6 +231,7 @@ impl Dockspace {
             direction,
             surface_bounds,
             initial_weights: BTreeMap::new(),
+            scratch: Box::default(),
             frozen: FrozenLayout::capture(&layout, &self.tree.surfaces[&surface], &self.config),
         });
         Ok(())
@@ -218,6 +280,7 @@ impl Dockspace {
             initial_stored_size,
             initial_displayed_extent,
             started_open,
+            scratch: Box::default(),
         });
         Ok(())
     }
@@ -305,17 +368,21 @@ impl Dockspace {
         let mut active = self.active_resize.take().expect("checked active resize");
         // Only split and junction updates rewind to the gesture origin. Keep the
         // live weights of touched nodes in case measurement or a later arm fails.
-        let mut preview = BTreeMap::new();
+
         let mut restored_preview = false;
         if let ActiveResize::Splitter {
-            initial_weights, ..
+            initial_weights,
+            scratch,
+            ..
         }
         | ActiveResize::Junction {
-            initial_weights, ..
-        } = &active
+            initial_weights,
+            scratch,
+            ..
+        } = &mut active
         {
             for &node in initial_weights.keys() {
-                record_node_weights_if_absent(&mut preview, &self.tree, node);
+                scratch.save_preview(&self.tree, node);
             }
             // A zero delta can still move the preview back to the origin.
             restored_preview = self
@@ -335,6 +402,7 @@ impl Dockspace {
                 surface_bounds,
                 initial_weights,
                 frozen,
+                scratch,
             } => {
                 let raw_delta = match axis {
                     Axis::Horizontal => pointer.x() - origin.x(),
@@ -357,6 +425,7 @@ impl Dockspace {
                     metrics,
                     frozen,
                     Some(initial_weights),
+                    scratch,
                 )
             }
             ActiveResize::Junction {
@@ -367,6 +436,7 @@ impl Dockspace {
                 surface_bounds,
                 initial_weights,
                 frozen,
+                scratch,
             } => {
                 let dx_raw = pointer.x() - origin.x();
                 let dx = if *direction == LayoutDirection::Rtl {
@@ -388,6 +458,7 @@ impl Dockspace {
                     metrics,
                     frozen,
                     initial_weights,
+                    scratch,
                 )
             }
             ActiveResize::EdgeDock {
@@ -399,6 +470,7 @@ impl Dockspace {
                 initial_stored_size,
                 initial_displayed_extent,
                 started_open,
+                scratch,
             } => apply_edge_dock_resize(
                 &mut self.tree,
                 &self.policy,
@@ -413,6 +485,7 @@ impl Dockspace {
                 *started_open,
                 pointer,
                 metrics,
+                scratch,
             ),
             ActiveResize::FloatingMove {
                 surface,
@@ -492,7 +565,11 @@ impl Dockspace {
         {
             // Restore newly touched nodes first, then the previous preview.
             active.restore(&mut self.tree);
-            restore_weights_snapshot(&mut self.tree, &preview);
+            if let ActiveResize::Splitter { scratch, .. } | ActiveResize::Junction { scratch, .. } =
+                &active
+            {
+                restore_weights_snapshot(&mut self.tree, &scratch.preview);
+            }
         }
         self.active_resize = Some(active);
         if result

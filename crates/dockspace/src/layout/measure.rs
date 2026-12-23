@@ -1,7 +1,5 @@
 //! Root chrome and subtree sizing for static and interactive layout solves.
 
-use std::collections::BTreeMap;
-
 use super::tracks::{TrackLayout, layout_rect};
 use super::{
     ContainerChromeKind, ContainerChromeQuery, FastMap, LayoutMetrics, ResolvedGridShape,
@@ -14,7 +12,7 @@ use crate::geometry::{
 use crate::ids::{ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::model::ZoomTarget;
 use crate::policy::{DockPolicy, LayoutConfig, PaneOverflowPolicy, TabBarVisibility};
-use crate::tree::{NodeKind, Root, SplitChild, Surface, WorkspaceTree};
+use crate::tree::{NodeKind, Root, Surface, WorkspaceTree};
 
 #[derive(Clone, Copy)]
 pub(crate) struct RootChrome {
@@ -33,7 +31,8 @@ impl RootChrome {
             surface: surface.id,
             root: root.id,
             root_node: root.node,
-            is_floating: surface.contained.iter().any(|frame| frame.root == root.id),
+            is_floating: surface.zoomed.is_none()
+                && surface.contained.iter().any(|frame| frame.root == root.id),
             has_floating_title_bar: false,
             edge_dock: surface
                 .edge_docks
@@ -53,6 +52,17 @@ impl RootChrome {
         self
     }
 
+    pub(super) fn pane(self, node: NodeId, item: ItemId) -> super::PaneSizingQuery {
+        super::PaneSizingQuery {
+            node,
+            item,
+            surface: self.surface,
+            root: self.root,
+            is_floating: self.is_floating,
+            is_zoomed: self.zoom.is_some(),
+            edge_dock: self.edge_dock,
+        }
+    }
     pub(crate) fn query(
         self,
         node: NodeId,
@@ -67,7 +77,8 @@ impl RootChrome {
             root: self.root,
             is_central,
             is_floating: self.is_floating,
-            is_zoomed: matches!(self.zoom, Some(ZoomTarget::Node(id)) if id == node)
+            is_zoomed: matches!(self.zoom, Some(ZoomTarget::Item(id)) if Some(id) == active_item)
+                || matches!(self.zoom, Some(ZoomTarget::Node(id)) if id == node)
                 || matches!(self.zoom, Some(ZoomTarget::Root(id)) if id == self.root),
             edge_dock: self.edge_dock,
             kind,
@@ -184,7 +195,7 @@ pub(super) fn precompute_grid_shapes(
     node_id: NodeId,
     offered: LogicalRect,
     metrics: &dyn LayoutMetrics,
-    shapes: &mut BTreeMap<NodeId, ResolvedGridShape>,
+    shapes: &mut FastMap<NodeId, ResolvedGridShape>,
 ) {
     let Some(node) = tree.nodes.get(&node_id) else {
         return;
@@ -224,29 +235,27 @@ pub(super) fn precompute_grid_shapes(
             }
         }
         NodeKind::Split { axis, children } => {
-            let visible: Vec<&SplitChild> = children
-                .iter()
-                .filter(|c| tree.is_node_visible(c.node))
-                .collect();
-            if visible.is_empty() {
+            let visible = children.iter().filter(|c| tree.is_node_visible(c.node));
+            let count = visible.clone().count();
+            if count == 0 {
                 return;
             }
-            if visible.len() == 1 {
+            if count == 1 {
                 precompute_grid_shapes(
                     tree,
                     policy,
                     config,
                     chrome,
-                    visible[0].node,
+                    visible.clone().next().unwrap().node,
                     offered,
                     metrics,
                     shapes,
                 );
                 return;
             }
-            let tracks = TrackLayout::new(offered, *axis, visible.len(), config);
-            let weight_sum = scaled_sum(visible.iter().map(|c| c.weight));
-            let count = visible.len();
+            let tracks = TrackLayout::new(offered, *axis, count, config);
+            let weight_sum = scaled_sum(visible.clone().map(|c| c.weight));
+
             let mut cursor = match axis {
                 Axis::Horizontal => offered.x(),
                 Axis::Vertical => offered.y(),
@@ -279,26 +288,13 @@ pub(super) fn precompute_grid_shapes(
                 TrackLayout::new(offered, Axis::Horizontal, resolved.columns, config).available;
             let avail_h =
                 TrackLayout::new(offered, Axis::Vertical, resolved.rows, config).available;
-            let cw = if col_weights.len() == resolved.columns {
-                col_weights.clone()
-            } else {
-                vec![1.0; resolved.columns]
+            let weight = |weights: &[f64], n: usize, i: usize| {
+                if weights.len() == n { weights[i] } else { 1. }
             };
-            let rw = if row_weights.len() == resolved.rows {
-                row_weights.clone()
-            } else {
-                vec![1.0; resolved.rows]
-            };
-            let cw_sum = scaled_sum(cw.iter().copied());
-            let rw_sum = scaled_sum(rw.iter().copied());
-            let col_ws: Vec<f64> = cw
-                .iter()
-                .map(|&w| avail_w * weight_share(w, cw_sum, resolved.columns))
-                .collect();
-            let row_hs: Vec<f64> = rw
-                .iter()
-                .map(|&w| avail_h * weight_share(w, rw_sum, resolved.rows))
-                .collect();
+            let cw = |i| weight(col_weights, resolved.columns, i);
+            let rw = |i| weight(row_weights, resolved.rows, i);
+            let cw_sum = scaled_sum((0..resolved.columns).map(cw));
+            let rw_sum = scaled_sum((0..resolved.rows).map(rw));
             for (idx, cid) in children.iter().enumerate() {
                 if !tree.is_node_visible(*cid) {
                     continue;
@@ -311,8 +307,8 @@ pub(super) fn precompute_grid_shapes(
                 let cell = LogicalRect::new(
                     offered.x(),
                     offered.y(),
-                    col_ws[c].max(0.0),
-                    row_hs[r].max(0.0),
+                    (avail_w * weight_share(cw(c), cw_sum, resolved.columns)).max(0.),
+                    (avail_h * weight_share(rw(r), rw_sum, resolved.rows)).max(0.),
                 )
                 .unwrap_or(offered);
                 precompute_grid_shapes(tree, policy, config, chrome, *cid, cell, metrics, shapes);
@@ -336,9 +332,10 @@ pub(super) fn premeasure_node(
     chrome: RootChrome,
     node_id: NodeId,
     metrics: &dyn LayoutMetrics,
-    shapes: &BTreeMap<NodeId, ResolvedGridShape>,
+    shapes: &impl Fn(NodeId) -> Option<ResolvedGridShape>,
     offered_hint: LogicalRect,
     memo: &mut FastMap<NodeId, NodeMemo>,
+    limits: &mut Vec<super::tracks::Limit>,
 ) -> NodeMemo {
     if let Some(&cached) = memo.get(&node_id) {
         return cached;
@@ -376,8 +373,11 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible: true,
                 has_central: false,
-                bounds: ResolvedBounds::pane(metrics.pane_sizing(*item), config.minimum_pane_size)
-                    .with_insets(insets),
+                bounds: ResolvedBounds::pane(
+                    metrics.pane_sizing_for(chrome.pane(node_id, *item)),
+                    config.minimum_pane_size,
+                )
+                .with_insets(insets),
             }
         }
         NodeKind::Tabs {
@@ -404,6 +404,7 @@ pub(super) fn premeasure_node(
                             shapes,
                             offered_hint,
                             memo,
+                            limits,
                         );
                         has_central |= m.has_central;
                         m.visible
@@ -433,9 +434,10 @@ pub(super) fn premeasure_node(
                 config,
             );
             let inner = match active_key {
-                Some(TabKey::Item(item)) => {
-                    ResolvedBounds::pane(metrics.pane_sizing(item), config.minimum_pane_size)
-                }
+                Some(TabKey::Item(item)) => ResolvedBounds::pane(
+                    metrics.pane_sizing_for(chrome.pane(node_id, item)),
+                    config.minimum_pane_size,
+                ),
                 Some(TabKey::Layout(sub)) => memo.get(&sub).map_or(zero_bounds, |m| m.bounds),
                 None => ResolvedBounds {
                     min_w: floor_w,
@@ -472,6 +474,7 @@ pub(super) fn premeasure_node(
                     shapes,
                     offered_hint,
                     memo,
+                    limits,
                 );
                 has_central |= m.has_central;
                 if !m.visible {
@@ -541,18 +544,13 @@ pub(super) fn premeasure_node(
         NodeKind::Grid {
             shape, children, ..
         } => {
-            let resolved = shapes
-                .get(&node_id)
-                .copied()
+            let resolved = shapes(node_id)
                 .unwrap_or_else(|| resolve_grid_shape(*shape, children.len(), offered_hint));
-            let mut col_mins = vec![0.0_f64; resolved.columns];
-            let mut row_mins = vec![0.0_f64; resolved.rows];
-            let mut col_has_vis = vec![false; resolved.columns];
-            let mut row_has_vis = vec![false; resolved.rows];
-            let mut col_all_bounded = vec![true; resolved.columns];
-            let mut row_all_bounded = vec![true; resolved.rows];
-            let mut col_max_env = vec![0.0_f64; resolved.columns];
-            let mut row_max_env = vec![0.0_f64; resolved.rows];
+            let base = limits.len();
+            limits.resize(
+                base + resolved.columns + resolved.rows,
+                super::tracks::Limit::default(),
+            );
             let mut any_visible = false;
             let mut has_central = false;
 
@@ -568,6 +566,7 @@ pub(super) fn premeasure_node(
                     shapes,
                     offered_hint,
                     memo,
+                    limits,
                 );
                 has_central |= m.has_central;
                 if !m.visible {
@@ -579,47 +578,27 @@ pub(super) fn premeasure_node(
                 }
                 let r = idx / resolved.columns;
                 let c = idx % resolved.columns;
-                col_has_vis[c] = true;
-                row_has_vis[r] = true;
-                col_mins[c] = col_mins[c].max(m.bounds.min_w);
-                row_mins[r] = row_mins[r].max(m.bounds.min_h);
-                match m.bounds.max_w {
-                    Some(mx) => col_max_env[c] = col_max_env[c].max(mx),
-                    None => col_all_bounded[c] = false,
-                }
-                match m.bounds.max_h {
-                    Some(my) => row_max_env[r] = row_max_env[r].max(my),
-                    None => row_all_bounded[r] = false,
-                }
+                limits[base + c].include(m.bounds.min_w, m.bounds.max_w);
+                limits[base + resolved.columns + r].include(m.bounds.min_h, m.bounds.max_h);
             }
 
             let sep = config.nominal_separator();
             let col_sep = sep * (resolved.columns.saturating_sub(1) as f64);
             let row_sep = sep * (resolved.rows.saturating_sub(1) as f64);
-            let min_w = (col_mins.iter().sum::<f64>() + col_sep).min(f64::MAX);
-            let min_h = (row_mins.iter().sum::<f64>() + row_sep).min(f64::MAX);
-            let max_w = if (0..resolved.columns).all(|c| col_has_vis[c] && col_all_bounded[c]) {
-                Some(
-                    ((0..resolved.columns)
-                        .map(|c| col_max_env[c].max(col_mins[c]))
-                        .sum::<f64>()
-                        + col_sep)
-                        .min(f64::MAX),
-                )
-            } else {
-                None
+
+            let (cols, rows) = limits[base..].split_at(resolved.columns);
+            let aggregate = |tracks: &[super::tracks::Limit], sep: f64| {
+                let min = (tracks.iter().map(|l| l.min).sum::<f64>() + sep).min(f64::MAX);
+                let max = tracks
+                    .iter()
+                    .map(|l| l.max)
+                    .sum::<Option<f64>>()
+                    .map(|v| (v + sep).min(f64::MAX));
+                (min, max)
             };
-            let max_h = if (0..resolved.rows).all(|r| row_has_vis[r] && row_all_bounded[r]) {
-                Some(
-                    ((0..resolved.rows)
-                        .map(|r| row_max_env[r].max(row_mins[r]))
-                        .sum::<f64>()
-                        + row_sep)
-                        .min(f64::MAX),
-                )
-            } else {
-                None
-            };
+            let (min_w, max_w) = aggregate(cols, col_sep);
+            let (min_h, max_h) = aggregate(rows, row_sep);
+            limits.truncate(base);
             NodeMemo {
                 visible: any_visible,
                 has_central,
@@ -636,147 +615,6 @@ pub(super) fn premeasure_node(
     };
     memo.insert(node_id, entry);
     entry
-}
-
-/// Computes bottom-up composed minimum/maximum/preferred logical bounds for `node_id`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn measure_node_bounds(
-    tree: &WorkspaceTree,
-    policy: &DockPolicy,
-    config: &LayoutConfig,
-    chrome: RootChrome,
-    node_id: NodeId,
-    metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
-    offered_hint: LogicalRect,
-) -> ResolvedBounds {
-    premeasure_node(
-        tree,
-        policy,
-        config,
-        chrome,
-        node_id,
-        metrics,
-        frozen_grids,
-        offered_hint,
-        &mut FastMap::default(),
-    )
-    .bounds
-}
-
-/// Computes shared-track `(col_mins, col_maxs, row_mins, row_maxs)` for a `Grid` using envelope maxima:
-/// a shared track is unbounded (`None`) if any visible cell in it is unbounded (or it has no visible cells),
-/// otherwise its maximum is the maximum of its cells' upper bounds clamped `>= track_min`.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn compute_grid_track_bounds(
-    tree: &WorkspaceTree,
-    policy: &DockPolicy,
-    config: &LayoutConfig,
-    chrome: RootChrome,
-    children: &[NodeId],
-    resolved: ResolvedGridShape,
-    metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
-    offered_hint: LogicalRect,
-) -> (Vec<f64>, Vec<Option<f64>>, Vec<f64>, Vec<Option<f64>>) {
-    let mut col_mins = vec![0.0_f64; resolved.columns];
-    let mut row_mins = vec![0.0_f64; resolved.rows];
-    let mut col_has_vis = vec![false; resolved.columns];
-    let mut row_has_vis = vec![false; resolved.rows];
-    let mut col_all_bounded = vec![true; resolved.columns];
-    let mut row_all_bounded = vec![true; resolved.rows];
-    let mut col_max_env = vec![0.0_f64; resolved.columns];
-    let mut row_max_env = vec![0.0_f64; resolved.rows];
-
-    for (idx, cid) in children.iter().enumerate() {
-        if !tree.is_node_visible(*cid) {
-            continue;
-        }
-        let r = idx / resolved.columns;
-        let c = idx % resolved.columns;
-        if r >= resolved.rows {
-            break;
-        }
-        let b = measure_node_bounds(
-            tree,
-            policy,
-            config,
-            chrome,
-            *cid,
-            metrics,
-            frozen_grids,
-            offered_hint,
-        );
-        col_has_vis[c] = true;
-        row_has_vis[r] = true;
-        col_mins[c] = col_mins[c].max(b.min_w);
-        row_mins[r] = row_mins[r].max(b.min_h);
-        match b.max_w {
-            Some(mx) => col_max_env[c] = col_max_env[c].max(mx),
-            None => col_all_bounded[c] = false,
-        }
-        match b.max_h {
-            Some(my) => row_max_env[r] = row_max_env[r].max(my),
-            None => row_all_bounded[r] = false,
-        }
-    }
-
-    let col_maxs: Vec<Option<f64>> = (0..resolved.columns)
-        .map(|c| (col_has_vis[c] && col_all_bounded[c]).then(|| col_max_env[c].max(col_mins[c])))
-        .collect();
-    let row_maxs: Vec<Option<f64>> = (0..resolved.rows)
-        .map(|r| (row_has_vis[r] && row_all_bounded[r]).then(|| row_max_env[r].max(row_mins[r])))
-        .collect();
-    (col_mins, col_maxs, row_mins, row_maxs)
-}
-
-#[allow(clippy::type_complexity)]
-pub(super) fn compute_grid_track_bounds_memo(
-    tree: &WorkspaceTree,
-    children: &[NodeId],
-    resolved: ResolvedGridShape,
-    memo: &FastMap<NodeId, NodeMemo>,
-) -> (Vec<f64>, Vec<Option<f64>>, Vec<f64>, Vec<Option<f64>>) {
-    let mut col_mins = vec![0.0_f64; resolved.columns];
-    let mut row_mins = vec![0.0_f64; resolved.rows];
-    let mut col_has_vis = vec![false; resolved.columns];
-    let mut row_has_vis = vec![false; resolved.rows];
-    let mut col_all_bounded = vec![true; resolved.columns];
-    let mut row_all_bounded = vec![true; resolved.rows];
-    let mut col_max_env = vec![0.0_f64; resolved.columns];
-    let mut row_max_env = vec![0.0_f64; resolved.rows];
-
-    let capacity = resolved.rows.saturating_mul(resolved.columns);
-    for (idx, &cid) in children.iter().take(capacity).enumerate() {
-        let Some(&m) = memo.get(&cid) else {
-            continue;
-        };
-        if !m.visible || !tree.nodes.contains_key(&cid) {
-            continue;
-        }
-        let r = idx / resolved.columns;
-        let c = idx % resolved.columns;
-        col_has_vis[c] = true;
-        row_has_vis[r] = true;
-        col_mins[c] = col_mins[c].max(m.bounds.min_w);
-        row_mins[r] = row_mins[r].max(m.bounds.min_h);
-        match m.bounds.max_w {
-            Some(mx) => col_max_env[c] = col_max_env[c].max(mx),
-            None => col_all_bounded[c] = false,
-        }
-        match m.bounds.max_h {
-            Some(my) => row_max_env[r] = row_max_env[r].max(my),
-            None => row_all_bounded[r] = false,
-        }
-    }
-
-    let col_maxs: Vec<Option<f64>> = (0..resolved.columns)
-        .map(|c| (col_has_vis[c] && col_all_bounded[c]).then(|| col_max_env[c].max(col_mins[c])))
-        .collect();
-    let row_maxs: Vec<Option<f64>> = (0..resolved.rows)
-        .map(|r| (row_has_vis[r] && row_all_bounded[r]).then(|| row_max_env[r].max(row_mins[r])))
-        .collect();
-    (col_mins, col_maxs, row_mins, row_maxs)
 }
 
 fn should_show_tab_bar(visibility: TabBarVisibility, visible_count: usize) -> bool {

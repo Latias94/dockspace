@@ -47,6 +47,7 @@ pub(crate) fn build_local_drop_guides(
     config: &LayoutConfig,
     direction: LayoutDirection,
     zones: LocalDropZones,
+    mut buttons: Vec<DropGuideButton>,
 ) -> DropGuideCluster {
     let visible = node_bounds.clamp_to(surface_bounds);
     let usable = if let Some(clearance) = outer_clearance {
@@ -57,7 +58,7 @@ pub(crate) fn build_local_drop_guides(
             return DropGuideCluster {
                 scope: GuideClusterScope::LocalNode(node),
                 root: Some(root),
-                buttons: Vec::new(),
+                buttons,
             };
         };
         usable
@@ -103,7 +104,7 @@ pub(crate) fn build_local_drop_guides(
         LayoutDirection::Rtl => (center.x() + step, center.x() - step),
     };
 
-    let mut buttons = Vec::with_capacity(5);
+    buttons.clear();
     buttons.push(DropGuideButton {
         zone: DropZone::Center,
         physical_side: None,
@@ -147,6 +148,7 @@ pub(crate) fn build_outer_root_guides(
     config: &LayoutConfig,
     direction: LayoutDirection,
     is_occluded: impl Fn(LogicalRect) -> bool,
+    scratch: &mut crate::interaction::DragScratch,
 ) -> Option<(DropGuideCluster, LogicalRect)> {
     let btn = config.guide_button_extent.max(12.0);
     let thickness = (btn * 0.65).clamp(14.0, 20.0);
@@ -174,7 +176,7 @@ pub(crate) fn build_outer_root_guides(
     .ok()?
     .clamp_to(root_bounds);
     let headers = || tabs.iter().filter_map(|tabs| tabs.header_bounds);
-    let header_bottom = top_header_clearance(horizontal, tabs);
+    let header_bottom = top_header_clearance(horizontal, tabs, &mut scratch.spans);
     let horizontal_margin = margin.min((end.y() - header_bottom) * 0.125);
     let band_top = header_bottom + horizontal_margin;
     let band_bottom = end.y() - horizontal_margin;
@@ -186,17 +188,25 @@ pub(crate) fn build_outer_root_guides(
         band_top,
         divider - half_gutter,
     )
-    .and_then(|track| fit_outer_pill(track, thickness, band_top, headers()));
+    .and_then(|track| fit_outer_pill(track, thickness, band_top, headers(), scratch));
     let bottom = guide_band(
         horizontal.x(),
         horizontal.max().x(),
         divider + half_gutter,
         band_bottom,
     )
-    .and_then(|track| fit_outer_pill(track, thickness, band_bottom - thickness, headers()));
+    .and_then(|track| {
+        fit_outer_pill(
+            track,
+            thickness,
+            band_bottom - thickness,
+            headers(),
+            scratch,
+        )
+    });
 
     let side_half_gutter = 0.5 * gutter.min(width * 0.125);
-    let side_pill = |left, right| {
+    let mut side_pill = |left, right| {
         let track = guide_band(left, right, root_bounds.y() + y_margin, end.y() - y_margin)?;
         fit_outer_pill(
             track,
@@ -207,6 +217,7 @@ pub(crate) fn build_outer_root_guides(
                     .chain(bottom)
                     .map(|pill| pill.expand(gutter * 0.5)),
             ),
+            scratch,
         )
     };
     let left_edge = root_bounds.x() + x_margin;
@@ -224,7 +235,8 @@ pub(crate) fn build_outer_root_guides(
     let mut compass_right = end.x();
     let mut compass_top = root_bounds.y();
     let mut compass_bottom = end.y();
-    let mut buttons = Vec::with_capacity(4);
+    let buttons = &mut scratch.outer;
+    buttons.clear();
     for side in [
         DockSide::Left,
         DockSide::Right,
@@ -271,23 +283,25 @@ pub(crate) fn build_outer_root_guides(
         DropGuideCluster {
             scope: GuideClusterScope::OuterRoot(root),
             root: Some(root),
-            buttons,
+            buttons: std::mem::take(buttons),
         },
         compass,
     ))
 }
 
-fn top_header_clearance(track: LogicalRect, tabs: &[SolvedTabs]) -> f64 {
-    let mut spans: Vec<_> = tabs
-        .iter()
-        .filter_map(|tabs| {
-            let header = tabs.header_bounds?.intersect(track)?;
-            Some((tabs.bounds.y(), header.max().y()))
-        })
-        .collect();
+fn top_header_clearance(
+    track: LogicalRect,
+    tabs: &[SolvedTabs],
+    spans: &mut Vec<(f64, f64)>,
+) -> f64 {
+    spans.clear();
+    spans.extend(tabs.iter().filter_map(|tabs| {
+        let header = tabs.header_bounds?.intersect(track)?;
+        Some((tabs.bounds.y(), header.max().y()))
+    }));
     spans.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
     let mut bottom = track.y();
-    for (start, end) in spans {
+    for &(start, end) in spans.iter() {
         if start > bottom {
             break;
         }
@@ -309,17 +323,20 @@ fn fit_outer_pill(
     extent: f64,
     preferred_top: f64,
     blockers: impl Iterator<Item = LogicalRect>,
+    scratch: &mut crate::interaction::DragScratch,
 ) -> Option<LogicalRect> {
     const MIN_EXTENT: f64 = 4.0;
     if track.width() < MIN_EXTENT || track.height() < MIN_EXTENT {
         return None;
     }
-    let mut blocked: Vec<_> = blockers.filter_map(|rect| rect.intersect(track)).collect();
+    let blocked = &mut scratch.blocked;
+    blocked.clear();
+    blocked.extend(blockers.filter_map(|r| r.intersect(track)));
     blocked.sort_unstable_by(|left, right| left.y().total_cmp(&right.y()));
     let mut gap_start = track.y();
     let mut best = None::<(f64, f64, LogicalRect)>;
     for (gap_end, block_end) in blocked
-        .into_iter()
+        .iter()
         .map(|rect| (rect.y(), rect.max().y()))
         .chain(std::iter::once((track.max().y(), track.max().y())))
     {

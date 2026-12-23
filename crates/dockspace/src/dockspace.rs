@@ -16,7 +16,7 @@ use crate::interaction::{
     ActiveDrag, DragViewport, ExternalDragState, sanitize_floating_title_height,
 };
 use crate::layout::{
-    FloatingChromeQuery, LayoutMetrics, SurfaceLayout, solve_surface_with_title_heights,
+    FloatingChromeQuery, LayoutMetrics, SolveBuffers, SurfaceLayout, solve_surface_into,
 };
 use crate::model::{DockLayout, ItemLocation, SurfaceKind, TabMemberInfo, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig};
@@ -27,10 +27,13 @@ use crate::{layout::MotionTracker, motion::MotionFrame};
 
 mod close;
 mod drag;
+pub use drag::StaticDragFrame;
 mod multiview;
 mod mutations;
 mod persistence;
+mod queries;
 mod resize;
+pub use queries::{TabCapabilities, TabGapIdentity, TitleSource};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RevisionChanges(u8);
@@ -404,12 +407,7 @@ impl Dockspace {
     /// Returns all surface IDs (excluding transient provisional tear-off surfaces).
     #[must_use]
     pub fn surfaces(&self) -> Vec<SurfaceId> {
-        self.tree
-            .surfaces
-            .values()
-            .filter(|s| s.kind != SurfaceKind::Provisional)
-            .map(|s| s.id)
-            .collect()
+        self.surfaces_iter().collect()
     }
 
     /// Returns the classification of `surface`, if it exists.
@@ -651,20 +649,50 @@ impl Dockspace {
         direction: LayoutDirection,
         metrics: &dyn LayoutMetrics,
     ) -> Result<SurfaceLayout, DockError> {
-        self.solve_internal(surface, bounds, direction, metrics)
-            .map(|(layout, _)| layout)
+        let mut buffers = SolveBuffers::default();
+        self.solve_into(surface, bounds, direction, metrics, &mut buffers)?;
+        Ok(buffers.into_layout().unwrap())
     }
 
-    fn solve_internal(
+    /// Solves a static frame into caller-owned reusable storage.
+    pub fn solve_into<'a>(
         &self,
         surface: SurfaceId,
         bounds: LogicalRect,
         direction: LayoutDirection,
         metrics: &dyn LayoutMetrics,
-    ) -> Result<(SurfaceLayout, Vec<(FloatingId, f64)>), DockError> {
+        buffers: &'a mut SolveBuffers,
+    ) -> Result<&'a SurfaceLayout, DockError> {
+        let cached = buffers.cache.begin(metrics);
+        let layout = self.build_layout(
+            surface,
+            bounds,
+            direction,
+            &cached,
+            &mut buffers.scratch,
+            buffers.output.take(),
+            &mut buffers.heights,
+        )?;
+        Ok(buffers.output.insert(layout))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_layout(
+        &self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+        scratch: &mut crate::layout::SolverScratch,
+        mut previous: Option<SurfaceLayout>,
+        title_heights: &mut Vec<(FloatingId, f64)>,
+    ) -> Result<SurfaceLayout, DockError> {
         let empty = crate::layout::FrozenLayout::default();
         let frozen = self.active_frozen_layout(surface).unwrap_or(&empty);
-        let (mut layout, title_heights) = solve_surface_with_title_heights(
+        if let Some(old) = previous.as_mut().and_then(|p| p.overlay.take()) {
+            scratch.drag.recycle(old);
+        }
+        let mut layout = solve_surface_into(
             &self.tree,
             &self.policy,
             &self.config,
@@ -673,9 +701,13 @@ impl Dockspace {
             direction,
             metrics,
             frozen,
+            scratch,
+            previous,
+            title_heights,
         )?;
-        layout.overlay = self.overlay_for_surface(&layout, &title_heights, metrics);
-        Ok((layout, title_heights))
+        layout.overlay =
+            self.overlay_for_surface(&layout, title_heights, metrics, &mut scratch.drag);
+        Ok(layout)
     }
 
     /// Solves and records a static frame for `surface`, settling any in-flight surface motion.
@@ -686,10 +718,25 @@ impl Dockspace {
         direction: LayoutDirection,
         metrics: &dyn LayoutMetrics,
     ) -> Result<SurfaceLayout, DockError> {
+        let mut buffers = SolveBuffers::default();
+        self.solve_frame_into(surface, bounds, direction, metrics, &mut buffers)?;
+        Ok(buffers.into_layout().unwrap())
+    }
+
+    /// Solves and records a static frame, retaining nested allocations for the next frame.
+    pub fn solve_frame_into<'a>(
+        &mut self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+        buffers: &'a mut SolveBuffers,
+    ) -> Result<&'a SurfaceLayout, DockError> {
         #[cfg(feature = "motion")]
         self.settle_surface_motion(surface);
-        let (layout, title_heights) = self.solve_internal(surface, bounds, direction, metrics)?;
-        self.record_frame(&layout, &title_heights);
+        self.solve_into(surface, bounds, direction, metrics, buffers)?;
+        let layout = buffers.output.as_ref().unwrap();
+        self.record_frame(layout, &buffers.heights, &mut buffers.scratch.drag);
         Ok(layout)
     }
 
@@ -706,55 +753,112 @@ impl Dockspace {
         metrics: &dyn LayoutMetrics,
         motion: Option<MotionFrame>,
     ) -> Result<SurfaceLayout, DockError> {
-        use crate::layout::GuideClusterScope;
-
         let Some(frame) = motion else {
             return self.solve_frame(surface, bounds, direction, metrics);
         };
+        let mut buffers = SolveBuffers::default();
+        self.animated_into(surface, bounds, direction, metrics, frame, &mut buffers)?;
+        Ok(buffers.into_layout().unwrap())
+    }
+
+    /// Advances default motion by the elapsed host time using a per-buffer monotonic clock.
+    #[cfg(feature = "motion")]
+    pub fn solve_frame_animated_into<'a>(
+        &mut self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &dyn LayoutMetrics,
+        dt: std::time::Duration,
+        buffers: &'a mut SolveBuffers,
+    ) -> Result<&'a SurfaceLayout, DockError> {
+        buffers.now = buffers.now.saturating_add(dt);
+        self.animated_into(
+            surface,
+            bounds,
+            direction,
+            metrics,
+            MotionFrame {
+                now: buffers.now,
+                settings: crate::MotionSettings::default(),
+                preference: crate::MotionPreference::Unknown,
+            },
+            buffers,
+        )
+    }
+
+    #[cfg(feature = "motion")]
+    fn animated_into<'a>(
+        &mut self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        host: &dyn LayoutMetrics,
+        frame: MotionFrame,
+        buffers: &'a mut SolveBuffers,
+    ) -> Result<&'a SurfaceLayout, DockError> {
         self.sample_dwell_timers(frame.now);
-        let solved =
-            self.solve_internal(surface, bounds, direction, metrics)
-                .and_then(|(mut layout, title_heights)| {
-                    let direct = self
-                        .active_resize
+        let cached = buffers.cache.begin(host);
+        let metrics = &cached;
+        let solved = self
+            .build_layout(
+                surface,
+                bounds,
+                direction,
+                metrics,
+                &mut buffers.scratch,
+                buffers.output.take(),
+                &mut buffers.heights,
+            )
+            .and_then(|mut layout| {
+                use crate::layout::GuideClusterScope;
+                let direct = self
+                    .active_resize
+                    .as_ref()
+                    .is_some_and(|resize| resize.surface() == surface)
+                    || self.drag_targets_surface(surface);
+                let drop_preview_scope =
+                    self.active_drag
                         .as_ref()
-                        .is_some_and(|resize| resize.surface() == surface)
-                        || self.drag_targets_surface(surface);
-                    let drop_preview_scope = self.active_drag.as_ref().and_then(|drag| match drag
-                        .target
-                    {
-                        Some(DragTarget::Node {
-                            surface: target,
-                            node,
-                            ..
-                        }) if target == surface => Some(GuideClusterScope::LocalNode(node)),
-                        Some(DragTarget::RootEdge {
-                            surface: target,
-                            root,
-                            ..
-                        }) if target == surface => Some(GuideClusterScope::OuterRoot(root)),
-                        _ => None,
-                    });
-                    self.record_frame(&layout, &title_heights);
-                    self.motion.animate(
-                        &mut layout,
-                        &self.tree,
-                        &self.policy,
-                        &self.config,
-                        metrics,
-                        frame,
-                        direct,
-                        drop_preview_scope,
-                    )?;
-                    Ok(layout)
-                });
+                        .and_then(|drag| match drag.target {
+                            Some(DragTarget::Node {
+                                surface: target,
+                                node,
+                                ..
+                            }) if target == surface => Some(GuideClusterScope::LocalNode(node)),
+                            Some(DragTarget::RootEdge {
+                                surface: target,
+                                root,
+                                ..
+                            }) if target == surface => Some(GuideClusterScope::OuterRoot(root)),
+                            _ => None,
+                        });
+                self.record_frame(&layout, &buffers.heights, &mut buffers.scratch.drag);
+                self.motion.animate(
+                    &mut layout,
+                    &self.tree,
+                    &self.policy,
+                    &self.config,
+                    metrics,
+                    frame,
+                    direct,
+                    drop_preview_scope,
+                    &mut buffers.scratch,
+                )?;
+                Ok(layout)
+            });
         if solved.is_err() {
             self.settle_surface_motion(surface);
         }
-        solved
+        Ok(buffers.output.insert(solved?))
     }
 
-    fn record_frame(&mut self, layout: &SurfaceLayout, title_heights: &[(FloatingId, f64)]) {
+    fn record_frame(
+        &mut self,
+        layout: &SurfaceLayout,
+        title_heights: &[(FloatingId, f64)],
+        scratch: &mut crate::interaction::DragScratch,
+    ) {
         self.last_surface_bounds
             .insert(layout.surface, layout.bounds);
         for &(id, height) in title_heights {
@@ -764,24 +868,29 @@ impl Dockspace {
             self.last_surface_floating_title_heights
                 .insert(layout.surface, height);
         }
-        let viewport = DragViewport::new(layout, &self.config, self.revision.version);
+        if self.active_drag.is_none() && self.external_drag.is_none() {
+            return;
+        }
+        let matches = |v: &DragViewport| v.matches(layout, &self.config, self.revision.version);
         if let Some(drag) = &mut self.active_drag
             && drag
                 .viewport
                 .as_ref()
-                .is_some_and(|old| old.surface == viewport.surface && *old != viewport)
+                .is_some_and(|old| old.surface == layout.surface && !matches(old))
         {
             drag.clear_target();
         }
-        if self.external_drag.as_ref().is_some_and(|drag| {
-            drag.viewport.surface == viewport.surface && drag.viewport != viewport
-        }) {
+        if self
+            .external_drag
+            .as_ref()
+            .is_some_and(|drag| drag.viewport.surface == layout.surface && !matches(&drag.viewport))
+        {
             self.external_drag = None;
         }
         // The internal drag owns the static overlay when its viewport matches.
         // Reuse its measured verdict before motion interpolation or host effects.
         if let Some(drag) = &mut self.active_drag
-            && drag.viewport.as_ref() == Some(&viewport)
+            && drag.viewport.as_ref().is_some_and(matches)
             && drag.sample.is_some()
             && !layout
                 .overlay
@@ -791,8 +900,16 @@ impl Dockspace {
             drag.invalidate_target();
         }
         if let Some(drag) = &self.external_drag
-            && drag.viewport == viewport
-            && !self.target_matches_frame(layout, &viewport, drag.sample, &drag.overlay, None, None)
+            && matches(&drag.viewport)
+            && !self.target_matches_frame(
+                layout,
+                &drag.viewport,
+                drag.sample,
+                &drag.overlay,
+                None,
+                None,
+                scratch,
+            )
             && let Some(drag) = &mut self.external_drag
         {
             drag.invalidate_target();

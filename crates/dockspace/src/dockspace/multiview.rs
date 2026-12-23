@@ -388,19 +388,9 @@ impl Dockspace {
         target: Option<(NodeId, DropZone)>,
     ) -> Result<(), DockError> {
         let source = DragSource::Floating(floating);
-        self.can_drag(source)?;
-        let float_root = self
-            .floating_root(surface, floating)
-            .ok_or(DockError::UnknownFloating(floating))?;
-        let payload_node = self
-            .tree
-            .roots
-            .get(&float_root)
-            .ok_or(DockError::UnknownRoot(float_root))?
-            .node;
-        if target.is_none()
-            && let Some(anchor) = self.valid_return_anchor(surface, floating, float_root)
-        {
+        let (payload_node, destination, target, anchor) =
+            self.validate_dock_floating_back(surface, floating, target)?;
+        if let Some(anchor) = anchor {
             let mut staged = self.stage_source_move_into_node(
                 source,
                 anchor.tabs,
@@ -431,6 +421,59 @@ impl Dockspace {
             self.bump_revision(changes);
             return Ok(());
         }
+        self.dock_payload_back(payload_node, destination, target)
+    }
+    /// Checks return to the saved anchor or fallback main area.
+    pub fn can_dock_floating_back(
+        &self,
+        surface: SurfaceId,
+        floating: FloatingId,
+    ) -> Result<(), DockError> {
+        self.validate_dock_floating_back(surface, floating, None)
+            .map(|_| ())
+    }
+    /// Checks an explicit destination for a floating frame.
+    pub fn can_dock_floating_back_into(
+        &self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        target_node: NodeId,
+        zone: DropZone,
+    ) -> Result<(), DockError> {
+        self.validate_dock_floating_back(surface, floating, Some((target_node, zone)))
+            .map(|_| ())
+    }
+    #[allow(clippy::type_complexity)]
+    fn validate_dock_floating_back(
+        &self,
+        surface: SurfaceId,
+        floating: FloatingId,
+        target: Option<(NodeId, DropZone)>,
+    ) -> Result<
+        (
+            NodeId,
+            SurfaceId,
+            Option<(NodeId, DropZone)>,
+            Option<DockReturnAnchor>,
+        ),
+        DockError,
+    > {
+        let source = DragSource::Floating(floating);
+        self.can_drag(source)?;
+        let float_root = self
+            .floating_root(surface, floating)
+            .ok_or(DockError::UnknownFloating(floating))?;
+        let payload_node = self
+            .tree
+            .roots
+            .get(&float_root)
+            .ok_or(DockError::UnknownRoot(float_root))?
+            .node;
+        if target.is_none()
+            && let Some(anchor) = self.valid_return_anchor(surface, floating, float_root)
+        {
+            return Ok((payload_node, anchor.surface, None, Some(anchor)));
+        }
         let (destination, target) = if let Some((node, zone)) = target {
             let (destination, root) = self
                 .tree
@@ -447,7 +490,7 @@ impl Dockspace {
         } else {
             (surface, self.preferred_main_dock_target(source, surface)?)
         };
-        self.dock_payload_back(payload_node, destination, target)
+        Ok((payload_node, destination, target, None))
     }
 
     fn valid_return_anchor(

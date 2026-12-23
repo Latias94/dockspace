@@ -2,14 +2,66 @@
 
 use std::collections::BTreeMap;
 
-use super::measure::{NodeMemo, RootChrome, precompute_grid_shapes, premeasure_node};
-use super::{FastMap, LayoutMetrics, ResolvedGridShape, SurfaceLayout, fast_map_with_capacity};
+use super::measure::{RootChrome, precompute_grid_shapes, premeasure_node};
+use super::{LayoutMetrics, ResolvedGridShape, SurfaceLayout, buffers::SolverScratch};
 use crate::error::DockError;
 use crate::geometry::{Axis, DockSide, LayoutDirection, LogicalPoint, LogicalRect, LogicalSize};
 use crate::ids::NodeId;
 use crate::model::GridShape;
 use crate::policy::{DockPolicy, LayoutConfig};
 use crate::tree::{EdgeDock, NodeKind, Root, Surface, WorkspaceTree};
+
+// At most one drawer per logical side. Delay array initialization until the first value.
+#[derive(Clone, Copy)]
+pub(super) struct Sides<T: Copy> {
+    slots: Option<[T; 4]>,
+    len: usize,
+}
+
+impl<T: Copy> Default for Sides<T> {
+    fn default() -> Self {
+        Self {
+            slots: None,
+            len: 0,
+        }
+    }
+}
+
+impl<T: Copy> Sides<T> {
+    fn push(&mut self, value: T) {
+        self.slots.get_or_insert([value; 4])[self.len] = value;
+        self.len += 1;
+    }
+}
+
+impl<T: Copy> std::ops::Deref for Sides<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.slots.as_ref().map_or(&[], |a| &a[..self.len])
+    }
+}
+
+impl<T: Copy> std::ops::DerefMut for Sides<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.slots.as_mut().map_or(&mut [], |a| &mut a[..self.len])
+    }
+}
+
+impl<T: Copy> Extend<T> for Sides<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for v in iter {
+            self.push(v);
+        }
+    }
+}
+
+impl<T: Copy> FromIterator<T> for Sides<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut out = Self::default();
+        out.extend(iter);
+        out
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Drawer<'a> {
@@ -37,11 +89,7 @@ impl Drawer<'_> {
     }
 }
 
-pub(super) struct MeasuredMain {
-    pub(super) shapes: BTreeMap<NodeId, ResolvedGridShape>,
-    pub(super) memo: FastMap<NodeId, NodeMemo>,
-}
-
+#[derive(Clone, Copy)]
 pub(crate) struct EdgeDockPlacement<'a> {
     pub(super) dock: &'a EdgeDock,
     pub(super) open: bool,
@@ -50,11 +98,11 @@ pub(crate) struct EdgeDockPlacement<'a> {
 }
 
 pub(crate) struct EdgeDockBudget<'a> {
-    pub(super) placements: Vec<EdgeDockPlacement<'a>>,
+    pub(super) placements: Sides<EdgeDockPlacement<'a>>,
     pub(super) main_bounds: LogicalRect,
-    pub(super) main: Option<MeasuredMain>,
+
     pub(super) min_required_size: LogicalSize,
-    pub(super) auto_collapsed: Vec<DockSide>,
+    pub(super) auto_collapsed: Sides<DockSide>,
     pub(super) overflowed: bool,
 }
 
@@ -172,7 +220,7 @@ impl Extents {
 }
 
 struct Partition<'a> {
-    placements: Vec<EdgeDockPlacement<'a>>,
+    placements: Sides<EdgeDockPlacement<'a>>,
     main_bounds: LogicalRect,
 }
 
@@ -218,7 +266,7 @@ fn partition<'a>(
     minimum_only: bool,
 ) -> Result<Partition<'a>, DockError> {
     let mut main_bounds = bounds;
-    let mut placements = Vec::with_capacity(drawers.len());
+    let mut placements = Sides::default();
     for (index, &drawer) in drawers.iter().enumerate() {
         let side = drawer.dock.side;
         let axis = side.axis();
@@ -277,14 +325,14 @@ struct MainMeasure<'a> {
     frozen_grids: &'a BTreeMap<NodeId, ResolvedGridShape>,
     has_grid: bool,
     has_auto_grid: bool,
-    main: Option<MeasuredMain>,
+    scratch: &'a mut SolverScratch,
 }
 
 #[derive(Clone)]
-struct Sample {
+pub(super) struct Sample {
     extent: f64,
     demand: Extents,
-    shapes: BTreeMap<NodeId, ResolvedGridShape>,
+    shapes: std::ops::Range<usize>,
 }
 
 impl MainMeasure<'_> {
@@ -293,9 +341,10 @@ impl MainMeasure<'_> {
             return Extents::default();
         };
         let chrome = RootChrome::new(self.surface, root);
-        let mut shapes = BTreeMap::new();
+        let shapes = &mut self.scratch.root_shapes;
+        shapes.clear();
         if self.has_grid {
-            shapes.clone_from(self.frozen_grids);
+            shapes.extend(self.frozen_grids);
             precompute_grid_shapes(
                 self.tree,
                 self.policy,
@@ -304,16 +353,13 @@ impl MainMeasure<'_> {
                 root.node,
                 offered,
                 self.metrics,
-                &mut shapes,
+                shapes,
             );
         }
-        let measured = self.main.get_or_insert_with(|| MeasuredMain {
-            shapes: BTreeMap::new(),
-            memo: fast_map_with_capacity(self.tree.nodes.len()),
-        });
-        if measured.memo.is_empty() || measured.shapes != shapes {
-            measured.shapes = shapes;
-            measured.memo.clear();
+        let memo = &mut self.scratch.main_memo;
+        if memo.is_empty() || self.scratch.main_shapes != *shapes {
+            std::mem::swap(&mut self.scratch.main_shapes, shapes);
+            memo.clear();
             premeasure_node(
                 self.tree,
                 self.policy,
@@ -321,12 +367,13 @@ impl MainMeasure<'_> {
                 chrome,
                 root.node,
                 self.metrics,
-                &measured.shapes,
+                &|id| self.scratch.main_shapes.get(&id).copied(),
                 offered,
-                &mut measured.memo,
+                memo,
+                &mut self.scratch.work.limits,
             );
         }
-        let bounds = measured.memo[&root.node].bounds;
+        let bounds = memo[&root.node].bounds;
         Extents {
             width: bounds.min_w.max(self.config.minimum_pane_size.width()),
             height: bounds.min_h.max(self.config.minimum_pane_size.height()),
@@ -372,28 +419,38 @@ fn fit_intermediate_drawers<'a>(
                     false,
                 )
             };
-            let mut sample = |extent| -> Result<Sample, DockError> {
+            measure.scratch.samples.clear();
+            measure.scratch.ranges.clear();
+            let sample = |extent, measure: &mut MainMeasure<'_>| -> Result<Sample, DockError> {
                 let candidate = make_partition(extent)?;
                 let demand = measure.demand(candidate.main_bounds);
-                let shapes = measure
-                    .main
-                    .as_ref()
-                    .map_or_else(BTreeMap::new, |main| main.shapes.clone());
+                let values = &mut measure.scratch.samples;
+                let start = values.len();
+                values.extend(
+                    measure
+                        .scratch
+                        .main_shapes
+                        .iter()
+                        .map(|(&id, &shape)| (id, shape)),
+                );
+                values[start..].sort_unstable_by_key(|e| e.0);
+                let shapes = start..values.len();
                 Ok(Sample {
                     extent,
                     demand,
                     shapes,
                 })
             };
-            let mut ranges = vec![(sample(lo)?, sample(hi)?)];
-            while let Some((low, high)) = ranges.pop() {
+            let first = (sample(lo, measure)?, sample(hi, measure)?);
+            measure.scratch.ranges.push(first);
+            while let Some((low, high)) = measure.scratch.ranges.pop() {
                 for probe in [&low, &high] {
                     if probe.demand.axis(cross) <= cross_extent + 1e-6
                         && required_size(probe.demand, drawers).fits(bounds)
                     {
                         let extent = probe.extent.max(probe.demand.axis(axis));
                         if extent <= high.extent {
-                            let candidate = sample(extent)?;
+                            let candidate = sample(extent, measure)?;
                             let fit = Fit::new(
                                 make_partition(extent)?,
                                 candidate.demand,
@@ -408,16 +465,17 @@ fn fit_intermediate_drawers<'a>(
                 }
                 // Within a constant cross-axis extent, equal shapes have identical minimums.
                 let mid = f64::midpoint(low.extent, high.extent);
-                if low.shapes == high.shapes
+                if measure.scratch.samples[low.shapes.clone()]
+                    == measure.scratch.samples[high.shapes.clone()]
                     || high.extent - low.extent <= 1e-6
                     || mid <= low.extent
                     || mid >= high.extent
                 {
                     continue;
                 }
-                let middle = sample(mid)?;
-                ranges.push((middle.clone(), high));
-                ranges.push((low, middle));
+                let middle = sample(mid, measure)?;
+                measure.scratch.ranges.push((middle.clone(), high));
+                measure.scratch.ranges.push((low, middle));
             }
         }
     }
@@ -486,24 +544,24 @@ fn fit_auto_collapses<'a>(
     bounds: LogicalRect,
     direction: LayoutDirection,
     measure: &mut MainMeasure<'_>,
-) -> Result<Option<(Fit<'a>, Vec<DockSide>)>, DockError> {
+) -> Result<Option<(Fit<'a>, Sides<DockSide>)>, DockError> {
     let collapsible = |side| {
         drawers
             .iter()
             .position(|d| d.dock.side == side && d.open && d.dock.auto_collapse_below_main_min)
     };
-    let horizontal: Vec<_> = [DockSide::Right, DockSide::Left]
+    let horizontal: Sides<_> = [DockSide::Right, DockSide::Left]
         .into_iter()
         .filter_map(collapsible)
         .collect();
-    let vertical: Vec<_> = [DockSide::Bottom, DockSide::Top]
+    let vertical: Sides<_> = [DockSide::Bottom, DockSide::Top]
         .into_iter()
         .filter_map(collapsible)
         .collect();
     for count in 1..=horizontal.len() + vertical.len() {
         for h_count in (count.saturating_sub(vertical.len())..=count.min(horizontal.len())).rev() {
-            let mut candidate = drawers.to_vec();
-            let mut collapsed = Vec::with_capacity(count);
+            let mut candidate: Sides<_> = drawers.iter().copied().collect();
+            let mut collapsed = Sides::default();
             for &index in horizontal[..h_count]
                 .iter()
                 .chain(&vertical[..count - h_count])
@@ -532,8 +590,11 @@ pub(crate) fn solve_edge_dock_budget<'a>(
     metrics: &dyn LayoutMetrics,
     frozen: &FrozenLayout,
     resize: Option<(DockSide, f64)>,
+    scratch: &mut SolverScratch,
 ) -> Result<EdgeDockBudget<'a>, DockError> {
-    let (mut drawers, mut islands): (Vec<_>, Vec<_>) = [
+    scratch.main_memo.clear();
+    scratch.work.limits.clear();
+    let (mut drawers, mut islands): (Sides<_>, Sides<_>) = [
         DockSide::Left,
         DockSide::Right,
         DockSide::Top,
@@ -580,7 +641,7 @@ pub(crate) fn solve_edge_dock_budget<'a>(
                 }
             )
         }),
-        main: None,
+        scratch,
     };
 
     let (mut fit, min_required_size, auto_collapsed) = if let Some(saved) = &frozen.budget
@@ -613,18 +674,20 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         (
             Fit::new(partition, demand, &drawers, bounds),
             saved.min_required_size,
-            saved.auto_collapsed.clone(),
+            saved.auto_collapsed.iter().copied().collect(),
         )
     } else {
         negotiate_drawers(&mut drawers, bounds, direction, &mut measure)?
     };
     let stage = fit.partition.main_bounds.inset(config.island_inset)?;
     let overlay = partition(&islands, stage, direction, Extents::default(), false)?;
-    fit.partition.placements.extend(overlay.placements);
+    fit.partition
+        .placements
+        .extend(overlay.placements.iter().copied());
     Ok(EdgeDockBudget {
         placements: fit.partition.placements,
         main_bounds: fit.partition.main_bounds,
-        main: measure.main,
+
         min_required_size,
         auto_collapsed,
         overflowed: fit.overflowed,
@@ -636,14 +699,14 @@ fn negotiate_drawers<'a>(
     bounds: LogicalRect,
     direction: LayoutDirection,
     measure: &mut MainMeasure<'_>,
-) -> Result<(Fit<'a>, LogicalSize, Vec<DockSide>), DockError> {
+) -> Result<(Fit<'a>, LogicalSize, Sides<DockSide>), DockError> {
     let mut fit = fit_open_drawers(drawers, bounds, direction, measure)?;
     let config = measure.config;
     let min_required_size = LogicalSize::new(
         (fit.required.width + config.surface_padding.horizontal()).min(f64::MAX),
         (fit.required.height + config.surface_padding.vertical()).min(f64::MAX),
     )?;
-    let mut auto_collapsed = Vec::new();
+    let mut auto_collapsed = Sides::default();
     if fit.overflowed
         && measure.has_auto_grid
         && let Some((candidate, collapsed)) =

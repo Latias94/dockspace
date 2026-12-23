@@ -1,0 +1,168 @@
+//! Paint order, visible geometry and opaque hit arbitration.
+use super::{
+    DockSide, FloatingId, LogicalPoint, LogicalRect, NodeId, ResizeEdge, RootId, SolvedEdgeDock,
+    SolvedFloating, SolvedJunction, SolvedSplitter, SolvedTree, SurfaceHitOwner, SurfaceLayout,
+};
+/// One borrowed paint layer. Closed strips and empty main areas have no content tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceLayerRef<'a> {
+    /// Paint and hit-test identity.
+    pub owner: SurfaceHitOwner,
+    /// Root identity, absent for an empty main area.
+    pub root: Option<RootId>,
+    /// Unclipped frame bounds.
+    pub bounds: LogicalRect,
+    /// Visible frame bounds.
+    pub clip_bounds: LogicalRect,
+    /// Rendered content, if present.
+    pub tree: Option<&'a SolvedTree>,
+    /// Floating metadata, if applicable.
+    pub floating: Option<&'a SolvedFloating>,
+    /// Drawer metadata, if applicable.
+    pub edge_dock: Option<&'a SolvedEdgeDock>,
+}
+
+/// Topmost operable resize control under a surface-local point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SurfaceResizeHit<'a> {
+    /// A floating resize edge or corner.
+    Floating(FloatingId, ResizeEdge),
+    /// Drawer handle.
+    EdgeDock(DockSide),
+    /// Intersection of multiple dividers.
+    Junction(&'a SolvedJunction),
+    /// Single divider.
+    Splitter(&'a SolvedSplitter),
+}
+
+impl SurfaceLayout {
+    /// Layers in back-to-front order, including visible collapsed strips.
+    pub fn layers(&self) -> impl DoubleEndedIterator<Item = SurfaceLayerRef<'_>> + '_ {
+        let drawers = |island| {
+            self.edge_docks
+                .iter()
+                .filter(move |d| {
+                    d.is_island() == island && (d.open || d.collapsed_strip_bounds.is_some())
+                })
+                .map(|d| SurfaceLayerRef {
+                    owner: d.owner(),
+                    root: Some(d.root),
+                    bounds: d.bounds,
+                    clip_bounds: d.bounds,
+                    tree: d.tree.as_ref().filter(|_| d.open),
+                    floating: None,
+                    edge_dock: Some(d),
+                })
+        };
+        let main = SurfaceLayerRef {
+            owner: SurfaceHitOwner::Main,
+            root: self.main_root,
+            bounds: self.main_bounds,
+            clip_bounds: self.main_bounds,
+            tree: self.main.as_ref(),
+            floating: None,
+            edge_dock: None,
+        };
+        drawers(false)
+            .chain(std::iter::once(main))
+            .chain(drawers(true))
+            .chain(self.contained.iter().map(|f| SurfaceLayerRef {
+                owner: SurfaceHitOwner::Floating(f.id),
+                root: Some(f.root),
+                bounds: f.outer_bounds,
+                clip_bounds: f.clip_bounds,
+                tree: Some(&f.tree),
+                floating: Some(f),
+                edge_dock: None,
+            }))
+    }
+
+    /// Layers in pointer hit-test order.
+    pub fn layers_front_to_back(&self) -> impl Iterator<Item = SurfaceLayerRef<'_>> + '_ {
+        self.layers().rev()
+    }
+
+    /// Clipped header if it is visible through the upper layers.
+    pub fn visible_header_bounds(&self, node: NodeId) -> Option<LogicalRect> {
+        self.tabs(node)?
+            .header_clip_bounds
+            .filter(|_| self.has_visible_tab_header(node))
+    }
+
+    /// Drawer presenting the specified root.
+    pub fn edge_dock_for_root(&self, root: RootId) -> Option<&SolvedEdgeDock> {
+        self.edge_docks.iter().find(|d| d.root == root)
+    }
+
+    /// Floating frame by stable identity.
+    pub fn floating(&self, id: FloatingId) -> Option<&SolvedFloating> {
+        self.contained.iter().find(|f| f.id == id)
+    }
+
+    /// Rendered layer containing a node.
+    pub fn layer_for_node(&self, node: NodeId) -> Option<SurfaceLayerRef<'_>> {
+        self.layers()
+            .find(|l| l.tree.is_some_and(|t| t.node_bounds.contains_key(&node)))
+    }
+
+    /// Resolves resize controls in paint order. Opaque interiors block lower layers.
+    pub fn resize_target_at(&self, point: LogicalPoint) -> Option<SurfaceResizeHit<'_>> {
+        self.resize_target_at_excluding(point, None)
+    }
+
+    /// Resolves resize controls after removing one root from hit testing.
+    pub fn resize_target_at_excluding(
+        &self,
+        point: LogicalPoint,
+        excluded_root: Option<RootId>,
+    ) -> Option<SurfaceResizeHit<'_>> {
+        fn interior(
+            layer: SurfaceLayerRef<'_>,
+            point: LogicalPoint,
+        ) -> Option<SurfaceResizeHit<'_>> {
+            let tree = layer.tree?;
+            tree.junction_at(point)
+                .map(SurfaceResizeHit::Junction)
+                .or_else(|| tree.splitter_at(point).map(SurfaceResizeHit::Splitter))
+        }
+        if !self.bounds.contains(point) {
+            return None;
+        }
+        let layers = || {
+            self.layers_front_to_back()
+                .filter(|l| excluded_root.is_none() || l.root != excluded_root)
+        };
+        for layer in layers() {
+            match layer.owner {
+                SurfaceHitOwner::Main | SurfaceHitOwner::DockedEdge(_) => break,
+                _ => {}
+            }
+            if let Some(f) = layer.floating
+                && let Some(edge) = f.resize_edge_at(point)
+            {
+                return Some(SurfaceResizeHit::Floating(f.id, edge));
+            }
+            if let Some(d) = layer.edge_dock
+                && d.resize_handle.is_some_and(|r| r.contains(point))
+            {
+                return Some(SurfaceResizeHit::EdgeDock(d.side));
+            }
+            if layer.clip_bounds.contains(point) {
+                return interior(layer, point);
+            }
+        }
+        for dock in self
+            .edge_docks
+            .iter()
+            .rev()
+            .filter(|d| !d.is_island() && Some(d.root) != excluded_root)
+        {
+            if dock.resize_handle.is_some_and(|r| r.contains(point)) {
+                return Some(SurfaceResizeHit::EdgeDock(dock.side));
+            }
+        }
+        layers()
+            .find(|l| l.clip_bounds.contains(point))
+            .and_then(|l| interior(l, point))
+    }
+}

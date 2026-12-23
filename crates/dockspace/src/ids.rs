@@ -279,7 +279,7 @@ impl JunctionId {
     /// Creates a canonical junction identifier by sorting and deduplicating incident arms.
     #[must_use]
     pub fn new(root: RootId, mut arms: Vec<SplitterId>) -> Self {
-        arms.sort();
+        arms.sort_unstable();
         arms.dedup();
         Self { root, arms }
     }

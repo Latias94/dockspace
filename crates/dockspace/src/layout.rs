@@ -16,9 +16,15 @@ use crate::{DragSource, LogicalPoint};
 
 #[cfg(feature = "motion")]
 mod animation;
+mod buffers;
+pub use buffers::SolveBuffers;
+pub(crate) use buffers::SolverScratch;
+pub(crate) use buffers::{Cached as CachedMetrics, GestureLayout};
 mod edge_docks;
 mod guides;
 mod junctions;
+mod layers;
+pub use layers::{SurfaceLayerRef, SurfaceResizeHit};
 mod measure;
 mod solve_tree;
 mod tracks;
@@ -29,7 +35,7 @@ pub(crate) use edge_docks::{FrozenLayout, solve_edge_dock_budget};
 pub(crate) use guides::{
     LocalDropZones, build_local_drop_guides, build_outer_root_guides, compute_zone_preview,
 };
-pub(crate) use measure::{RootChrome, compute_grid_track_bounds, measure_node_bounds};
+pub(crate) use measure::RootChrome;
 
 use junctions::detect_junctions;
 use measure::{apply_content_insets, clamp_leaf_bounds, precompute_grid_shapes, premeasure_node};
@@ -85,11 +91,33 @@ pub struct FloatingChromeQuery<'a> {
     pub title: Option<&'a str>,
 }
 
+/// Context for a content viewport in the rendered tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PaneSizingQuery {
+    /// Application item.
+    pub item: ItemId,
+    /// Hosting surface.
+    pub surface: SurfaceId,
+    /// Owning root.
+    pub root: RootId,
+    /// Immediate pane or tabs container.
+    pub node: NodeId,
+    /// Rendered in a floating layer.
+    pub is_floating: bool,
+    /// Rendered in a zoomed subtree.
+    pub is_zoomed: bool,
+    /// Owning drawer side, if any.
+    pub edge_dock: Option<DockSide>,
+}
 /// Host-supplied pane sizing constraints and container chrome insets.
 ///
 /// Hosts never need to measure font or tab-text widths in core; they only declare
 /// container chrome bands (e.g. tab bar height) and per-item [`PaneSizing`].
 pub trait LayoutMetrics {
+    /// Resolves sizing for this rendered context, falling back to item-only metrics.
+    fn pane_sizing_for(&self, query: PaneSizingQuery) -> PaneSizing {
+        self.pane_sizing(query.item)
+    }
     /// Returns sizing constraints (`min`, `max`, `preferred`) for `item`'s content viewport.
     fn pane_sizing(&self, _item: ItemId) -> PaneSizing {
         PaneSizing::default()
@@ -256,6 +284,10 @@ pub fn resolve_tab_gap_index(
 /// Solved layout for one active application pane viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolvedPane {
+    /// Host constraints used by this frame.
+    pub sizing: PaneSizing,
+    /// Whether the content slot falls short of the host minimum before clamping.
+    pub overflowed: bool,
     /// Application item identity.
     pub item: ItemId,
     /// Immediate container node (`Pane` or `Tabs`).
@@ -317,6 +349,7 @@ pub(crate) struct SolvedGridEmptyCell {
 /// Solved geometry for one root subtree (main area, edge dock, or floating root).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolvedTree {
+    measured: FastMap<NodeId, measure::ResolvedBounds>,
     /// Owning root bounds.
     pub bounds: Option<LogicalRect>,
     /// Visible `Tabs` containers in paint order.
@@ -682,6 +715,9 @@ pub struct SurfaceLayout {
 }
 
 impl SurfaceLayout {
+    pub(crate) fn measured(&self, id: NodeId) -> Option<measure::ResolvedBounds> {
+        self.trees().find_map(|t| t.measured.get(&id).copied())
+    }
     pub(crate) fn grid_shapes(
         &self,
         frozen: &BTreeMap<NodeId, ResolvedGridShape>,
@@ -839,41 +875,36 @@ impl SurfaceLayout {
         owner: SurfaceHitOwner,
         excluded_source: Option<DragSource>,
     ) -> bool {
-        let mut visible = Vec::new();
-        for cover in self.upper_layer_bounds(owner, excluded_source) {
-            if rect.intersect(cover).is_none() {
-                continue;
-            }
-            if visible.is_empty() {
-                visible.push(rect);
-            }
-            for index in (0..visible.len()).rev() {
-                let piece = visible[index];
-                let Some(hit) = piece.intersect(cover) else {
-                    continue;
-                };
-                visible.swap_remove(index);
-                let mut keep = |left, top, right, bottom| {
-                    if left < right && top < bottom {
-                        visible.push(
-                            LogicalRect::from_min_max(
-                                LogicalPoint::new(left, top).expect("validated corner"),
-                                LogicalPoint::new(right, bottom).expect("validated corner"),
-                            )
-                            .expect("ordered corners"),
-                        );
+        // Sweep the vertical slabs formed by cover edges. Within a slab the union
+        // is constant, so advancing through overlapping Y intervals proves coverage.
+        let covers = || {
+            self.upper_layer_bounds(owner, excluded_source)
+                .filter_map(|r| rect.intersect(r))
+        };
+        let mut x = rect.x();
+        while x < rect.max().x() {
+            let mut next = rect.max().x();
+            let mut y = rect.y();
+            while y < rect.max().y() {
+                let mut end = y;
+                for cover in covers() {
+                    if cover.x() > x {
+                        next = next.min(cover.x());
+                    } else if cover.max().x() > x {
+                        next = next.min(cover.max().x());
+                        if cover.y() <= y {
+                            end = end.max(cover.max().y());
+                        }
                     }
-                };
-                keep(piece.x(), piece.y(), hit.x(), piece.max().y());
-                keep(hit.max().x(), piece.y(), piece.max().x(), piece.max().y());
-                keep(hit.x(), piece.y(), hit.max().x(), hit.y());
-                keep(hit.x(), hit.max().y(), hit.max().x(), piece.max().y());
+                }
+                if end <= y {
+                    return false;
+                }
+                y = end;
             }
-            if visible.is_empty() {
-                return true;
-            }
+            x = next;
         }
-        false
+        rect.width() > 0. && rect.height() > 0.
     }
 
     /// Iterates every active [`SolvedPane`] across edge docks, main tree, and contained floats in paint order.
@@ -1054,14 +1085,25 @@ pub(crate) fn solve_surface(
     metrics: &dyn LayoutMetrics,
     frozen: &FrozenLayout,
 ) -> Result<SurfaceLayout, DockError> {
-    solve_surface_with_title_heights(
-        tree, policy, config, surface_id, bounds, direction, metrics, frozen,
+    let mut buffers = SolveBuffers::default();
+    let cached = buffers.cache.begin(metrics);
+    solve_surface_into(
+        tree,
+        policy,
+        config,
+        surface_id,
+        bounds,
+        direction,
+        &cached,
+        frozen,
+        &mut buffers.scratch,
+        None,
+        &mut buffers.heights,
     )
-    .map(|(layout, _)| layout)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn solve_surface_with_title_heights(
+pub(crate) fn solve_surface_into(
     tree: &WorkspaceTree,
     policy: &DockPolicy,
     config: &LayoutConfig,
@@ -1070,7 +1112,15 @@ pub(crate) fn solve_surface_with_title_heights(
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
     frozen: &FrozenLayout,
-) -> Result<(SurfaceLayout, Vec<(FloatingId, f64)>), DockError> {
+    scratch: &mut buffers::SolverScratch,
+    mut previous: Option<SurfaceLayout>,
+    title_heights: &mut Vec<(FloatingId, f64)>,
+) -> Result<SurfaceLayout, DockError> {
+    title_heights.clear();
+    let old_main = previous
+        .as_mut()
+        .and_then(|layout| layout.main.take())
+        .unwrap_or_default();
     let frozen_grids = &frozen.grids;
     let surface = tree
         .surfaces
@@ -1081,36 +1131,44 @@ pub(crate) fn solve_surface_with_title_heights(
     let bounds = offered.inset(config.surface_padding)?;
     if let Some(zoom) = surface.zoomed {
         let mut main_root = None;
-        let mut solved_main = SolvedTree {
-            bounds: Some(bounds),
-            ..SolvedTree::default()
-        };
+        let mut solved_main = old_main;
+        let work = &mut scratch.work;
+        work.begin(&mut solved_main, bounds);
         let mut overflowed = false;
         let mut req_w = 0.0_f64;
         let mut req_h = 0.0_f64;
         match zoom {
-            ZoomTarget::Node(node_id) => {
-                if let Some((_, root_id)) = tree.find_surface_and_root_of_node(node_id)
-                    && let Some(root) = tree.roots.get(&root_id)
-                {
+            ZoomTarget::Node(_) | ZoomTarget::Root(_) => {
+                let target = match zoom {
+                    ZoomTarget::Node(node) => tree
+                        .find_surface_and_root_of_node(node)
+                        .map(|(_, root)| (root, node)),
+                    ZoomTarget::Root(root) => tree.roots.get(&root).map(|r| (root, r.node)),
+                    ZoomTarget::Item(_) => None,
+                };
+                if let Some((root_id, node)) = target {
+                    let root = &tree.roots[&root_id];
                     main_root = Some(root_id);
                     let chrome = RootChrome::new(surface, root);
-                    let has_any_grid = tree
-                        .nodes
-                        .values()
-                        .any(|n| matches!(n.kind, NodeKind::Grid { .. }));
-                    let shapes = if has_any_grid {
-                        let mut s = frozen_grids.clone();
-                        precompute_grid_shapes(
-                            tree, policy, config, chrome, node_id, bounds, metrics, &mut s,
-                        );
-                        s
-                    } else {
-                        BTreeMap::new()
-                    };
-                    let mut memo = fast_map_with_capacity(tree.nodes.len());
+                    let shapes = &mut scratch.main_shapes;
+                    shapes.clear();
+                    shapes.extend(frozen_grids);
+                    precompute_grid_shapes(
+                        tree, policy, config, chrome, node, bounds, metrics, shapes,
+                    );
+                    let memo = &mut scratch.main_memo;
+                    memo.clear();
                     let mb = premeasure_node(
-                        tree, policy, config, chrome, node_id, metrics, &shapes, bounds, &mut memo,
+                        tree,
+                        policy,
+                        config,
+                        chrome,
+                        node,
+                        metrics,
+                        &|id| shapes.get(&id).copied(),
+                        bounds,
+                        memo,
+                        &mut work.limits,
                     )
                     .bounds;
                     req_w = mb.min_w;
@@ -1120,19 +1178,21 @@ pub(crate) fn solve_surface_with_title_heights(
                         policy,
                         config,
                         chrome,
-                        node_id,
+                        node,
                         root.allocation,
                         bounds,
                         bounds,
                         direction,
                         metrics,
-                        &shapes,
-                        &memo,
+                        shapes,
+                        memo,
                         &mut solved_main,
                         &mut overflowed,
+                        work,
                     )?;
                 }
             }
+
             ZoomTarget::Item(item_id) => {
                 if let Some(loc) = tree.item_location(item_id)
                     && loc.surface == surface.id
@@ -1144,7 +1204,7 @@ pub(crate) fn solve_surface_with_title_heights(
                         chrome.query(loc.node, ContainerChromeKind::Pane, Some(item_id), 1, false),
                         config,
                     );
-                    let sizing = metrics.pane_sizing(item_id);
+                    let sizing = metrics.pane_sizing_for(chrome.pane(loc.node, item_id));
                     req_w = (sizing.width().minimum() + insets.horizontal()).min(f64::MAX);
                     req_h = (sizing.height().minimum() + insets.vertical()).min(f64::MAX);
                     if req_w > bounds.width() + 0.5 || req_h > bounds.height() + 0.5 {
@@ -1153,9 +1213,11 @@ pub(crate) fn solve_surface_with_title_heights(
                     let slot = apply_content_insets(bounds, insets)?;
                     let content = clamp_leaf_bounds(slot, sizing, config.overflow_policy)?;
                     let content_clip = content.clamp_to(slot.clamp_to(bounds));
-                    solved_main.node_bounds.insert(loc.node, bounds);
+                    work.record(&mut solved_main, loc.node, bounds);
                     solved_main.panes.push(SolvedPane {
                         item: item_id,
+                        sizing,
+                        overflowed: solve_tree::pane_overflows(slot, sizing),
                         node: loc.node,
                         root: loc.root,
                         tabs_node: None,
@@ -1165,88 +1227,53 @@ pub(crate) fn solve_surface_with_title_heights(
                     });
                 }
             }
-            ZoomTarget::Root(root_id) => {
-                if let Some(root) = tree.roots.get(&root_id) {
-                    main_root = Some(root_id);
-                    let chrome = RootChrome::new(surface, root);
-                    let has_any_grid = tree
-                        .nodes
-                        .values()
-                        .any(|n| matches!(n.kind, NodeKind::Grid { .. }));
-                    let shapes = if has_any_grid {
-                        let mut s = frozen_grids.clone();
-                        precompute_grid_shapes(
-                            tree, policy, config, chrome, root.node, bounds, metrics, &mut s,
-                        );
-                        s
-                    } else {
-                        BTreeMap::new()
-                    };
-                    let mut memo = fast_map_with_capacity(tree.nodes.len());
-                    let mb = premeasure_node(
-                        tree, policy, config, chrome, root.node, metrics, &shapes, bounds,
-                        &mut memo,
-                    )
-                    .bounds;
-                    req_w = mb.min_w;
-                    req_h = mb.min_h;
-                    solve_node(
-                        tree,
-                        policy,
-                        config,
-                        chrome,
-                        root.node,
-                        root.allocation,
-                        bounds,
-                        bounds,
-                        direction,
-                        metrics,
-                        &shapes,
-                        &memo,
-                        &mut solved_main,
-                        &mut overflowed,
-                    )?;
-                }
-            }
         }
         overflowed |= bounds.width() + 1e-6 < req_w || bounds.height() + 1e-6 < req_h;
-        detect_junctions(&mut solved_main, config);
+        work.finish(&mut solved_main, config);
         let min_required_size = LogicalSize::new(
             (req_w.max(0.0) + config.surface_padding.horizontal()).min(f64::MAX),
             (req_h.max(0.0) + config.surface_padding.vertical()).min(f64::MAX),
         )
         .unwrap_or_else(|_| LogicalSize::new(0.0, 0.0).expect("zero size"));
-        return Ok((
-            SurfaceLayout {
-                surface: surface_id,
-                bounds: offered,
-                padded_bounds: bounds,
-                direction,
-                main_bounds: bounds,
-                zoomed: Some(zoom),
-                edge_docks: Vec::new(),
-                main_root,
-                main: Some(solved_main),
-                contained: Vec::new(),
-                overlay: None,
-                motion_active: false,
-                overflowed,
-                min_required_size,
-                auto_collapsed_edge_docks: Vec::new(),
-            },
-            Vec::new(),
-        ));
+        return Ok(SurfaceLayout {
+            surface: surface_id,
+            bounds: offered,
+            padded_bounds: bounds,
+            direction,
+            main_bounds: bounds,
+            zoomed: Some(zoom),
+            edge_docks: Vec::new(),
+            main_root,
+            main: Some(solved_main),
+            contained: Vec::new(),
+            overlay: None,
+            motion_active: false,
+            overflowed,
+            min_required_size,
+            auto_collapsed_edge_docks: Vec::new(),
+        });
     }
 
     let budget = solve_edge_dock_budget(
-        tree, policy, config, surface, bounds, direction, metrics, frozen, None,
+        tree, policy, config, surface, bounds, direction, metrics, frozen, None, scratch,
     )?;
     let main_bounds = budget.main_bounds;
     let mut overflowed = budget.overflowed;
-    let mut solved_edge_docks = Vec::with_capacity(budget.placements.len());
-    for placement in budget.placements {
+    let mut solved_edge_docks = previous
+        .as_mut()
+        .map(|l| std::mem::take(&mut l.edge_docks))
+        .unwrap_or_default();
+    for (index, placement) in budget.placements.iter().enumerate() {
         let side = placement.dock.side;
-        solved_edge_docks.push(build_solved_edge_dock(
+        // Motion can reorder drawers while they switch between island and docked modes.
+        if let Some(offset) = solved_edge_docks[index..]
+            .iter()
+            .position(|d| d.side == side)
+        {
+            solved_edge_docks.swap(index, index + offset);
+        }
+        let old = solved_edge_docks.get_mut(index).and_then(|d| d.tree.take());
+        let solved = build_solved_edge_dock(
             tree,
             policy,
             config,
@@ -1266,16 +1293,19 @@ pub(crate) fn solve_surface_with_title_heights(
             metrics,
             frozen_grids,
             &mut overflowed,
-        )?);
+            scratch,
+            old,
+        )?;
+        if let Some(slot) = solved_edge_docks.get_mut(index) {
+            *slot = solved;
+        } else {
+            solved_edge_docks.push(solved);
+        }
     }
-
-    let main = if let Some(measured) = budget.main
-        && let Some(root) = surface.main_root.and_then(|id| tree.roots.get(&id))
-    {
-        let mut solved = SolvedTree {
-            bounds: Some(main_bounds),
-            ..SolvedTree::default()
-        };
+    solved_edge_docks.truncate(budget.placements.len());
+    let main = if let Some(root) = surface.main_root.and_then(|id| tree.roots.get(&id)) {
+        let mut solved = old_main;
+        scratch.work.begin(&mut solved, main_bounds);
         solve_node(
             tree,
             policy,
@@ -1287,12 +1317,13 @@ pub(crate) fn solve_surface_with_title_heights(
             main_bounds,
             direction,
             metrics,
-            &measured.shapes,
-            &measured.memo,
+            &scratch.main_shapes,
+            &scratch.main_memo,
             &mut solved,
             &mut overflowed,
+            &mut scratch.work,
         )?;
-        detect_junctions(&mut solved, config);
+        scratch.work.finish(&mut solved, config);
         Some(solved)
     } else {
         None
@@ -1300,12 +1331,23 @@ pub(crate) fn solve_surface_with_title_heights(
 
     // 4. Solve contained floating roots in back-to-front Z-order.
     let float_count = surface.contained.len();
-    let mut contained = Vec::with_capacity(float_count);
-    let mut title_heights = Vec::with_capacity(float_count);
+    let mut contained = previous
+        .as_mut()
+        .map(|l| std::mem::take(&mut l.contained))
+        .unwrap_or_default();
     for (z_order, fl) in surface.contained.iter().enumerate() {
         let Some(root) = tree.roots.get(&fl.root) else {
             continue;
         };
+        let index = title_heights.len();
+        if let Some(offset) = contained[index..].iter().position(|f| f.id == fl.id) {
+            contained.swap(index, index + offset);
+        }
+        let old = contained
+            .get_mut(index)
+            .filter(|f| f.id == fl.id)
+            .map(|f| (f.title.take(), std::mem::take(&mut f.tree)))
+            .unwrap_or_default();
         let (solved_fl, requested_title_h) = solve_floating(
             tree,
             policy,
@@ -1319,36 +1361,45 @@ pub(crate) fn solve_surface_with_title_heights(
             bounds,
             direction,
             metrics,
-            frozen_grids,
+            Some(frozen_grids),
+            scratch,
+            old,
         )?;
-        contained.push(solved_fl);
+        if contained.get(index).is_some_and(|f| f.id == fl.id) {
+            contained[index] = solved_fl;
+        } else {
+            contained.insert(index, solved_fl);
+        }
         title_heights.push((fl.id, requested_title_h));
     }
 
-    Ok((
-        SurfaceLayout {
-            surface: surface_id,
-            bounds: offered,
-            padded_bounds: bounds,
-            direction,
-            main_root: surface.main_root,
-            main_bounds,
-            zoomed: None,
-            edge_docks: solved_edge_docks,
-            main,
-            contained,
-            overlay: None,
-            motion_active: false,
-            overflowed,
-            min_required_size: budget.min_required_size,
-            auto_collapsed_edge_docks: budget.auto_collapsed,
-        },
-        title_heights,
-    ))
+    contained.truncate(title_heights.len());
+    let mut collapsed = previous
+        .map(|l| l.auto_collapsed_edge_docks)
+        .unwrap_or_default();
+    collapsed.clear();
+    collapsed.extend_from_slice(&budget.auto_collapsed);
+    Ok(SurfaceLayout {
+        surface: surface_id,
+        bounds: offered,
+        padded_bounds: bounds,
+        direction,
+        main_root: surface.main_root,
+        main_bounds,
+        zoomed: None,
+        edge_docks: solved_edge_docks,
+        main,
+        contained,
+        overlay: None,
+        motion_active: false,
+        overflowed,
+        min_required_size: budget.min_required_size,
+        auto_collapsed_edge_docks: collapsed,
+    })
 }
 
 /// Fast non-cryptographic hasher for short-lived solver-internal integer maps (`NodeId`, grid cells).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct FastBuildHasher;
 
 #[derive(Default)]
@@ -1388,8 +1439,3 @@ impl BuildHasher for FastBuildHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-
-#[inline]
-fn fast_map_with_capacity<K, V>(cap: usize) -> FastMap<K, V> {
-    HashMap::with_capacity_and_hasher(cap, FastBuildHasher)
-}

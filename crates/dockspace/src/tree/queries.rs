@@ -227,36 +227,30 @@ impl WorkspaceTree {
     }
 
     /// Collects only currently visible & active items under `node_id`.
-    pub(crate) fn collect_active_node_items(&self, node_id: NodeId, out: &mut Vec<ItemId>) {
-        let Some(node) = self.nodes.get(&node_id) else {
-            return;
+    pub(crate) fn visit_active_node<B>(
+        &self,
+        node: NodeId,
+        f: &mut impl FnMut(ItemId) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        let Some(node) = self.nodes.get(&node) else {
+            return ControlFlow::Continue(());
         };
         match &node.kind {
-            NodeKind::Pane { item } => {
-                if !self.is_item_hidden(*item) {
-                    out.push(*item);
-                }
-            }
+            NodeKind::Pane { item } if !self.is_item_hidden(*item) => f(*item),
+            NodeKind::Pane { .. } => ControlFlow::Continue(()),
             NodeKind::Tabs {
                 children, selected, ..
-            } => {
-                if let Some(key) = self.active_tab_key(children, *selected) {
-                    match key {
-                        TabKey::Item(item) => out.push(item),
-                        TabKey::Layout(sub) => self.collect_active_node_items(sub, out),
-                    }
-                }
-            }
-            NodeKind::Split { children, .. } => {
-                for child in children {
-                    self.collect_active_node_items(child.node, out);
-                }
-            }
-            NodeKind::Grid { children, .. } => {
-                for child in children {
-                    self.collect_active_node_items(*child, out);
-                }
-            }
+            } => match self.active_tab_key(children, *selected) {
+                Some(TabKey::Item(id)) => f(id),
+                Some(TabKey::Layout(id)) => self.visit_active_node(id, f),
+                None => ControlFlow::Continue(()),
+            },
+            NodeKind::Split { children, .. } => children
+                .iter()
+                .try_for_each(|child| self.visit_active_node(child.node, f)),
+            NodeKind::Grid { children, .. } => children
+                .iter()
+                .try_for_each(|&child| self.visit_active_node(child, f)),
         }
     }
 
@@ -303,43 +297,42 @@ impl WorkspaceTree {
 
     pub(crate) fn active_items_on_surface(&self, surface_id: SurfaceId) -> Vec<ItemId> {
         let mut out = Vec::new();
+        let _ = self.visit_active(surface_id, &mut |item| {
+            out.push(item);
+            ControlFlow::<()>::Continue(())
+        });
+        out
+    }
+    pub(crate) fn visit_active<B>(
+        &self,
+        surface_id: SurfaceId,
+        f: &mut impl FnMut(ItemId) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         let Some(surface) = self.surfaces.get(&surface_id) else {
-            return out;
+            return ControlFlow::Continue(());
         };
         if let Some(zoom) = surface.zoomed {
-            match zoom {
-                ZoomTarget::Node(nid) => self.collect_active_node_items(nid, &mut out),
-                ZoomTarget::Item(item) => {
-                    if self.zoom_target_is_valid(surface_id, ZoomTarget::Item(item)) {
-                        out.push(item);
-                    }
-                }
-                ZoomTarget::Root(rid) => {
-                    if let Some(root) = self.roots.get(&rid) {
-                        self.collect_active_node_items(root.node, &mut out);
-                    }
-                }
-            }
-            return out;
+            return match zoom {
+                ZoomTarget::Item(item) if self.zoom_target_is_valid(surface_id, zoom) => f(item),
+                ZoomTarget::Node(n) => self.visit_active_node(n, f),
+                ZoomTarget::Root(id) => self
+                    .roots
+                    .get(&id)
+                    .map_or(ControlFlow::Continue(()), |root| {
+                        self.visit_active_node(root.node, f)
+                    }),
+                ZoomTarget::Item(_) => ControlFlow::Continue(()),
+            };
         }
-        for dock in surface.edge_docks.values() {
-            if dock.open
-                && let Some(root) = self.roots.get(&dock.root)
-            {
-                self.collect_active_node_items(root.node, &mut out);
-            }
-        }
-        if let Some(main_rid) = surface.main_root
-            && let Some(root) = self.roots.get(&main_rid)
-        {
-            self.collect_active_node_items(root.node, &mut out);
-        }
-        for fl in &surface.contained {
-            if let Some(root) = self.roots.get(&fl.root) {
-                self.collect_active_node_items(root.node, &mut out);
-            }
-        }
-        out
+        surface
+            .edge_docks
+            .values()
+            .filter(|d| d.open)
+            .map(|d| d.root)
+            .chain(surface.main_root)
+            .chain(surface.contained.iter().map(|fl| fl.root))
+            .filter_map(|id| self.roots.get(&id))
+            .try_for_each(|root| self.visit_active_node(root.node, f))
     }
 
     /// Finds the exact location and active status of `item`.
@@ -550,6 +543,16 @@ impl WorkspaceTree {
     }
 
     pub(crate) fn tabs_members(&self, node_id: NodeId) -> Option<Vec<TabMemberInfo>> {
+        let mut members = Vec::new();
+        self.write_tab_members_into(node_id, &mut members, &mut Vec::new())?;
+        Some(members)
+    }
+    pub(crate) fn write_tab_members_into(
+        &self,
+        node_id: NodeId,
+        out: &mut Vec<TabMemberInfo>,
+        pool: &mut Vec<String>,
+    ) -> Option<()> {
         let NodeKind::Tabs {
             children, selected, ..
         } = &self.nodes.get(&node_id)?.kind
@@ -557,18 +560,27 @@ impl WorkspaceTree {
             return None;
         };
         let active = self.active_tab_key(children, *selected);
-        Some(
-            children
-                .iter()
-                .map(|entry| TabMemberInfo {
-                    key: entry.key,
-                    item: entry.key.item(),
-                    layout_title: entry.layout_title.clone(),
-                    visible: self.is_tab_key_visible(entry.key),
-                    selected: active == Some(entry.key),
-                })
-                .collect(),
-        )
+        for m in out.iter_mut().rev() {
+            if let Some(title) = m.layout_title.take() {
+                pool.push(title);
+            }
+        }
+        out.clear();
+        for entry in children {
+            let layout_title = entry.layout_title.as_ref().map(|source| {
+                let mut title = pool.pop().unwrap_or_default();
+                title.clone_from(source);
+                title
+            });
+            out.push(TabMemberInfo {
+                key: entry.key,
+                item: entry.key.item(),
+                layout_title,
+                visible: self.is_tab_key_visible(entry.key),
+                selected: active == Some(entry.key),
+            });
+        }
+        Some(())
     }
 
     pub(crate) fn has_bare_pane_outside_tabs(&self, node_id: NodeId) -> bool {

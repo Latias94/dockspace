@@ -2,16 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use super::junctions::detect_junctions;
+use super::buffers::{SolverScratch, TreeScratch};
 use super::measure::{
-    NodeMemo, RootChrome, apply_content_insets, clamp_leaf_bounds, compute_grid_track_bounds_memo,
-    measure_node_bounds, precompute_grid_shapes, premeasure_node, tabs_geometry,
+    NodeMemo, RootChrome, apply_content_insets, clamp_leaf_bounds, precompute_grid_shapes,
+    premeasure_node, tabs_geometry,
 };
 use super::tracks::{TrackLayout, grid_track_rects, solve_track_extents, solve_track_extents_two};
 use super::{
     ContainerChromeKind, FastMap, FloatingChromeQuery, FloatingTitleTarget, LayoutMetrics,
     ResizeEdgeSlot, ResolvedGridShape, SolvedEdgeDock, SolvedFloating, SolvedGridEmptyCell,
-    SolvedPane, SolvedSplitter, SolvedTabs, SolvedTree, fast_map_with_capacity, resolve_grid_shape,
+    SolvedPane, SolvedSplitter, SolvedTabs, SolvedTree, resolve_grid_shape,
 };
 use crate::error::DockError;
 use crate::geometry::{
@@ -20,7 +20,7 @@ use crate::geometry::{
 use crate::ids::{FloatingId, NodeId, SplitterId, TabKey};
 use crate::model::{RootAllocation, ZoomTarget};
 use crate::policy::{DockPolicy, LayoutConfig};
-use crate::tree::{EdgeDock, NodeKind, Root, SplitChild, Surface, WorkspaceTree};
+use crate::tree::{EdgeDock, NodeKind, Root, Surface, WorkspaceTree};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_root_tree(
@@ -33,30 +33,33 @@ pub(super) fn solve_root_tree(
     clip: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen_grids: Option<&BTreeMap<NodeId, ResolvedGridShape>>,
     overflowed: &mut bool,
+    scratch: &mut SolverScratch,
+    mut solved: SolvedTree,
 ) -> Result<SolvedTree, DockError> {
-    let has_any_grid = tree
-        .nodes
-        .values()
-        .any(|n| matches!(n.kind, NodeKind::Grid { .. }));
-    let shapes = if has_any_grid {
-        let mut s = frozen_grids.clone();
-        precompute_grid_shapes(
-            tree, policy, config, chrome, root.node, bounds, metrics, &mut s,
-        );
-        s
-    } else {
-        BTreeMap::new()
-    };
-    let mut memo = fast_map_with_capacity(tree.nodes.len());
-    premeasure_node(
-        tree, policy, config, chrome, root.node, metrics, &shapes, bounds, &mut memo,
+    let shapes = &mut scratch.root_shapes;
+    shapes.clear();
+    shapes.extend(frozen_grids.unwrap_or(&solved.grid_shapes));
+    precompute_grid_shapes(
+        tree, policy, config, chrome, root.node, bounds, metrics, shapes,
     );
-    let mut solved = SolvedTree {
-        bounds: Some(bounds),
-        ..SolvedTree::default()
-    };
+    let memo = &mut scratch.root_memo;
+    memo.clear();
+    let work = &mut scratch.work;
+    work.begin(&mut solved, bounds);
+    premeasure_node(
+        tree,
+        policy,
+        config,
+        chrome,
+        root.node,
+        metrics,
+        &|id| shapes.get(&id).copied(),
+        bounds,
+        memo,
+        &mut work.limits,
+    );
     solve_node(
         tree,
         policy,
@@ -68,12 +71,13 @@ pub(super) fn solve_root_tree(
         clip,
         direction,
         metrics,
-        &shapes,
-        &memo,
+        shapes,
+        memo,
         &mut solved,
         overflowed,
+        work,
     )?;
-    detect_junctions(&mut solved, config);
+    work.finish(&mut solved, config);
     Ok(solved)
 }
 
@@ -91,7 +95,9 @@ pub(super) fn solve_floating(
     bounds: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen_grids: Option<&BTreeMap<NodeId, ResolvedGridShape>>,
+    scratch: &mut SolverScratch,
+    previous: (Option<String>, SolvedTree),
 ) -> Result<(SolvedFloating, f64), DockError> {
     let raw_title_h = metrics.floating_title_height(
         FloatingChromeQuery {
@@ -126,6 +132,8 @@ pub(super) fn solve_floating(
     let content_bounds = inner.inset_top(title_h)?;
     let chrome = RootChrome::new(surface, root).with_floating_title_bar(title_bounds, clip);
     let mut overflowed = false;
+    let (mut title, old) = previous;
+    title.clone_from(&root.title);
     let solved = solve_root_tree(
         tree,
         policy,
@@ -138,6 +146,8 @@ pub(super) fn solve_floating(
         metrics,
         frozen_grids,
         &mut overflowed,
+        scratch,
+        old,
     )?;
     let title_target = match tree.nodes.get(&root.node).map(|node| &node.kind) {
         Some(NodeKind::Pane { item }) => Some(FloatingTitleTarget::Pane(*item)),
@@ -159,7 +169,7 @@ pub(super) fn solve_floating(
             z_order,
             is_frontmost,
             title_target,
-            title: root.title.clone(),
+            title,
             outer_bounds: outer,
             clip_bounds: clip,
             title_bounds,
@@ -188,6 +198,8 @@ pub(super) fn build_solved_edge_dock(
     metrics: &dyn LayoutMetrics,
     frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
     overflowed: &mut bool,
+    scratch: &mut SolverScratch,
+    previous: Option<SolvedTree>,
 ) -> Result<SolvedEdgeDock, DockError> {
     let hit = config.edge_dock_resize_hit_extent.max(2.0);
     let half = hit * 0.5;
@@ -236,8 +248,10 @@ pub(super) fn build_solved_edge_dock(
             dock_rect.clamp_to(surface_bounds),
             direction,
             metrics,
-            frozen_grids,
+            Some(frozen_grids),
             overflowed,
+            scratch,
+            previous.unwrap_or_default(),
         )?)
     } else {
         None
@@ -350,13 +364,15 @@ pub(super) fn solve_node(
     clip: LogicalRect,
     direction: LayoutDirection,
     metrics: &dyn LayoutMetrics,
-    frozen_grids: &BTreeMap<NodeId, ResolvedGridShape>,
+    frozen_grids: &FastMap<NodeId, ResolvedGridShape>,
     memo: &FastMap<NodeId, NodeMemo>,
     out: &mut SolvedTree,
     overflowed: &mut bool,
+    work: &mut TreeScratch,
 ) -> Result<(), DockError> {
     let root_id = chrome.root;
-    out.node_bounds.insert(node_id, bounds);
+    work.record(out, node_id, bounds);
+    out.measured.insert(node_id, memo[&node_id].bounds);
     let Some(node) = tree.nodes.get(&node_id) else {
         return Ok(());
     };
@@ -370,7 +386,7 @@ pub(super) fn solve_node(
                 config,
             );
             let slot = apply_content_insets(bounds, insets)?;
-            let sizing = metrics.pane_sizing(*item);
+            let sizing = metrics.pane_sizing_for(chrome.pane(node_id, *item));
             *overflowed |= pane_overflows(slot, sizing);
             let content = clamp_leaf_bounds(slot, sizing, config.overflow_policy)?;
             let content_clip = content.clamp_to(slot.clamp_to(clip));
@@ -380,6 +396,8 @@ pub(super) fn solve_node(
                 root: root_id,
                 tabs_node: None,
                 is_bare_pane: true,
+                sizing,
+                overflowed: pane_overflows(slot, sizing),
                 layout_bounds: content,
                 clip_bounds: content_clip,
             });
@@ -390,9 +408,11 @@ pub(super) fn solve_node(
             central,
             ..
         } => {
-            let members = tree.tabs_members(node_id).unwrap_or_default();
+            let mut members = work.members.pop().unwrap_or_default();
+            tree.write_tab_members_into(node_id, &mut members, &mut work.titles);
             let visible_count = members.iter().filter(|m| m.visible).count();
             if visible_count == 0 && !*central {
+                work.members.push(members);
                 return Ok(());
             }
             let active_key = tree.active_tab_key(children, *selected);
@@ -432,7 +452,7 @@ pub(super) fn solve_node(
             if let Some(key) = active_key {
                 match key {
                     TabKey::Item(item) => {
-                        let sizing = metrics.pane_sizing(item);
+                        let sizing = metrics.pane_sizing_for(chrome.pane(node_id, item));
                         *overflowed |= pane_overflows(content_bounds, sizing);
                         let pane_bounds =
                             clamp_leaf_bounds(content_bounds, sizing, config.overflow_policy)?;
@@ -443,6 +463,8 @@ pub(super) fn solve_node(
                             root: root_id,
                             tabs_node: Some(node_id),
                             is_bare_pane: false,
+                            sizing,
+                            overflowed: pane_overflows(content_bounds, sizing),
                             layout_bounds: pane_bounds,
                             clip_bounds: pane_clip,
                         });
@@ -463,6 +485,7 @@ pub(super) fn solve_node(
                             memo,
                             out,
                             overflowed,
+                            work,
                         )?;
                     }
                 }
@@ -477,23 +500,7 @@ pub(super) fn solve_node(
                 memo.get(&id)
                     .map_or_else(|| tree.node_contains_central(id), |m| m.has_central)
             };
-            let child_measure = |id: NodeId| {
-                memo.get(&id).map_or_else(
-                    || {
-                        measure_node_bounds(
-                            tree,
-                            policy,
-                            config,
-                            chrome,
-                            id,
-                            metrics,
-                            frozen_grids,
-                            bounds,
-                        )
-                    },
-                    |m| m.bounds,
-                )
-            };
+            let child_measure = |id: NodeId| memo[&id].bounds;
 
             // Zero-allocation fast path for the common 2-way visible split.
             if children.len() == 2 {
@@ -523,6 +530,7 @@ pub(super) fn solve_node(
                         memo,
                         out,
                         overflowed,
+                        work,
                     );
                 }
                 let tracks = TrackLayout::new(bounds, *axis, 2, config);
@@ -593,26 +601,24 @@ pub(super) fn solve_node(
                         memo,
                         out,
                         overflowed,
+                        work,
                     )?;
                 }
                 return Ok(());
             }
 
-            let visible: Vec<(usize, &SplitChild)> = children
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| is_vis(c.node))
-                .collect();
-            if visible.is_empty() {
+            let visible = children.iter().enumerate().filter(|(_, c)| is_vis(c.node));
+            let vlen = visible.clone().count();
+            if vlen == 0 {
                 return Ok(());
             }
-            if visible.len() == 1 {
+            if vlen == 1 {
                 return solve_node(
                     tree,
                     policy,
                     config,
                     chrome,
-                    visible[0].1.node,
+                    visible.clone().next().unwrap().1.node,
                     allocation,
                     bounds,
                     clip,
@@ -622,38 +628,47 @@ pub(super) fn solve_node(
                     memo,
                     out,
                     overflowed,
+                    work,
                 );
             }
 
-            let tracks = TrackLayout::new(bounds, *axis, visible.len(), config);
-            let weights: Vec<f64> = visible.iter().map(|(_, c)| c.weight).collect();
-            let mins: Vec<f64> = visible
-                .iter()
-                .map(|(_, c)| child_measure(c.node).axis_min(*axis))
-                .collect();
-            let maxs: Vec<Option<f64>> = visible
-                .iter()
-                .map(|(_, c)| child_measure(c.node).axis_max(*axis))
-                .collect();
-            let central_idx = (allocation == RootAllocation::PreferCentral)
-                .then(|| visible.iter().position(|(_, c)| has_central(c.node)))
-                .flatten();
-
-            let (extents, tracks_overflow) = solve_track_extents(
+            let tracks = TrackLayout::new(bounds, *axis, vlen, config);
+            let base = work.rects.len();
+            let start = work.indices.len();
+            work.rects.resize(base + vlen, bounds);
+            work.weights.clear();
+            work.limits.clear();
+            work.extents.resize(vlen, 0.);
+            let mut central_idx = None;
+            for (vi, (index, c)) in visible.enumerate() {
+                work.indices.push(index);
+                work.weights.push(c.weight);
+                let b = child_measure(c.node);
+                let mut limit = super::tracks::Limit::default();
+                limit.include(b.axis_min(*axis), b.axis_max(*axis));
+                work.limits.push(limit);
+                if central_idx.is_none()
+                    && allocation == RootAllocation::PreferCentral
+                    && has_central(c.node)
+                {
+                    central_idx = Some(vi);
+                }
+            }
+            let extents = &mut work.extents;
+            let tracks_overflow = solve_track_extents(
                 tracks.available,
-                &weights,
-                &mins,
-                &maxs,
+                &work.weights,
+                &work.limits,
                 central_idx,
                 config.overflow_policy,
+                extents,
             );
             let infeasible = tracks_overflow || tracks.gaps_clipped;
             *overflowed |= infeasible;
 
             // Mirror order physically when axis == Horizontal and direction == Rtl.
             let rtl = *axis == Axis::Horizontal && direction == LayoutDirection::Rtl;
-            let vlen = visible.len();
-            let mut child_rects = vec![bounds; vlen];
+            let child_rects = &mut work.rects[base..];
             let mut cursor = tracks.origin();
             for pos in 0..vlen {
                 let vi = if rtl { vlen - 1 - pos } else { pos };
@@ -667,7 +682,7 @@ pub(super) fn solve_node(
                     let (draw_bounds, hit_bounds) = tracks.divider(cursor)?;
                     let splitter_id = SplitterId::Split {
                         node: node_id,
-                        index: visible[divider_index].0,
+                        index: work.indices[start + divider_index],
                     };
                     cursor = (cursor + tracks.separator).min(f64::MAX);
                     let after_rect = tracks.rect(cursor, extents[next_vi])?;
@@ -684,7 +699,9 @@ pub(super) fn solve_node(
                 }
             }
 
-            for (vi, (_, child)) in visible.iter().enumerate() {
+            for vi in 0..vlen {
+                let child = &children[work.indices[start + vi]];
+                let rect = work.rects[base + vi];
                 solve_node(
                     tree,
                     policy,
@@ -692,16 +709,19 @@ pub(super) fn solve_node(
                     chrome,
                     child.node,
                     allocation,
-                    child_rects[vi],
-                    child_rects[vi].clamp_to(clip),
+                    rect,
+                    rect.clamp_to(clip),
                     direction,
                     metrics,
                     frozen_grids,
                     memo,
                     out,
                     overflowed,
+                    work,
                 )?;
             }
+            work.rects.truncate(base);
+            work.indices.truncate(start);
         }
         NodeKind::Grid {
             shape,
@@ -713,67 +733,79 @@ pub(super) fn solve_node(
                 .get(&node_id)
                 .copied()
                 .unwrap_or_else(|| resolve_grid_shape(*shape, children.len(), bounds));
-            out.grid_shapes.insert(node_id, resolved);
+            work.grid(out, node_id, resolved);
 
             let cols = TrackLayout::new(bounds, Axis::Horizontal, resolved.columns, config);
             let rows = TrackLayout::new(bounds, Axis::Vertical, resolved.rows, config);
 
-            let cw = if col_weights.len() == resolved.columns {
-                col_weights.clone()
-            } else {
-                vec![1.0; resolved.columns]
-            };
-            let rw = if row_weights.len() == resolved.rows {
-                row_weights.clone()
-            } else {
-                vec![1.0; resolved.rows]
-            };
-
-            let (col_mins, col_maxs, row_mins, row_maxs) =
-                compute_grid_track_bounds_memo(tree, children, resolved, memo);
-
-            let (col_extents, col_overflow) = solve_track_extents(
+            let n = resolved.columns;
+            let capacity = n.saturating_mul(resolved.rows);
+            let total = n + resolved.rows;
+            work.limits.clear();
+            work.limits.resize(total, super::tracks::Limit::default());
+            for (idx, id) in children.iter().take(capacity).enumerate() {
+                let m = memo[id];
+                if m.visible {
+                    work.limits[idx % n].include(m.bounds.min_w, m.bounds.max_w);
+                    work.limits[n + idx / n].include(m.bounds.min_h, m.bounds.max_h);
+                }
+            }
+            work.weights.clear();
+            for (w, count) in [(col_weights, n), (row_weights, resolved.rows)] {
+                if w.len() == count {
+                    work.weights.extend_from_slice(w);
+                } else {
+                    work.weights.resize(work.weights.len() + count, 1.);
+                }
+            }
+            work.extents.resize(total, 0.);
+            let (col_extents, row_extents) = work.extents.split_at_mut(n);
+            let col_overflow = solve_track_extents(
                 cols.available,
-                &cw,
-                &col_mins,
-                &col_maxs,
+                &work.weights[..n],
+                &work.limits[..n],
                 None,
                 config.overflow_policy,
+                col_extents,
             );
-            let (row_extents, row_overflow) = solve_track_extents(
+            let row_overflow = solve_track_extents(
                 rows.available,
-                &rw,
-                &row_mins,
-                &row_maxs,
+                &work.weights[n..],
+                &work.limits[n..],
                 None,
                 config.overflow_policy,
+                row_extents,
             );
+
             let col_infeasible = col_overflow || cols.gaps_clipped;
             let row_infeasible = row_overflow || rows.gaps_clipped;
             *overflowed |= col_infeasible || row_infeasible;
-            let col_rects = grid_track_rects(
+            let base = work.rects.len();
+            work.rects.resize(base + total, bounds);
+            grid_track_rects(
                 cols,
-                &col_extents,
+                col_extents,
                 direction == LayoutDirection::Rtl,
                 node_id,
                 root_id,
                 policy.allow_resizing && !col_infeasible,
                 &mut out.splitters,
+                &mut work.rects[base..base + n],
             )?;
-            let row_rects = grid_track_rects(
+            grid_track_rects(
                 rows,
-                &row_extents,
+                row_extents,
                 false,
                 node_id,
                 root_id,
                 policy.allow_resizing && !row_infeasible,
                 &mut out.splitters,
+                &mut work.rects[base + n..],
             )?;
 
-            let capacity = resolved.rows.saturating_mul(resolved.columns);
-            let cell_bounds = |idx: usize| {
-                let row = row_rects[idx / resolved.columns];
-                let col = col_rects[idx % resolved.columns];
+            let cell_bounds = |idx: usize, rects: &[LogicalRect]| {
+                let row = rects[base + n + idx / resolved.columns];
+                let col = rects[base + idx % resolved.columns];
                 LogicalRect::from_min_max(
                     LogicalPoint::new(col.x(), row.y())?,
                     LogicalPoint::new(col.max().x(), row.max().y())?,
@@ -783,7 +815,7 @@ pub(super) fn solve_node(
                 if !tree.is_node_visible(*cid) {
                     continue;
                 }
-                let cell = cell_bounds(idx)?;
+                let cell = cell_bounds(idx, &work.rects)?;
                 solve_node(
                     tree,
                     policy,
@@ -799,10 +831,11 @@ pub(super) fn solve_node(
                     memo,
                     out,
                     overflowed,
+                    work,
                 )?;
             }
             for idx in children.len()..capacity {
-                if let Some(bounds) = cell_bounds(idx)?.intersect(clip) {
+                if let Some(bounds) = cell_bounds(idx, &work.rects)?.intersect(clip) {
                     out.empty_grid_cells.push(SolvedGridEmptyCell {
                         root: root_id,
                         grid: node_id,
@@ -810,12 +843,13 @@ pub(super) fn solve_node(
                     });
                 }
             }
+            work.rects.truncate(base);
         }
     }
     Ok(())
 }
 
-fn pane_overflows(slot: LogicalRect, sizing: PaneSizing) -> bool {
+pub(super) fn pane_overflows(slot: LogicalRect, sizing: PaneSizing) -> bool {
     slot.width() + 1e-6 < sizing.width().minimum()
         || slot.height() + 1e-6 < sizing.height().minimum()
 }

@@ -112,11 +112,10 @@ impl Dockspace {
     fn active_tab_item(&self, key: TabKey) -> Option<ItemId> {
         match key {
             TabKey::Item(item) => Some(item),
-            TabKey::Layout(sub) => {
-                let mut active = Vec::new();
-                self.tree.collect_active_node_items(sub, &mut active);
-                active.into_iter().next()
-            }
+            TabKey::Layout(sub) => self
+                .tree
+                .visit_active_node(sub, &mut std::ops::ControlFlow::Break)
+                .break_value(),
         }
     }
 

@@ -1,6 +1,7 @@
 //! Per-surface motion history and projection of animated layout geometry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use super::FastMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::edge_docks::carve_edge;
@@ -26,10 +27,10 @@ pub(crate) struct MotionTracker {
 struct SurfaceMotion {
     last_viewport: Option<(LogicalRect, LayoutDirection)>,
     config: Option<LayoutConfig>,
-    nodes: BTreeMap<NodeId, RectMotion>,
-    grid_splitters: BTreeMap<SplitterId, GridSplitterMotion>,
+    nodes: FastMap<NodeId, RectMotion>,
+    grid_splitters: FastMap<SplitterId, GridSplitterMotion>,
     edge_docks: BTreeMap<(DockSide, RootId), EdgeMotion>,
-    floating: BTreeMap<FloatingId, RectMotion>,
+    floating: FastMap<FloatingId, RectMotion>,
     drop_preview: Option<RectMotion>,
     drop_preview_anchor: Option<(Option<GuideClusterScope>, Option<crate::SurfaceHitOwner>)>,
 }
@@ -73,6 +74,7 @@ impl MotionTracker {
         frame: MotionFrame,
         direct_manipulation: bool,
         drop_preview_scope: Option<GuideClusterScope>,
+        scratch: &mut super::SolverScratch,
     ) -> Result<(), DockError> {
         let surface = tree
             .surfaces
@@ -106,11 +108,33 @@ impl MotionTracker {
                 motion.last_viewport = Some(viewport);
             }
         } else {
-            *motion = SurfaceMotion {
-                last_viewport: Some(viewport),
-                config: Some(config.clone()),
-                ..SurfaceMotion::default()
-            };
+            // Rebase at the new viewport without dropping the storage of every track.
+            motion.nodes.clear();
+            motion.grid_splitters.clear();
+            motion.floating.clear();
+            motion.drop_preview = None;
+            motion.drop_preview_anchor = None;
+            motion.last_viewport = Some(viewport);
+            motion.config = Some(config.clone());
+            motion.edge_docks.retain(|&(side, root), tracker| {
+                let Some(dock) = layout
+                    .edge_docks
+                    .iter()
+                    .find(|d| d.side == side && d.root == root)
+                else {
+                    return false;
+                };
+                // Invalid reservations are reported by animate_regions below.
+                let Ok(reservation) = drawer_reservation(dock) else {
+                    return false;
+                };
+                tracker.reservation = RectMotion::new(reservation);
+                tracker.display = RectMotion::new(dock.bounds);
+                tracker.island = dock.is_island();
+                tracker.switching = false;
+                tracker.open = dock.open;
+                dock.tree.is_some() || tracker.grid_shapes.is_empty()
+            });
         }
         let transition = if direct_manipulation {
             Transition::Instant
@@ -127,7 +151,7 @@ impl MotionTracker {
             now: frame.now,
             transition,
         };
-        layout.motion_active = animator.animate_regions(layout)?;
+        layout.motion_active = animator.animate_regions(layout, scratch)?;
         if layout.zoomed.is_some() {
             // Preserve hidden sibling/drawer/floating tracks while zoomed so unzooming animates
             // smoothly back instead of flashing in 1 frame, while still pruning deleted nodes.
@@ -145,24 +169,12 @@ impl MotionTracker {
                 .floating
                 .retain(|id, _| surface.contained.iter().any(|floating| floating.id == *id));
         } else {
-            let mut live_nodes = BTreeSet::new();
-            for solved in layout
-                .main
-                .iter()
-                .chain(
-                    layout
-                        .edge_docks
-                        .iter()
-                        .filter_map(|dock| dock.tree.as_ref()),
-                )
-                .chain(layout.contained.iter().map(|frame| &frame.tree))
-            {
-                live_nodes.extend(solved.node_bounds.keys().copied());
-            }
-            motion.nodes.retain(|node, _| live_nodes.contains(node));
+            motion
+                .nodes
+                .retain(|&id, _| layout.node_bounds(id).is_some());
             motion
                 .grid_splitters
-                .retain(|&id, _| live_nodes.contains(&grid_node(id)));
+                .retain(|&id, _| layout.node_bounds(grid_node(id)).is_some());
             motion.edge_docks.retain(|&(side, root), _| {
                 layout
                     .edge_docks
@@ -225,26 +237,37 @@ struct Animator<'a> {
     transition: Transition,
 }
 
+fn drawer_reservation(dock: &super::SolvedEdgeDock) -> Result<LogicalRect, DockError> {
+    let (extent, gap) = if dock.is_island() {
+        (0.0, 0.0)
+    } else {
+        (
+            dock.bounds.axis_extent(dock.side.axis()),
+            dock.allocated_gap,
+        )
+    };
+    Ok(LogicalRect::new(0.0, 0.0, extent, gap)?)
+}
+
 impl Animator<'_> {
-    fn animate_regions(&mut self, layout: &mut SurfaceLayout) -> Result<bool, DockError> {
+    fn animate_regions(
+        &mut self,
+        layout: &mut SurfaceLayout,
+        scratch: &mut super::SolverScratch,
+    ) -> Result<bool, DockError> {
         // Solve each moving drawer and the main root against one shared partition, so panes and
         // their clips follow the same boundary even when several drawers animate together.
         let mut main_bounds = layout.padded_bounds;
         let mut edge_active = false;
         let mut edge_tree_active = false;
-        let empty_grids = BTreeMap::new();
-        let mut samples = BTreeMap::new();
+        let mut frame = std::mem::take(&mut scratch.animation);
+        let samples = &mut frame.samples;
+        let regions = &mut frame.regions;
+        let live = |s: &DockSide| layout.edge_docks.iter().any(|d| d.side == *s);
+        samples.retain(|s, _| live(s));
+        regions.retain(|s, _| live(s));
         for dock in &layout.edge_docks {
-            let reservation = if dock.is_island() {
-                LogicalRect::new(0.0, 0.0, 0.0, 0.0)?
-            } else {
-                LogicalRect::new(
-                    0.0,
-                    0.0,
-                    dock.bounds.axis_extent(dock.side.axis()),
-                    dock.allocated_gap,
-                )?
-            };
+            let reservation = drawer_reservation(dock)?;
             let tracker = self
                 .motion
                 .edge_docks
@@ -258,7 +281,12 @@ impl Animator<'_> {
                     grid_shapes: BTreeMap::new(),
                 });
             if let Some(solved) = &dock.tree {
-                tracker.grid_shapes.clone_from(&solved.grid_shapes);
+                tracker
+                    .grid_shapes
+                    .retain(|id, _| solved.grid_shapes.contains_key(id));
+                for (&id, &shape) in &solved.grid_shapes {
+                    super::buffers::update(&mut tracker.grid_shapes, id, shape);
+                }
             }
             let reserved = sample_rect(
                 &mut tracker.reservation,
@@ -276,8 +304,7 @@ impl Animator<'_> {
             edge_active |= changing;
             samples.insert(dock.side, (reserved.rect(), displayed.rect(), changing));
         }
-        let mut regions = BTreeMap::new();
-        for (&side, &(reservation, _, _)) in &samples {
+        for (&side, &(reservation, _, _)) in samples.iter() {
             let physical = side.physical(layout.direction);
             let bounds = carve_edge(&mut main_bounds, physical, reservation.width())?;
             regions.insert(side, (bounds, layout.padded_bounds));
@@ -294,7 +321,7 @@ impl Animator<'_> {
             }
             layout
                 .edge_docks
-                .sort_by_key(|dock| (dock.is_island(), dock.side));
+                .sort_unstable_by_key(|dock| (dock.is_island(), dock.side));
         }
         let stage = main_bounds.inset(self.config.island_inset)?;
         for dock in layout.edge_docks.iter().filter(|dock| dock.is_island()) {
@@ -344,6 +371,8 @@ impl Animator<'_> {
                     self.metrics,
                     &tracker.grid_shapes,
                     &mut overflow,
+                    scratch,
+                    dock.tree.take(),
                 )?;
                 dock.mode = mode;
                 dock.resize_handle = None;
@@ -354,6 +383,8 @@ impl Animator<'_> {
                     RootChrome::new(self.surface, &self.tree.roots[&dock.root]),
                     dock.bounds.clamp_to(clip),
                     reflow,
+                    &mut frame.nodes,
+                    &mut scratch.work.junctions,
                 )?;
             }
         }
@@ -377,11 +408,10 @@ impl Animator<'_> {
                     main_bounds,
                     layout.direction,
                     self.metrics,
-                    layout
-                        .main
-                        .as_ref()
-                        .map_or(&empty_grids, |tree| &tree.grid_shapes),
+                    None,
                     &mut overflow,
+                    scratch,
+                    layout.main.take().unwrap_or_default(),
                 )?);
             }
         }
@@ -401,7 +431,14 @@ impl Animator<'_> {
             };
             if let Some(root) = root {
                 let chrome = RootChrome::new(self.surface, &self.tree.roots[&root]);
-                active |= self.animate_tree(solved, chrome, layout.main_bounds, edge_active)?;
+                active |= self.animate_tree(
+                    solved,
+                    chrome,
+                    layout.main_bounds,
+                    edge_active,
+                    &mut frame.nodes,
+                    &mut scratch.work.junctions,
+                )?;
             }
         }
 
@@ -430,7 +467,9 @@ impl Animator<'_> {
                     layout.padded_bounds,
                     layout.direction,
                     self.metrics,
-                    &floating.tree.grid_shapes,
+                    None,
+                    scratch,
+                    (floating.title.take(), std::mem::take(&mut floating.tree)),
                 )?
                 .0;
                 for slot in &mut floating.resize_edges {
@@ -443,8 +482,11 @@ impl Animator<'_> {
                     .with_floating_title_bar(floating.title_bounds, floating.clip_bounds),
                 floating.content_bounds.clamp_to(floating.clip_bounds),
                 reflow,
+                &mut frame.nodes,
+                &mut scratch.work.junctions,
             )?;
         }
+        scratch.animation = frame;
         Ok(active)
     }
 
@@ -454,6 +496,8 @@ impl Animator<'_> {
         chrome: RootChrome,
         clip: LogicalRect,
         reflow: bool,
+        work: &mut NodeScratch,
+        junctions: &mut super::junctions::Scratch,
     ) -> Result<bool, DockError> {
         if reflow {
             // The region already follows an animated boundary. Rebase its node history
@@ -467,11 +511,12 @@ impl Animator<'_> {
             for splitter in &mut tree.splitters {
                 splitter.operable = false;
             }
-            tree.junctions.clear();
+            junctions.recycle(tree);
             return Ok(true);
         }
         let mut moving = false;
-        let mut moved = BTreeSet::new();
+        let moved = &mut work.moved;
+        moved.clear();
         for (&node, bounds) in &mut tree.node_bounds {
             let tracker = self
                 .motion
@@ -490,13 +535,14 @@ impl Animator<'_> {
             // Keep visual hairlines aligned with interpolated sibling bounds (non-operable during motion)
             // instead of blacking out every 1px divider for 200ms.
             project_animated_splitters(self.tree, tree, self.config, clip);
-            tree.junctions.clear();
+            junctions.recycle(tree);
         }
         if moved.is_empty() {
             return Ok(moving);
         }
 
-        let mut tab_contents = BTreeMap::new();
+        let tab_contents = &mut work.tabs;
+        tab_contents.clear();
         for tabs in &mut tree.tabs {
             if moved.contains(&tabs.node) {
                 let active = tabs.selected.and_then(crate::TabKey::item);
@@ -526,14 +572,9 @@ impl Animator<'_> {
                 .map_or(chrome.root_node, |loc| loc.node),
             _ => chrome.root_node,
         };
-        let mut clips = BTreeMap::new();
-        self.collect_node_clips(
-            first_node,
-            clip,
-            &tree.node_bounds,
-            &tab_contents,
-            &mut clips,
-        );
+        let clips = &mut work.clips;
+        clips.clear();
+        self.collect_node_clips(first_node, clip, &tree.node_bounds, tab_contents, clips);
         for tabs in &mut tree.tabs {
             let clip = clips[&tabs.node];
             tabs.header_clip_bounds = tabs.header_bounds.and_then(|header| header.intersect(clip));
@@ -557,11 +598,9 @@ impl Animator<'_> {
                 apply_content_insets(outer, insets)?
             };
             if moved.contains(&pane.node) {
-                pane.layout_bounds = clamp_leaf_bounds(
-                    slot,
-                    self.metrics.pane_sizing(pane.item),
-                    self.config.overflow_policy,
-                )?;
+                pane.overflowed = super::solve_tree::pane_overflows(slot, pane.sizing);
+                pane.layout_bounds =
+                    clamp_leaf_bounds(slot, pane.sizing, self.config.overflow_policy)?;
             }
             // The clip also follows moving ancestors when a pane's own slot is stationary.
             pane.clip_bounds = pane
@@ -650,8 +689,8 @@ impl Animator<'_> {
         node: NodeId,
         clip: LogicalRect,
         node_bounds: &BTreeMap<NodeId, LogicalRect>,
-        tab_contents: &BTreeMap<NodeId, LogicalRect>,
-        clips: &mut BTreeMap<NodeId, LogicalRect>,
+        tab_contents: &FastMap<NodeId, LogicalRect>,
+        clips: &mut FastMap<NodeId, LogicalRect>,
     ) {
         // Store the incoming clip for the header. Only descendants inherit the content clip.
         clips.insert(node, clip);
@@ -734,8 +773,7 @@ fn project_animated_splitters(
     config: &LayoutConfig,
     clip: LogicalRect,
 ) {
-    let mut kept = Vec::with_capacity(solved.splitters.len());
-    for mut splitter in std::mem::take(&mut solved.splitters) {
+    solved.splitters.retain_mut(|splitter| {
         splitter.operable = false;
         let projected = match splitter.id {
             SplitterId::Split { node, index } => {
@@ -794,11 +832,11 @@ fn project_animated_splitters(
             if clamped.width() > 0.0 && clamped.height() > 0.0 {
                 splitter.draw_bounds = clamped;
                 splitter.hit_bounds = clamped;
-                kept.push(splitter);
+                return true;
             }
         }
-    }
-    solved.splitters = kept;
+        false
+    });
 }
 
 fn sample_rect(
@@ -809,4 +847,18 @@ fn sample_rect(
 ) -> RectMotionSample {
     tracker.retarget(target, transition, now);
     tracker.sample(now)
+}
+
+#[derive(Default)]
+pub(super) struct AnimationScratch {
+    samples: BTreeMap<DockSide, (LogicalRect, LogicalRect, bool)>,
+    regions: BTreeMap<DockSide, (LogicalRect, LogicalRect)>,
+    nodes: NodeScratch,
+}
+
+#[derive(Default)]
+struct NodeScratch {
+    moved: std::collections::HashSet<NodeId>,
+    tabs: FastMap<NodeId, LogicalRect>,
+    clips: FastMap<NodeId, LogicalRect>,
 }

@@ -78,6 +78,7 @@ impl TrackLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn grid_track_rects(
     tracks: TrackLayout,
     extents: &[f64],
@@ -86,7 +87,8 @@ pub(super) fn grid_track_rects(
     root: RootId,
     operable: bool,
     splitters: &mut Vec<SolvedSplitter>,
-) -> Result<Vec<LogicalRect>, DockError> {
+    rects: &mut [LogicalRect],
+) -> Result<(), DockError> {
     let ordered = |position| {
         if reverse {
             extents.len() - 1 - position
@@ -94,7 +96,7 @@ pub(super) fn grid_track_rects(
             position
         }
     };
-    let mut rects = vec![tracks.bounds; extents.len()];
+
     let mut cursor = tracks.origin();
     for position in 0..extents.len() {
         let index = ordered(position);
@@ -121,7 +123,7 @@ pub(super) fn grid_track_rects(
             });
         }
     }
-    Ok(rects)
+    Ok(())
 }
 
 /// Zero-allocation stack fast path of [`solve_track_extents`] for 2-way splits.
@@ -225,52 +227,39 @@ pub(super) fn solve_track_extents_two(
 ///
 /// Returns `(extents, infeasible)`, where `infeasible` is `true` whenever `sum(mins) > available`
 /// (whether under [`PaneOverflowPolicy::Clip`] or [`PaneOverflowPolicy::Compress`]).
-pub(crate) fn solve_track_extents(
+pub(super) fn solve_track_extents(
     available: f64,
     weights: &[f64],
-    mins: &[f64],
-    maxs: &[Option<f64>],
+    limits: &[Limit],
     prefer_central: Option<usize>,
     overflow: PaneOverflowPolicy,
-) -> (Vec<f64>, bool) {
+    extents: &mut [f64],
+) -> bool {
     let n = weights.len();
-    if n == 0 {
-        return (Vec::new(), false);
-    }
-    let available = available.max(0.0);
-    let effective_mins: Vec<f64> = (0..n)
-        .map(|i| {
-            let m = mins[i].max(0.0);
-            maxs[i].map_or(m, |mx| m.min(mx.max(0.0)))
-        })
-        .collect();
+    let available = available.max(0.);
+    let min = |i: usize| {
+        let m = limits[i].min.max(0.);
+        limits[i].max.map_or(m, |mx| m.min(mx.max(0.)))
+    };
 
     // Overflow-safe check for `sum(effective_mins) > available + 1e-6` even when inputs approach `f64::MAX`.
-    let min_total = scaled_sum(effective_mins.iter().copied());
+    let min_total = scaled_sum((0..n).map(min));
     let infeasible = min_total.is_some_and(|(scale, sum)| sum > (available + 1e-6) / scale);
 
     if infeasible {
-        return match overflow {
-            PaneOverflowPolicy::Clip => (effective_mins, true),
-            PaneOverflowPolicy::Compress => {
-                let extents = effective_mins
-                    .into_iter()
-                    .map(|m| available * weight_share(m, min_total, n))
-                    .collect();
-                (extents, true)
-            }
-        };
+        for (i, extent) in extents.iter_mut().enumerate() {
+            *extent = match overflow {
+                PaneOverflowPolicy::Clip => min(i),
+                PaneOverflowPolicy::Compress => available * weight_share(min(i), min_total, n),
+            };
+        }
+        return true;
     }
-
-    // Initial weighted allocation clamped into each track's feasible `[effective_min, max]` box.
     let weight_sum = scaled_sum(weights.iter().copied().map(|w| w.max(0.0)));
-    let mut extents: Vec<f64> = (0..n)
-        .map(|i| {
-            let raw = available * weight_share(weights[i], weight_sum, n);
-            let hi = maxs[i].unwrap_or(f64::INFINITY);
-            raw.clamp(effective_mins[i], hi)
-        })
-        .collect();
+    for (i, extent) in extents.iter_mut().enumerate() {
+        let raw = available * weight_share(weights[i], weight_sum, n);
+        *extent = raw.clamp(min(i), limits[i].max.unwrap_or(f64::INFINITY));
+    }
 
     // Direction-aware redistribution: tracks clamped at `min` remain eligible to GROW when `delta > 0`,
     // and tracks clamped at `max` remain eligible to SHRINK when `delta < 0`.
@@ -283,18 +272,18 @@ pub(crate) fn solve_track_extents(
 
         let can_move = |i: usize, d: f64, exts: &[f64]| -> bool {
             if d > 0.0 {
-                maxs[i].is_none_or(|mx| exts[i] < mx - 1e-9)
+                limits[i].max.is_none_or(|mx| exts[i] < mx - 1e-9)
             } else {
-                exts[i] > effective_mins[i] + 1e-9
+                exts[i] > min(i) + 1e-9
             }
         };
 
         // PreferCentral absorbs surplus or yields deficit first if it has capacity in `delta`'s direction.
         if let Some(ci) = prefer_central
-            && can_move(ci, delta, &extents)
+            && can_move(ci, delta, extents)
         {
-            let hi = maxs[ci].unwrap_or(f64::INFINITY);
-            let next = (extents[ci] + delta).clamp(effective_mins[ci], hi);
+            let hi = limits[ci].max.unwrap_or(f64::INFINITY);
+            let next = (extents[ci] + delta).clamp(min(ci), hi);
             let used = next - extents[ci];
             extents[ci] = next;
             delta -= used;
@@ -303,17 +292,20 @@ pub(crate) fn solve_track_extents(
             }
         }
 
-        let eligible: Vec<usize> = (0..n).filter(|&i| can_move(i, delta, &extents)).collect();
-        if eligible.is_empty() {
+        let eligible = (0..n).filter(|&i| can_move(i, delta, extents));
+        let free_count = eligible.clone().count();
+        if free_count == 0 {
             break;
         }
-        let free_weight_sum = scaled_sum(eligible.iter().map(|&i| weights[i].max(0.0)));
-        let free_count = eligible.len();
+        let free_weight_sum = scaled_sum(eligible.map(|i| weights[i].max(0.0)));
         let mut any_progress = false;
-        for &i in &eligible {
+        for i in 0..n {
+            if !can_move(i, delta, extents) {
+                continue;
+            }
             let share = weight_share(weights[i], free_weight_sum, free_count);
-            let hi = maxs[i].unwrap_or(f64::INFINITY);
-            let next = (extents[i] + delta * share).clamp(effective_mins[i], hi);
+            let hi = limits[i].max.unwrap_or(f64::INFINITY);
+            let next = (extents[i] + delta * share).clamp(min(i), hi);
             if (next - extents[i]).abs() > 1e-12 {
                 any_progress = true;
             }
@@ -324,7 +316,7 @@ pub(crate) fn solve_track_extents(
         }
     }
 
-    (extents, false)
+    false
 }
 
 /// Saturates an overhanging layout endpoint at the largest representable coordinate.
@@ -339,4 +331,23 @@ pub(super) fn layout_rect(
         LogicalPoint::new(x, y)?,
         LogicalPoint::new((x + width).min(f64::MAX), (y + height).min(f64::MAX))?,
     )?)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Limit {
+    pub min: f64,
+    pub max: Option<f64>,
+    seen: bool,
+}
+impl Limit {
+    pub fn include(&mut self, min: f64, max: Option<f64>) {
+        self.min = self.min.max(min);
+        self.max = if self.seen {
+            self.max.zip(max).map(|(a, b)| a.max(b))
+        } else {
+            max
+        }
+        .map(|v| v.max(self.min));
+        self.seen = true;
+    }
 }

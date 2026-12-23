@@ -41,28 +41,97 @@ impl Dockspace {
 
     /// Requests closing `scope` (item, tabs node, floating root, or pop-out surface).
     pub fn request_close(&mut self, scope: CloseScope) -> Result<CloseOutcome, DockError> {
+        self.request_close_detailed(scope)
+            .map(|result| result.outcome)
+    }
+
+    /// Returns the outstanding plan for this exact scope, if still valid.
+    pub fn pending_plan_for_scope(&self, scope: CloseScope) -> Option<ClosePlan> {
+        if self.has_aborted_tx_gate() {
+            return None;
+        }
+        self.close
+            .pending_plan_for_scope(&self.tree, &self.policy, scope)
+            .filter(|p| p.request_id.workspace() == self.instance_id())
+    }
+
+    /// Identifies the live approval scope for an outstanding local token.
+    pub fn scope_for_token(&self, token: CloseToken) -> Option<CloseScope> {
+        if self.has_aborted_tx_gate() || token.workspace() != self.instance_id() {
+            return None;
+        }
+        self.close.scope_for_token(&self.tree, &self.policy, token)
+    }
+
+    /// Checks shutdown authority, including the primary window and its main root.
+    pub fn can_close_for_shutdown(&self, scope: CloseScope) -> Result<(), DockError> {
+        if let CloseScope::Surface(id) = scope {
+            self.tree.persistent_surface(id)?;
+        }
+        let disabled = self.visit_scope_items(scope, |id| {
+            if self.policy.effective_close(id) == crate::ClosePolicy::Disabled {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        if self.policy.locked {
+            return Err(DockError::PolicyRejected("workspace is locked"));
+        }
+        if disabled.is_break() {
+            return Err(DockError::PolicyRejected("close is disabled"));
+        }
+        Ok(())
+    }
+
+    /// Enforces interactive authority before evaluating a close.
+    pub fn request_interactive_close(
+        &mut self,
+        scope: CloseScope,
+    ) -> Result<crate::CloseRequestResult, DockError> {
+        self.detach_aborted_transaction();
+        self.can_close_scope(scope)?;
+        if !self.any_in_scope(scope, |_| true)? {
+            return Err(DockError::PolicyRejected("scope has no items to close"));
+        }
+        self.request_close_detailed(scope)
+    }
+
+    /// Evaluates an explicit close and distinguishes new approvals from repeated requests.
+    pub fn request_close_detailed(
+        &mut self,
+        scope: CloseScope,
+    ) -> Result<crate::CloseRequestResult, DockError> {
+        use crate::PendingOrigin;
         self.detach_aborted_transaction();
         if let CloseScope::Surface(surface) = scope {
             self.tree.persistent_surface(surface)?;
         }
-        match self
-            .close
-            .evaluate(self.instance_id, &self.tree, &self.policy, scope)?
-        {
-            EvaluatedClose::Existing(plan) => Ok(CloseOutcome::Pending(plan)),
-            EvaluatedClose::Vetoed => Ok(CloseOutcome::Vetoed),
-            EvaluatedClose::Immediate { items } => {
-                let closed = self.execute_close(&items)?;
-                Ok(CloseOutcome::Closed { items: closed })
-            }
-            EvaluatedClose::Pending(plan) => {
-                self.events.push(DockEvent::ClosePending {
-                    request: plan.request_id,
-                    items: plan.pending_items.iter().map(|i| i.item).collect(),
-                });
-                Ok(CloseOutcome::Pending(plan))
-            }
-        }
+        let (outcome, pending_origin) =
+            match self
+                .close
+                .evaluate(self.instance_id, &self.tree, &self.policy, scope)?
+            {
+                EvaluatedClose::Existing(plan) => {
+                    (CloseOutcome::Pending(plan), Some(PendingOrigin::Reused))
+                }
+                EvaluatedClose::Vetoed => (CloseOutcome::Vetoed, None),
+                EvaluatedClose::Immediate { items } => {
+                    let closed = self.execute_close(&items)?;
+                    (CloseOutcome::Closed { items: closed }, None)
+                }
+                EvaluatedClose::Pending(plan) => {
+                    self.events.push(DockEvent::ClosePending {
+                        request: plan.request_id,
+                        items: plan.pending_items.iter().map(|i| i.item).collect(),
+                    });
+                    (CloseOutcome::Pending(plan), Some(PendingOrigin::Created))
+                }
+            };
+        Ok(crate::CloseRequestResult {
+            outcome,
+            pending_origin,
+        })
     }
 
     /// Resolves one [`CloseToken`] from a pending [`crate::ClosePlan`].

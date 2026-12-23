@@ -90,6 +90,8 @@ impl Dockspace {
         #[cfg(feature = "motion")]
         self.settle_surface_motion(source_surface);
         self.active_drag = Some(ActiveDrag {
+            scratch: Box::default(),
+            solver: crate::interaction::DragSolver::default(),
             drag_id,
             floating_title_height: None,
             hover_state: DragHoverState::OutsideWorkspace,
@@ -129,6 +131,26 @@ impl Dockspace {
         update: &DragUpdate,
         metrics: &dyn LayoutMetrics,
     ) -> Result<DragStatus, DockError> {
+        self.update_drag_with_restrictions(update, metrics, crate::DragRestrictions::default())
+    }
+
+    /// Updates a drag subject to additional deny-only host restrictions.
+    pub fn update_drag_with_restrictions(
+        &mut self,
+        update: &DragUpdate,
+        metrics: &dyn LayoutMetrics,
+        restrictions: crate::DragRestrictions,
+    ) -> Result<DragStatus, DockError> {
+        self.update_prepared(update, metrics, restrictions, None)
+    }
+
+    fn update_prepared(
+        &mut self,
+        update: &DragUpdate,
+        metrics: &dyn LayoutMetrics,
+        restrictions: crate::DragRestrictions,
+        prepared: Option<crate::layout::GestureLayout<'_>>,
+    ) -> Result<DragStatus, DockError> {
         let Some(mut drag) = self.active_drag.take() else {
             return Err(DockError::GestureConflict("no active drag session"));
         };
@@ -137,6 +159,7 @@ impl Dockspace {
             .viewport
             .as_ref()
             .map(|viewport| (viewport.surface, viewport.version));
+        let mut solver = std::mem::take(&mut drag.solver);
         let result = step_active_drag(
             &mut self.tree,
             &self.policy,
@@ -145,9 +168,13 @@ impl Dockspace {
             update,
             metrics,
             self.revision.version,
+            restrictions,
+            prepared,
+            &mut solver,
             #[cfg(feature = "multiview")]
             &mut self.effects,
         );
+        drag.solver = solver;
         if result.is_ok() {
             drag.modifiers = update.modifiers;
             if let Some(viewport) = &drag.viewport {
@@ -250,9 +277,7 @@ impl Dockspace {
     ) -> bool {
         timer.can_activate(&self.tree, &self.policy, viewport)
             && can_drop_into_tab_gap(&self.tree, &self.policy, source, timer.tabs_node)
-            && self
-                .focusable_tabs_nodes(viewport.surface)
-                .contains(&timer.tabs_node)
+            && self.is_active_group(viewport.surface, timer.tabs_node)
     }
 
     fn dwell_matches_frame(
@@ -564,6 +589,7 @@ impl Dockspace {
             None,
             None,
             !update.modifiers.suppress_docking,
+            &mut crate::interaction::DragScratch::default(),
         )
         .unwrap_or_else(|_| (None, SolvedOverlay::external_rejected()));
         update_dwell_timer(
@@ -635,6 +661,7 @@ impl Dockspace {
             .and_then(|drag| drag.target)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn target_matches_frame(
         &self,
         layout: &SurfaceLayout,
@@ -643,6 +670,7 @@ impl Dockspace {
         overlay: &SolvedOverlay,
         source: Option<DragSource>,
         title_height: Option<f64>,
+        scratch: &mut crate::interaction::DragScratch,
     ) -> bool {
         let Some(sample) = sample else { return true };
         if let DragTarget::ContainedFloat { bounds, .. } = sample.target {
@@ -685,11 +713,14 @@ impl Dockspace {
             sample.previous,
             source,
             allowed,
+            scratch,
         )
         .is_ok_and(|(target, solved)| {
-            target == Some(sample.target)
+            let matches = target == Some(sample.target)
                 && solved.target_owner == overlay.target_owner
-                && solved.drop_preview == overlay.drop_preview
+                && solved.drop_preview == overlay.drop_preview;
+            scratch.recycle(solved);
+            matches
         })
     }
 
@@ -698,25 +729,31 @@ impl Dockspace {
         layout: &SurfaceLayout,
         title_heights: &[(FloatingId, f64)],
         metrics: &dyn LayoutMetrics,
+        scratch: &mut crate::interaction::DragScratch,
     ) -> Option<SolvedOverlay> {
-        let viewport = DragViewport::new(layout, &self.config, self.revision.version);
-        let (mut overlay, dwell, source, sample) = if let Some(drag) = &self.active_drag
-            && drag.viewport.as_ref() == Some(&viewport)
+        if self.active_drag.is_none() && self.external_drag.is_none() {
+            return None;
+        }
+        let matches = |v: &DragViewport| v.matches(layout, &self.config, self.revision.version);
+        let (viewport, overlay, dwell, source, sample) = if let Some(drag) = &self.active_drag
+            && let Some(viewport) = drag.viewport.as_ref().filter(|v| matches(v))
         {
             (
-                drag.overlay.clone(),
+                viewport,
+                &drag.overlay,
                 self.live_drag_dwell(),
                 Some(drag.source),
                 drag.sample,
             )
         } else if let Some(ext) = &self.external_drag
-            && ext.viewport == viewport
+            && matches(&ext.viewport)
         {
             if ext.target.is_some() && !self.external_target_is_valid(ext) {
                 return Some(SolvedOverlay::external_rejected());
             }
             (
-                ext.overlay.clone(),
+                &ext.viewport,
+                &ext.overlay,
                 self.live_external_dwell(),
                 None,
                 ext.sample,
@@ -737,12 +774,21 @@ impl Dockspace {
                     &self.config,
                 )
             });
-        if !self.target_matches_frame(layout, &viewport, sample, &overlay, source, title_height) {
+        if !self.target_matches_frame(
+            layout,
+            viewport,
+            sample,
+            overlay,
+            source,
+            title_height,
+            scratch,
+        ) {
             return Some(SolvedOverlay {
                 is_external_drag: overlay.is_external_drag,
                 ..SolvedOverlay::rejected()
             });
         }
+        let mut overlay = scratch.copy_overlay(overlay);
         overlay.hovered_tab_dwell = dwell
             .filter(|(_, timer)| Self::dwell_matches_frame(layout, *timer, source))
             .map(|(_, timer)| timer.indicator());
@@ -774,8 +820,7 @@ impl Dockspace {
         if self.drag_targets_surface(surface) {
             self.settle_surface_motion(surface);
         }
-        let retained_gap =
-            dwell_tabs.filter(|node| self.focusable_tabs_nodes(surface).contains(node));
+        let retained_gap = dwell_tabs.filter(|node| self.is_active_group(surface, *node));
         let keep_gap = |viewport: &DragViewport, overlay: &SolvedOverlay, source| {
             retained_gap.is_some_and(|node| {
                 overlay.tab_gap.is_some_and(|gap| gap.tabs_node == node)
@@ -957,7 +1002,8 @@ impl Dockspace {
         Ok(collect_source_items(&self.tree, source))
     }
 
-    fn drag_source_surface(&self, source: DragSource) -> Result<SurfaceId, DockError> {
+    /// Validates source structure and resolves its persistent surface independently of permissions.
+    pub fn drag_source_surface(&self, source: DragSource) -> Result<SurfaceId, DockError> {
         let surface = match source {
             DragSource::Pane(node) => {
                 if !matches!(
@@ -1056,5 +1102,87 @@ impl Dockspace {
                 Ok((node, title))
             }
         }
+    }
+}
+
+/// Static, core-solved drag geometry borrowed for a sequence of pointer samples.
+pub struct StaticDragFrame<'a> {
+    workspace: &'a mut Dockspace,
+    metrics: crate::layout::CachedMetrics<'a>,
+    layout: &'a SurfaceLayout,
+    heights: &'a [(FloatingId, f64)],
+}
+
+impl StaticDragFrame<'_> {
+    /// Immutable snapshot used for targeting throughout this borrow.
+    pub fn layout(&self) -> &SurfaceLayout {
+        self.layout
+    }
+
+    /// Updates the live gesture without solving again. Local observations must match this frame.
+    pub fn update_drag(
+        &mut self,
+        update: &DragUpdate,
+        restrictions: crate::DragRestrictions,
+    ) -> Result<DragStatus, DockError> {
+        self.workspace.update_prepared(
+            update,
+            &self.metrics,
+            restrictions,
+            Some((self.layout, self.heights)),
+        )
+    }
+}
+
+impl Dockspace {
+    /// Freezes static geometry and untruncated title heights while retaining exclusive gesture access.
+    pub fn prepare_static_drag_frame<'a>(
+        &'a mut self,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        metrics: &'a dyn LayoutMetrics,
+        buffers: &'a mut crate::SolveBuffers,
+    ) -> Result<StaticDragFrame<'a>, DockError> {
+        self.solve_into(surface, bounds, direction, metrics, buffers)?;
+        Ok(StaticDragFrame {
+            workspace: self,
+            metrics: buffers.cache.resume(metrics),
+            layout: buffers.output.as_ref().unwrap(),
+            heights: &buffers.heights,
+        })
+    }
+
+    fn is_active_group(&self, surface: SurfaceId, node: NodeId) -> bool {
+        let Some(s) = self.tree.surfaces.get(&surface) else {
+            return false;
+        };
+        if self.selected_tab(node).is_none() {
+            return false;
+        }
+        let mut current = node;
+        loop {
+            if s.zoomed == Some(ZoomTarget::Node(current)) {
+                return true;
+            }
+            let Some(parent) = self.tree.parent_node(current) else {
+                break;
+            };
+            if self.has_tabs(parent)
+                && self.selected_tab(parent) != Some(crate::TabKey::Layout(current))
+            {
+                return false;
+            }
+            current = parent;
+        }
+        let Some((owner, root)) = self.node_location(current) else {
+            return false;
+        };
+        owner == surface
+            && match s.zoomed {
+                Some(ZoomTarget::Root(id)) => root == id,
+                Some(_) => false,
+                None => !s.edge_docks.values().any(|d| d.root == root && !d.open),
+            }
     }
 }

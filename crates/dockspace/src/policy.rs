@@ -514,9 +514,16 @@ impl DockPolicy {
             },
             NodeKind::Split { .. } | NodeKind::Grid { .. } => node.id,
         };
-        let mut items = Vec::new();
-        tree.collect_node_items(subtree, &mut items);
-        self.allow_zoom && items.into_iter().all(|item| self.can_zoom_item(item))
+        self.allow_zoom
+            && tree
+                .visit_node_items(subtree, &mut |item| {
+                    if self.can_zoom_item(item) {
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        std::ops::ControlFlow::Break(())
+                    }
+                })
+                .is_continue()
     }
 
     /// Resolves effective [`TabBarVisibility`] for a `Tabs` container given its currently active item.

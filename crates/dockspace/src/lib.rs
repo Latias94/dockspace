@@ -80,11 +80,11 @@ pub mod resize;
 mod tree;
 
 pub use close::{
-    CloseApprovalItem, CloseDecision, CloseOutcome, ClosePlan, CloseResolution, CloseScope,
-    SurfaceCloseBatch, SurfaceCloseStart,
+    CloseApprovalItem, CloseDecision, CloseOutcome, ClosePlan, CloseRequestResult, CloseResolution,
+    CloseScope, PendingOrigin, SurfaceCloseBatch, SurfaceCloseStart,
 };
-pub use dockspace::Dockspace;
-pub use error::{DockError, PersistenceError};
+pub use dockspace::{Dockspace, StaticDragFrame, TabCapabilities, TabGapIdentity, TitleSource};
+pub use error::{DockError, DockErrorReason, PersistenceError};
 pub use events::{DockEffect, DockEvent, WorkspaceRevision};
 pub use geometry::{
     Axis, AxisSizing, ChromeInsets, Constraints, DockSide, DropZone, EdgeInsets, GeometryError,
@@ -96,14 +96,15 @@ pub use ids::{
     RootId, SplitterId, SurfaceId, TabKey, WorkspaceInstanceId, ZeroIdError,
 };
 pub use interaction::{
-    DragCommitOutcome, DragHoverState, DragModifiers, DragSource, DragStatus, DragTarget,
-    DragUpdate, ExternalDragPreview, ExternalDropTarget, TabDropSlot,
+    DragCommitOutcome, DragHoverState, DragModifiers, DragRestrictions, DragSource, DragStatus,
+    DragTarget, DragUpdate, ExternalDragPreview, ExternalDropTarget, TabDropSlot,
 };
 pub use layout::{
     ContainerChromeKind, ContainerChromeQuery, DefaultMetrics, DropGuideButton, DropGuideCluster,
-    FloatingChromeQuery, FloatingTitleTarget, GuideClusterScope, LayoutMetrics, ResizeEdgeSlot,
-    ResolvedGridShape, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedPane,
-    SolvedSplitter, SolvedTabs, SolvedTree, SurfaceHitOwner, SurfaceLayout, TabDwellIndicator,
+    FloatingChromeQuery, FloatingTitleTarget, GuideClusterScope, LayoutMetrics, PaneSizingQuery,
+    ResizeEdgeSlot, ResolvedGridShape, SolveBuffers, SolvedEdgeDock, SolvedFloating,
+    SolvedJunction, SolvedOverlay, SolvedPane, SolvedSplitter, SolvedTabs, SolvedTree,
+    SurfaceHitOwner, SurfaceLayerRef, SurfaceLayout, SurfaceResizeHit, TabDwellIndicator,
     TabGapIndicator, resolve_grid_shape, resolve_tab_gap_index,
 };
 pub use model::{
