@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, time::Duration};
 #[cfg(feature = "chrome")]
 #[path = "contracts/chrome.rs"]
 mod chrome;
+#[path = "contracts/wave5.rs"]
+mod wave5;
 const CHILD: SurfaceId = SurfaceId::const_new::<2>();
 fn item(n: u64) -> ItemId {
     ItemId::try_new(n).unwrap()

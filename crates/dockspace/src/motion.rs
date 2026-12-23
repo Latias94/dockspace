@@ -102,6 +102,25 @@ impl MotionSettings {
         }
     }
 
+    /// Resolves an unknown system preference without applying the global mode.
+    #[must_use]
+    pub const fn effective_preference(self, preference: MotionPreference) -> MotionPreference {
+        match preference {
+            MotionPreference::Unknown if self.unknown_prefers_reduced_motion => {
+                MotionPreference::Reduced
+            }
+            MotionPreference::Unknown => MotionPreference::Full,
+            known => known,
+        }
+    }
+
+    /// Whether policy permits motion, independent of individual transition durations.
+    #[must_use]
+    pub fn is_motion_enabled(self, preference: MotionPreference) -> bool {
+        self.mode != MotionMode::Off
+            && self.effective_preference(preference) == MotionPreference::Full
+    }
+
     /// Resolves global and accessibility policies for structural layout motion.
     #[must_use]
     pub fn layout_transition(&self, preference: MotionPreference) -> Transition {
@@ -122,13 +141,22 @@ impl MotionSettings {
     }
 
     fn resolve(&self, transition: Transition, preference: MotionPreference) -> Transition {
-        if self.mode == MotionMode::Off
-            || preference == MotionPreference::Reduced
-            || (preference == MotionPreference::Unknown && self.unknown_prefers_reduced_motion)
-        {
+        if !self.is_motion_enabled(preference) {
             return Transition::Instant;
         }
         transition.normalized()
+    }
+}
+
+impl crate::Dockspace {
+    /// Whether the host supplied settings that permit motion for this update.
+    #[must_use]
+    pub fn effective_motion_enabled(
+        &self,
+        settings: Option<MotionSettings>,
+        preference: MotionPreference,
+    ) -> bool {
+        settings.is_some_and(|settings| settings.is_motion_enabled(preference))
     }
 }
 

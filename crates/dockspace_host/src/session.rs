@@ -285,6 +285,29 @@ impl SessionState {
         self.install(current, close, slots)
     }
 
+    /// Applies a workspace change atomically, then renews the session and reconciles windows.
+    /// An error discards staged core changes and preserves pending approvals and the session.
+    /// For raw replacement, validate the candidate's primary surface in the closure before
+    /// assigning it. Reset and document loading already perform this check.
+    ///
+    /// When supplied, the delivered IDs restrict pop-out slots to windows the host has seen.
+    /// Provisional previews are always retired. Rebuild queued effects separately.
+    pub fn run_workspace_transition<S: Clone, R, E>(
+        &mut self,
+        core: &mut Dockspace,
+        close: &mut CloseCoordinator,
+        slots: &[ExistingWindowSlot<S>],
+        delivered_pop_outs: Option<&[SurfaceId]>,
+        apply: impl FnOnce(&mut Dockspace) -> Result<R, E>,
+    ) -> Result<(R, ReconcilePlan<S>), E> {
+        let result = core.try_transaction_with_error(apply)?;
+        let delivered = slots.iter().filter(|slot| {
+            slot.kind != SurfaceKind::PopOut
+                || delivered_pop_outs.is_none_or(|ids| ids.contains(&slot.instance.0))
+        });
+        Ok((result, self.finish_install(core, close, delivered.cloned())))
+    }
+
     /// Validate the incoming controller before replacing the old one. Always renew the session.
     /// Rebuild window effects separately so focus and activation survive the reset.
     pub fn install<H>(
@@ -296,6 +319,15 @@ impl SessionState {
         if core.primary_surface() != self.primary {
             return Err(DockError::InvalidLayout("primary surface mismatch"));
         }
+        Ok(self.finish_install(core, close, slots))
+    }
+
+    fn finish_install<H>(
+        &mut self,
+        core: &mut Dockspace,
+        close: &mut CloseCoordinator,
+        slots: impl IntoIterator<Item = ExistingWindowSlot<H>>,
+    ) -> ReconcilePlan<H> {
         close.cancel_primary(core);
         core.cancel_all_gestures();
         self.session.advance();
@@ -309,6 +341,6 @@ impl SessionState {
                     .map(|slot| (slot, RetireReason::Shutdown)),
             );
         }
-        Ok(plan)
+        plan
     }
 }

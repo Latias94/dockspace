@@ -216,7 +216,7 @@ impl MotionTracker {
             motion.drop_preview = None;
             motion.drop_preview_anchor = None;
         }
-        layout.motion_active |= frame.settings.enabled(frame.preference)
+        layout.motion_active |= frame.settings.is_motion_enabled(frame.preference)
             && layout
                 .overlay
                 .as_ref()

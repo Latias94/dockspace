@@ -250,6 +250,49 @@ impl Dockspace {
         out.append(&mut self.effects);
     }
 
+    /// Borrowed drag title, preferring named layouts and roots over their active item.
+    pub fn drag_title_source(&self, source: DragSource) -> Option<TitleSource<'_>> {
+        let surface = self.drag_source_surface(source).ok()?;
+        let node = match source {
+            DragSource::Pane(node) => node,
+            DragSource::Tabs(tabs) => {
+                return self.drag_title_source(DragSource::Tab {
+                    tabs,
+                    key: self.selected_tab(tabs)?,
+                });
+            }
+            DragSource::Tab {
+                key: TabKey::Item(item),
+                ..
+            } => return Some(TitleSource::Item(item)),
+            DragSource::Tab {
+                tabs,
+                key: TabKey::Layout(node),
+            } => {
+                let NodeKind::Tabs { children, .. } = &self.tree.nodes.get(&tabs)?.kind else {
+                    return None;
+                };
+                if let Some(title) = children
+                    .iter()
+                    .find(|m| m.key == TabKey::Layout(node))?
+                    .layout_title
+                    .as_deref()
+                {
+                    return Some(TitleSource::Explicit(title));
+                }
+                node
+            }
+            DragSource::Root(root) => return self.root_title_source(root),
+            DragSource::Floating(id) => {
+                return self.root_title_source(self.floating_root(surface, id)?);
+            }
+        };
+        self.tree
+            .visit_active_node(node, &mut ControlFlow::Break)
+            .break_value()
+            .map(TitleSource::Item)
+    }
+
     /// Explicit root title, falling back to its first active item.
     pub fn root_title_source(&self, root: RootId) -> Option<TitleSource<'_>> {
         let root = self.tree.roots.get(&root)?;

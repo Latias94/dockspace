@@ -1711,6 +1711,36 @@ fn animated_buffers_share_the_host_dwell_clock_and_respect_reduced_motion() {
 
 #[cfg(feature = "motion")]
 #[test]
+fn dwell_animation_uses_global_policy_even_with_instant_geometry() {
+    let (mut core, _, update) = nested_dwell_fixture();
+    drag_item(&mut core, item(3));
+    let deadline = core
+        .update_drag(&update, &DefaultMetrics)
+        .unwrap()
+        .next_timer
+        .unwrap();
+    for fallback in [false, true] {
+        let mut frame = motion_frame(20);
+        frame.preference = MotionPreference::Unknown;
+        frame.settings.unknown_prefers_reduced_motion = fallback;
+        frame.settings.layout = Transition::Instant;
+        frame.settings.drop_preview = Transition::Instant;
+        let layout = core
+            .solve_frame_animated(
+                MAIN_SURFACE,
+                update.surface_bounds.unwrap(),
+                update.direction,
+                &DefaultMetrics,
+                Some(frame),
+            )
+            .unwrap();
+        assert_eq!(layout.motion_active, !fallback);
+        assert_eq!(core.next_timer_deadline(), Some(deadline));
+    }
+}
+
+#[cfg(feature = "motion")]
+#[test]
 fn motion_off_preserves_the_discrete_dwell_deadline_without_requesting_frames() {
     let (mut ds, _, update) = nested_dwell_fixture();
     drag_item(&mut ds, item(3));

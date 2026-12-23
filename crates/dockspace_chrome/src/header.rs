@@ -306,7 +306,7 @@ impl SolvedHeader {
         }
     }
 
-    fn actions(&self) -> impl Iterator<Item = &SolvedHeaderAction> {
+    pub(super) fn actions(&self) -> impl Iterator<Item = &SolvedHeaderAction> {
         self.leading_actions.iter().chain(&self.trailing_actions)
     }
 

@@ -202,6 +202,22 @@ pub enum DragTarget {
     },
 }
 
+impl DragTarget {
+    /// Whether releasing here would create a native window. Always false without multiview.
+    #[must_use]
+    pub const fn is_native_tear_off(self) -> bool {
+        #[cfg(feature = "multiview")]
+        {
+            matches!(self, Self::NativeTearOff { .. })
+        }
+        #[cfg(not(feature = "multiview"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+
 /// Summary returned by [`crate::Dockspace::update_drag`].
 /// Effects are delivered through [`crate::Dockspace::drain_effects`].
 #[derive(Clone, Debug, PartialEq)]

@@ -50,6 +50,7 @@ use dockspace::{
 
 mod config;
 mod header;
+mod labels;
 mod native;
 mod navigation;
 mod scroll;
@@ -59,12 +60,14 @@ pub use scroll::{AutoScrollConfig, AutoScrollStep};
 mod popup;
 mod slots;
 mod surface;
+mod visual;
 pub use config::{TabStripConfig, TabStripConfigPatch};
 pub use header::{
     EdgeStripHit, HeaderActionId, HeaderActionSlot, SolvedEdgeStrip, SolvedHeader,
     SolvedHeaderAction,
 };
 use header::{HeaderBand, horizontal_slice};
+pub use labels::DockLabels;
 pub use popup::{
     PopupHorizontalAlign, PopupMenuConfig, PopupMenuHit, PopupMenuRequest, PopupPlacementRequest,
     PopupRowMeasurement, SolvedPopupMenu, SolvedPopupPlacement, SolvedPopupRow,
@@ -75,6 +78,10 @@ pub use slots::{
 };
 pub use surface::{
     ChromeSurfaceState, OverflowPopup, SurfaceHit, SurfaceHitKind, SurfaceHitOptions,
+};
+pub use visual::{
+    composite_srgb_over, concentric_inner_radius, expand_hit_bounds_in_band,
+    expand_hit_bounds_in_band_into, prefer_dark_ink_on_srgb, relative_luminance_srgb,
 };
 
 const fn nonnegative_finite(value: f64) -> f64 {

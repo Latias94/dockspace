@@ -8,8 +8,10 @@ pub mod actions;
 #[cfg_attr(docsrs, doc(cfg(feature = "chrome")))]
 pub mod chrome_input;
 pub mod close;
+pub mod drag;
 pub mod drop_guard;
 pub mod focus;
+pub mod gesture;
 pub mod press;
 pub mod session;
 pub mod timing;

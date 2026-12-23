@@ -1,5 +1,54 @@
 use super::*;
 
+#[test]
+fn effective_motion_policy_is_independent_of_effect_durations() {
+    use crate::{DockLayout, DockNode, DockPolicy, Dockspace, ItemId};
+    use MotionPreference::{Full, Reduced, Unknown};
+    let core = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([ItemId::const_new::<1>()])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    for fallback in [false, true] {
+        for mode in [MotionMode::System, MotionMode::Off] {
+            let settings = MotionSettings {
+                mode,
+                unknown_prefers_reduced_motion: fallback,
+                ..MotionSettings::default()
+            };
+            for (input, resolved) in [
+                (Full, Full),
+                (Reduced, Reduced),
+                (Unknown, if fallback { Reduced } else { Full }),
+            ] {
+                let allowed = mode == MotionMode::System && resolved == Full;
+                assert_eq!(settings.effective_preference(input), resolved);
+                assert_eq!(settings.is_motion_enabled(input), allowed);
+                assert_eq!(
+                    core.effective_motion_enabled(Some(settings), input),
+                    allowed
+                );
+                assert!(!core.effective_motion_enabled(None, input));
+                assert_eq!(
+                    settings.layout_transition(input) != Transition::Instant,
+                    allowed
+                );
+                assert_eq!(
+                    settings.drop_preview_transition(input) != Transition::Instant,
+                    allowed
+                );
+                let instant = MotionSettings {
+                    layout: Transition::Instant,
+                    drop_preview: Transition::Instant,
+                    ..settings
+                };
+                assert_eq!(instant.is_motion_enabled(input), allowed);
+                assert!(!instant.enabled(input));
+            }
+        }
+    }
+}
+
 fn rect(x: f64, y: f64, width: f64, height: f64) -> LogicalRect {
     LogicalRect::new(x, y, width, height).unwrap()
 }

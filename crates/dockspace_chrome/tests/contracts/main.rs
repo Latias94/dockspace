@@ -9,6 +9,7 @@ mod popup;
 mod projection;
 mod strip;
 mod surface;
+mod visual;
 
 fn members(count: u64) -> Vec<TabMemberInfo> {
     (1..=count)

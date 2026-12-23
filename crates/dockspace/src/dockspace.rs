@@ -379,6 +379,14 @@ impl Dockspace {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, DockError>,
     ) -> Result<T, DockError> {
+        self.try_transaction_with_error(f)
+    }
+
+    /// Stages a compound edit like [`Self::try_transaction`], preserving the caller's error type.
+    pub fn try_transaction_with_error<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.detach_aborted_transaction();
         let mut staged = self.clone_for_transaction();
         let guard = TxCommitGuard(Arc::new(AtomicU8::new(STAGED)));
@@ -632,6 +640,12 @@ impl Dockspace {
     #[must_use]
     pub const fn has_active_gesture(&self) -> bool {
         self.active_drag.is_some() || self.active_resize.is_some()
+    }
+
+    /// Whether the core retains an external drag sample, including its overlay or dwell timer.
+    #[must_use]
+    pub const fn has_external_drag(&self) -> bool {
+        self.external_drag.is_some()
     }
 
     /// Cancels all active internal drags, resizes, and external drag overlays.
