@@ -1,10 +1,14 @@
 use super::*;
+use dockspace::{LogicalPoint, LogicalSize};
+use dockspace_host::placement::project_logical_pop_out;
+#[cfg(feature = "native-multiview")]
+use dockspace_host::placement::{
+    NativePlacementSnapshot, ObservedPlacement, WindowPresentation, observe_native_placement,
+    plan_native_placement_apply, resolve_native_placement,
+};
 
 struct GhostUpdate {
-    #[cfg(feature = "native-multiview")]
-    visible: bool,
-    #[cfg(feature = "native-multiview")]
-    passthrough: bool,
+    target: ProvisionalTarget,
     #[cfg(feature = "native-multiview")]
     applied: dockspace_os::ProvisionalWindowState,
 }
@@ -46,17 +50,13 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
             handle: slot.handle?,
             placement: slot.placement.pending().and_then(|_| slot.desired()),
             title: (slot.applied_title.as_ref() != Some(&slot.title)).then(|| slot.title.clone()),
-            ghost: slot.ghost.as_ref().map(|ghost| {
-                #[cfg(not(feature = "native-multiview"))]
-                let _ = ghost;
-                GhostUpdate {
-                    #[cfg(feature = "native-multiview")]
-                    visible: ghost.visible,
-                    #[cfg(feature = "native-multiview")]
-                    passthrough: ghost.passthrough,
-                    #[cfg(feature = "native-multiview")]
-                    applied: ghost.applied,
-                }
+            ghost: slot.ghost.as_ref().map(|ghost| GhostUpdate {
+                target: ghost
+                    .coordinator
+                    .pending_target()
+                    .unwrap_or_else(|| ghost.coordinator.desired()),
+                #[cfg(feature = "native-multiview")]
+                applied: ghost.applied,
             }),
             activate: std::mem::take(&mut slot.activate),
             simulated_desktop,
@@ -93,10 +93,22 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
         return;
     }
     if application == BoundsApplication::Failed {
-        if update.ghost.is_some() {
-            workspace.update(cx, |ws, cx| {
-                ws.open_failed(stamp, "Could not configure tear-off preview".into(), cx);
+        if let Some(ghost_update) = &update.ghost {
+            let transition = workspace.update(cx, |ws, _| {
+                ws.windows
+                    .get_mut(stamp)
+                    .and_then(|slot| slot.ghost.as_mut())
+                    .map(|ghost| {
+                        ghost
+                            .coordinator
+                            .record_apply_result(ghost_update.target, false, true)
+                    })
             });
+            if matches!(transition, None | Some(ProvisionalTransition::FailClosed)) {
+                workspace.update(cx, |ws, cx| {
+                    ws.open_failed(stamp, "Could not configure tear-off preview".into(), cx);
+                });
+            }
         } else if let Some(handler) = workspace.read(cx).on_window_error.clone() {
             handler(
                 stamp.surface,
@@ -106,7 +118,7 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
         }
         return;
     }
-    workspace.update(cx, |ws, _| {
+    workspace.update(cx, |ws, cx| {
         if let Some(slot) = ws.windows.get_mut(stamp) {
             if application == BoundsApplication::Applied
                 && let Some(placement) = update.placement
@@ -116,9 +128,20 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
             if let Some(title) = update.title {
                 slot.applied_title = Some(title);
             }
-            #[cfg(feature = "native-multiview")]
             if let (Some(ghost), Some(applied)) = (&mut slot.ghost, &update.ghost) {
-                ghost.applied = applied.applied;
+                let was_visible = ghost.coordinator.is_effectively_visible();
+                let _ = ghost.coordinator.record_apply_result(
+                    applied.target,
+                    application == BoundsApplication::Applied,
+                    false,
+                );
+                #[cfg(feature = "native-multiview")]
+                {
+                    ghost.applied = applied.applied;
+                }
+                if ghost.coordinator.is_effectively_visible() != was_visible {
+                    cx.notify();
+                }
             }
         }
     });
@@ -172,42 +195,48 @@ fn apply_bounds(
 }
 
 #[cfg(feature = "native-multiview")]
+const fn to_presentation(state: dockspace_os::NativeWindowState) -> WindowPresentation {
+    match state {
+        dockspace_os::NativeWindowState::Normal => WindowPresentation::Normal,
+        dockspace_os::NativeWindowState::Maximized => WindowPresentation::Maximized,
+        dockspace_os::NativeWindowState::Minimized => WindowPresentation::Minimized,
+    }
+}
+
+#[cfg(feature = "native-multiview")]
 fn apply_native_bounds(
     handle: raw_window_handle::WindowHandle<'_>,
     update: &mut WindowUpdate,
 ) -> bool {
     if let Some(ghost) = &mut update.ghost {
         let desired = dockspace_os::ProvisionalWindowDesired {
-            placement: update
-                .placement
-                .map(|d| d.placement.bounds)
-                .or(ghost.applied.placement),
-            visible: Some(ghost.visible),
-            passthrough: Some(ghost.passthrough),
+            placement: Some(ghost.target.bounds),
+            visible: Some(ghost.target.visible),
+            passthrough: Some(ghost.target.passthrough),
         };
         return dockspace_os::apply_provisional_delta(handle, &mut ghost.applied, desired).all_ok();
     }
     if let Some(desired) = update.placement {
         use dockspace_os::NativeWindowState::{Maximized, Normal};
         let caps = dockspace_os::capabilities();
-        let bounds = match native_target(
+        let resolved = match resolve_native_placement(
             desired.placement,
-            caps.desktop_coordinates_are_logical,
             &update.monitors,
+            caps.desktop_coordinates_are_logical,
+            true,
         ) {
-            Ok(Some(bounds)) => bounds,
+            Ok(Some(resolved)) => resolved,
             Ok(None) => return true,
             Err(_) => return false,
         };
-        let state = dockspace_os::window_placement_snapshot(handle).map(|snapshot| snapshot.state);
-        if state.is_some_and(|state| state != Normal)
-            && !dockspace_os::set_window_state(handle, Normal)
-        {
+        let current_state = dockspace_os::window_placement_snapshot(handle)
+            .map(|snapshot| to_presentation(snapshot.state));
+        let plan = plan_native_placement_apply(resolved, current_state);
+        if plan.restore_normal_first && !dockspace_os::set_window_state(handle, Normal) {
             return false;
         }
-        return dockspace_os::move_window(handle, bounds.min(), Some(bounds.size()))
-            && (desired.placement.state == ViewportWindowState::Normal
-                || dockspace_os::set_window_state(handle, Maximized));
+        return dockspace_os::move_window(handle, plan.bounds.min(), Some(plan.bounds.size()))
+            && (!plan.maximize_after || dockspace_os::set_window_state(handle, Maximized));
     }
     true
 }
@@ -256,32 +285,20 @@ pub(super) fn viewport_placement(
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let Some(snapshot) = dockspace_os::window_placement_snapshot(handle)
     {
-        use dockspace_os::NativeWindowState;
-        let minimized = snapshot.state == NativeWindowState::Minimized;
-        let state = match snapshot.state {
-            NativeWindowState::Maximized => ViewportWindowState::Maximized,
-            NativeWindowState::Minimized => {
-                previous.map_or(ViewportWindowState::Normal, |p| p.state)
+        return match observe_native_placement(
+            NativePlacementSnapshot {
+                state: to_presentation(snapshot.state),
+                normal_bounds: snapshot.normal_bounds,
+                desktop_logical: snapshot.desktop_coordinates_are_logical,
+            },
+            scale_factor,
+        ) {
+            ObservedPlacement::Ready(placement) => Some((placement, false)),
+            ObservedPlacement::StateOnly(state) => {
+                previous.map(|placement| (placement.with_state(state), false))
             }
-            NativeWindowState::Normal => ViewportWindowState::Normal,
+            ObservedPlacement::Minimized => previous.map(|placement| (placement, true)),
         };
-        if let Some(bounds) = snapshot.normal_bounds {
-            let coordinate_space = if snapshot.desktop_coordinates_are_logical {
-                ViewportCoordinateSpace::Logical
-            } else {
-                ViewportCoordinateSpace::Physical
-            };
-            return Some((
-                ViewportPlacement {
-                    bounds,
-                    coordinate_space,
-                    scale_factor,
-                    state,
-                },
-                minimized,
-            ));
-        }
-        return previous.map(|placement| (placement.with_state(state), minimized));
     }
     let bounds = window.window_bounds();
     let state = if matches!(bounds, WindowBounds::Windowed(_)) {
@@ -300,22 +317,13 @@ pub(super) fn viewport_placement(
 }
 
 pub(crate) fn relative_pop_out(window: &Window) -> Option<ViewportPlacement> {
-    let (mut placement, _) = viewport_placement(window, None)?;
-    let unit = if placement.coordinate_space == ViewportCoordinateSpace::Physical {
-        placement.scale_factor
-    } else {
-        1.0
-    };
-    let bounds = placement.bounds;
-    placement.state = ViewportWindowState::Normal;
-    placement.bounds = PhysicalRect::new(
-        bounds.x() + 48.0 * unit,
-        bounds.y() + 48.0 * unit,
-        560.0 * unit,
-        390.0 * unit,
+    let (placement, _) = viewport_placement(window, None)?;
+    project_logical_pop_out(
+        placement,
+        LogicalPoint::new(48.0, 48.0).ok()?,
+        LogicalSize::new(560.0, 390.0).ok()?,
     )
-    .ok()?;
-    Some(placement)
+    .ok()
 }
 
 fn pixel_rect(bounds: Bounds<gpui::Pixels>) -> Option<PhysicalRect> {
@@ -338,7 +346,10 @@ impl WindowRegistry {
     )]
     pub(super) fn native_placement(&self, bounds: PhysicalRect) -> ViewportPlacement {
         #[cfg(feature = "native-multiview")]
-        if let Some(monitor) = nearest_monitor(&self.sampler.monitors.get_or_refresh(), bounds) {
+        if let Some((_, monitor)) = dockspace::MonitorWorkArea::select_for_rect(
+            &self.sampler.monitors.get_or_refresh(),
+            bounds,
+        ) {
             let coordinate_space = if dockspace_os::capabilities().desktop_coordinates_are_logical {
                 ViewportCoordinateSpace::Logical
             } else {
@@ -387,21 +398,7 @@ pub(super) fn window_bounds(placement: ViewportPlacement, cx: &App) -> WindowBou
     }
 }
 
-#[cfg(feature = "native-multiview")]
-fn nearest_monitor(
-    monitors: &[dockspace::MonitorWorkArea],
-    rect: PhysicalRect,
-) -> Option<&dockspace::MonitorWorkArea> {
-    let center = rect.center();
-    monitors.iter().min_by(|a, b| {
-        a.bounds
-            .distance_to_point(center)
-            .total_cmp(&b.bounds.distance_to_point(center))
-            .then_with(|| b.is_primary.cmp(&a.is_primary))
-    })
-}
-
-#[cfg(feature = "native-multiview")]
+#[cfg(all(test, feature = "native-multiview"))]
 pub(super) fn native_target(
     placement: ViewportPlacement,
     logical_desktop: bool,
@@ -409,15 +406,8 @@ pub(super) fn native_target(
 ) -> Result<Option<PhysicalRect>, dockspace::DockError> {
     // Keep GPUI's display-checked origin. An unconstrained resolve would restore a
     // saved origin on a disconnected monitor, overriding the fallback in window_bounds.
-    if monitors.is_empty() {
-        return Ok(None);
-    }
-    let space = if logical_desktop {
-        ViewportCoordinateSpace::Logical
-    } else {
-        ViewportCoordinateSpace::Physical
-    };
-    let options = dockspace::PlacementOptions::new(space).with_min_size(1.0, 1.0);
-    let resolved = placement.resolve_for_monitors(monitors, options)?;
-    Ok(Some(resolved.bounds))
+    Ok(
+        resolve_native_placement(placement, monitors, logical_desktop, true)?
+            .map(|resolved| resolved.bounds),
+    )
 }

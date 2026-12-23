@@ -463,7 +463,7 @@ impl<'a> Ui<'a> {
             self.tab(MAIN_SURFACE, SPLIT, "Log"),
             MouseButton::Right,
         );
-        self.keys(MAIN_SURFACE, "down enter");
+        self.keys(MAIN_SURFACE, "down down enter");
         assert_ne!(self.node(SPLIT), self.node(EDITOR));
     }
 
@@ -874,7 +874,7 @@ fn direction_flip_pop_out_and_dock_back_interrupt_motion(cx: &mut TestAppContext
     ui.collapse();
     ui.in_flight(2);
     ui.click(main, ui.tab(main, key, COMPARE), MouseButton::Right);
-    ui.keys(main, "down down down down down enter");
+    ui.keys(main, "down down down down down down enter");
     let pop = ui.read(|ws| ws.dockspace().item_location(BEFORE).unwrap().surface);
     assert_ne!(pop, main);
     assert_eq!(compare(&ui.frame(pop)).1, key);
@@ -1045,7 +1045,7 @@ fn moving_tab_context_menu_keeps_its_original_target(cx: &mut TestAppContext) {
     ui.in_flight(8);
     let moved = ui.read(|ws| ws.tab_bounds(main, DRAG.into()).unwrap());
     assert!(!moved.contains(&at));
-    ui.keys(main, "down enter");
+    ui.keys(main, "down down enter");
     assert_ne!(ui.node(DRAG), home, "menu still splits its original tab");
     assert_eq!(ui.node(EDITOR), home);
 }

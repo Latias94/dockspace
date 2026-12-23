@@ -4,7 +4,6 @@ use dockspace_host::{
         CloseAuthority, CloseConflictPolicy, CloseCoordinator, ExplicitMainRootClosePolicy,
         PopOutCloseBehavior,
     },
-    focus::{FocusCommand, FocusIntent, FocusNavigator},
     gesture::GestureCoordinator,
     session::{ReconcilePlan, SessionState},
     windows::{prune_node_map, prune_surface_map},
@@ -22,8 +21,8 @@ use dockspace::{
     ZoomTarget,
 };
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Keystroke, Pixels,
-    Point, SharedString, Subscription, Task, Window,
+    AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, Pixels, Point, SharedString,
+    Subscription, Task, Window,
 };
 
 use crate::element::{FrameGeometry, Menu, intercept_menu_key};
@@ -35,6 +34,7 @@ use crate::{
 };
 
 mod gesture;
+mod navigation;
 use gesture::{ChromeHover, DragHover, HoverTimer};
 pub(crate) use gesture::{Gesture, ResizeControl, ResizeHover, TabPressPart, TabTarget};
 
@@ -914,18 +914,6 @@ impl DockWorkspace {
         self.external_drop_handler = Some(Rc::new(handler));
     }
 
-    pub(crate) fn any_closable_tab(&self, node: NodeId, selection: TabSelection, cx: &App) -> bool {
-        self.core
-            .visit_matching_tabs(node, selection, self.direction, |key| {
-                if self.can_close_scope(key.close_scope(), cx) {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .is_break()
-    }
-
     // Explicit surface requests and shutdown batches can close all primary items
     // while retaining the surface itself. Interactive close excludes this scope.
     pub(crate) fn can_close_plan(&self, scope: CloseScope, cx: &App) -> bool {
@@ -1154,28 +1142,6 @@ impl DockWorkspace {
         Some(layout)
     }
 
-    fn reconcile_focus(&mut self, layout: &SurfaceLayout) {
-        if self
-            .focused_panes
-            .get(&layout.surface)
-            .is_some_and(|item| !layout.is_pane_focusable(*item))
-        {
-            self.focused_panes.remove(&layout.surface);
-        }
-        let nav = FocusNavigator {
-            core: &self.core,
-            layout,
-        };
-        let preferred = nav
-            .target(self.focused_node(layout.surface))
-            .or_else(|| nav.target(None));
-        if let Some(node) = preferred {
-            self.focused_nodes.insert(layout.surface, node);
-        } else {
-            self.focused_nodes.remove(&layout.surface);
-        }
-    }
-
     fn solve_layout(
         &mut self,
         surface: SurfaceId,
@@ -1295,123 +1261,6 @@ impl DockWorkspace {
         self.windows.lookup(window.window_handle().window_id())
     }
 
-    pub(crate) fn handle_shortcut(
-        &mut self,
-        stamp: Stamp,
-        key: &Keystroke,
-        focused_item: Option<ItemId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.focused_within_surface(stamp, window, cx)
-            || self.has_active_gesture()
-            || self
-                .menu
-                .as_ref()
-                .is_some_and(|menu| menu.session.stamp == stamp)
-            || key.modifiers.alt
-            || key.modifiers.function
-        {
-            return false;
-        }
-        let ctrl = key.modifiers.control && !key.modifiers.platform;
-        let cmd = cfg!(target_os = "macos") && key.modifiers.platform && !key.modifiers.control;
-        let surface = stamp.surface;
-        let zoomed = match self.core.zoomed(surface) {
-            Some(ZoomTarget::Item(item)) => Some(item),
-            _ => None,
-        };
-        let Some(layout) = self.last_layout(surface) else {
-            return false;
-        };
-        let item = zoomed.or(focused_item);
-        // Native focus can remain on a covered child. Do not redirect its key to
-        // the fallback container chosen during focus reconciliation either.
-        if let Some(item) = item
-            && !(self
-                .core
-                .item_location(item)
-                .is_some_and(|location| location.visible && location.surface == surface)
-                && layout.is_pane_focusable(item))
-        {
-            return false;
-        }
-        let focused = self.focused_node(surface);
-        match key.key.as_str() {
-            "tab" if ctrl => {
-                let nav = FocusNavigator {
-                    core: &self.core,
-                    layout,
-                };
-                let command = if key.modifiers.shift {
-                    FocusCommand::FocusPrevTab
-                } else {
-                    FocusCommand::FocusNextTab
-                };
-                let focus = item
-                    .and_then(|item| layout.pane(item))
-                    .map(|pane| pane.tabs_node.unwrap_or(pane.node))
-                    .or(focused);
-                let Some(FocusIntent::Cycle(node, delta)) = nav.resolve(focus, command) else {
-                    return false;
-                };
-                let restored = zoomed.is_some() && self.core.unzoom(surface).unwrap_or(false);
-                let previous = self.core.selected_tab(node);
-                let next = self.core.cycle_tab(node, delta).ok().flatten();
-                self.reveal_selected_tab(node);
-                self.flush_effects(cx);
-                self.focus_node(surface, node, cx);
-                restored || (next.is_some() && next != previous)
-            }
-            "w" if (ctrl || cmd) && !key.modifiers.shift => {
-                let scope = if let Some(item) = zoomed {
-                    Some(CloseScope::Item(item))
-                } else if let Some(item) = item {
-                    self.enclosing_tabs(layout, item)
-                        .into_iter()
-                        .find_map(|node| self.selected_tab_scope(node))
-                        .or(Some(CloseScope::Item(item)))
-                } else {
-                    focused.and_then(|node| {
-                        if layout.is_tabs_focusable(node) {
-                            return self.selected_tab_scope(node);
-                        }
-                        layout
-                            .all_panes()
-                            .find(|pane| pane.node == node && layout.is_pane_focusable(pane.item))
-                            .map(|pane| CloseScope::Item(pane.item))
-                    })
-                };
-                let Some(scope) = scope else { return false };
-                let pending = self.close.pending(&self.core, scope).is_some();
-                match self.interactive_close(scope, window, cx) {
-                    Ok(CloseOutcome::Closed { items }) => !items.is_empty(),
-                    Ok(CloseOutcome::Pending(_)) => !pending,
-                    Ok(CloseOutcome::Vetoed) | Err(_) => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn enclosing_tabs(&self, layout: &SurfaceLayout, item: ItemId) -> Vec<NodeId> {
-        let Some(pane) = layout.pane(item) else {
-            return Vec::new();
-        };
-        pane.tabs_node
-            .into_iter()
-            .chain(
-                self.core
-                    .enclosing_tabs(layout, pane.tabs_node.unwrap_or(pane.node)),
-            )
-            .filter(|&node| layout.is_tabs_focusable(node))
-            .collect()
-    }
-
-    fn selected_tab_scope(&self, node: NodeId) -> Option<CloseScope> {
-        self.core.selected_tab(node).map(TabKey::close_scope)
-    }
-
     pub(crate) fn tab_is_dirty(&self, key: TabKey, cx: &App) -> bool {
         let dirty = |item| {
             self.panels
@@ -1452,38 +1301,6 @@ impl DockWorkspace {
 
     pub(crate) fn is_pop_out(&self, surface: SurfaceId) -> bool {
         self.core.surface_kind(surface) == Some(SurfaceKind::PopOut)
-    }
-
-    pub(crate) fn focus_target(
-        &self,
-        stamp: Stamp,
-        item: ItemId,
-        window: &Window,
-        cx: &App,
-    ) -> Option<FocusHandle> {
-        let location = self
-            .core
-            .item_location(item)
-            .filter(|location| location.surface == stamp.surface && location.active)?;
-        if self
-            .windows
-            .get(stamp)
-            .is_some_and(|slot| !slot.closing() && slot.handle == Some(window.window_handle()))
-            && self.focused_within_surface(stamp, window, cx)
-            && self.last_layout(stamp.surface).is_none_or(|layout| {
-                if layout.pane(item).is_some() {
-                    layout.is_pane_content_visible(item)
-                } else if layout.tabs(location.node).is_some() {
-                    layout.is_tabs_focusable(location.node)
-                } else {
-                    true
-                }
-            })
-        {
-            self.panels.get(&item)?.focus_handle(cx)
-        } else {
-            None
-        }
     }
 }
 

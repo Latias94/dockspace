@@ -39,7 +39,7 @@ mod controls;
 mod input;
 mod layers;
 mod tabs;
-use controls::{Control, drawer_mode_control, floating_controls, floating_panel, solve_title};
+use controls::{drawer_mode_control, floating_controls, floating_panel, solve_title};
 use input::track_chrome_hover;
 use tabs::tab_title;
 mod menu;
@@ -263,6 +263,12 @@ impl Action {
                 DockAction::SelectTab(node, key) => {
                     let _ = ws.select_tab(node, key, cx);
                 }
+                DockAction::PinTab(node, key) => {
+                    let _ = ws.pin_tab(node, key, cx);
+                }
+                DockAction::UnpinTab(node, key) => {
+                    let _ = ws.unpin_tab(node, key, cx);
+                }
                 DockAction::Close(scope) => {
                     let _ = ws.interactive_close(scope, window, cx);
                 }
@@ -292,7 +298,9 @@ impl Action {
                     let _ = ws.dock_surface_back_to_primary(surface, cx);
                 }
                 DockAction::Zoom(surface, target) => {
-                    let _ = ws.edit(cx, |core| core.zoom(surface, target));
+                    if ws.can_zoom_target(surface, target, cx) {
+                        let _ = ws.edit(cx, |core| core.zoom(surface, target));
+                    }
                 }
                 DockAction::Unzoom(surface) => {
                     let _ = ws.edit(cx, |core| core.unzoom(surface));
@@ -540,6 +548,22 @@ fn dirty_dot(style: &DockStyle) -> AnyElement {
                 .rounded_full()
                 .bg(style.theme.tabs.dirty_dot),
         )
+        .into_any_element()
+}
+
+fn pin_badge(style: &DockStyle, selected: bool, focused: bool) -> AnyElement {
+    let color = if selected && focused {
+        style.theme.tabs.active_ink
+    } else {
+        style.theme.tabs.close_ink
+    };
+    div()
+        .debug_selector(|| "dock-pinned-tab-badge".into())
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(DockIcon::Pin.render(color))
         .into_any_element()
 }
 

@@ -1653,7 +1653,7 @@ fn viewport_resize_shock_overflow_and_menu_keyboard_journey(cx: &mut TestAppCont
         assert!(work.log.menu_reads.get() > reads);
         work.step(
             "Enter the host-provided Inspect workspace command",
-            |work| work.keys("down down down down enter"),
+            |work| work.keys("down down down down down enter"),
         );
         assert_eq!(work.log.menu_invocations.get(), 1);
         assert!(!work.frame().popup());
@@ -2213,9 +2213,10 @@ fn close_tab(work: &mut Workbench<'_>, kind: Kind, tab: TabHit, at: Point<Pixels
             TabKey::Item(item) => vec![item],
             TabKey::Layout(node) => core.items_in_node(node),
         };
-        let immediate = items
-            .iter()
-            .all(|&item| core.policy().effective_close(item) == ClosePolicy::Immediate);
+        let immediate = core.can_close_tab(tab.node, tab.key)
+            && items
+                .iter()
+                .all(|&item| core.policy().effective_close(item) == ClosePolicy::Immediate);
         (items, immediate)
     });
     match kind {

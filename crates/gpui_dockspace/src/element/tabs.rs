@@ -174,7 +174,8 @@ impl Painter<'_> {
                     label_width,
                     icon,
                     // Solved members already belong to this strip. Recheck membership on click.
-                    close: !ws.core.policy().locked
+                    close: !member.pinned
+                        && ws.core.can_close_tab(tabs.node, member.key)
                         && ws.can_close_scope(member.key.close_scope(), self.cx),
                     dirty: ws.tab_is_dirty(member.key, self.cx),
                 })
@@ -212,17 +213,27 @@ impl Painter<'_> {
 
         let direction = self.direction;
         let mut visible_details = details.iter().flatten();
-        let mut measured = MeasuredTabStrip::from_measurements(&tabs.members, |_| {
+        let mut measured = MeasuredTabStrip::from_measurements(&tabs.members, |member| {
             let detail = visible_details
                 .next()
                 .expect("each visible member has details");
             let measurement = TabMeasurement::new(detail.label_width)
                 .with_leading(if detail.icon.is_some() { 16.0 } else { 0.0 })
                 .with_closable(detail.close);
-            if detail.dirty && config.close_button_extent <= 0.0 {
-                measurement.with_status(8.0)
+            if config.close_button_extent <= 0.0 {
+                if detail.dirty {
+                    measurement.with_status(8.0)
+                } else if member.pinned {
+                    measurement.with_status(16.0)
+                } else {
+                    measurement
+                }
+            } else if member.pinned && detail.dirty {
+                measurement
+                    .with_status(8.0)
+                    .with_reserve_trailing_slot(true)
             } else {
-                measurement.with_reserve_trailing_slot(detail.dirty)
+                measurement.with_reserve_trailing_slot(detail.dirty || member.pinned)
             }
         })
         .with_config(config)
@@ -477,12 +488,11 @@ impl Painter<'_> {
             1.0
         };
         let status = tab.status_slot();
-        let trailing = if let Some(slot) = status {
+        let trailing = status.map_or(0.0, |slot| {
             slot.layout_bounds.width() + self.style.metrics.tab_strip.status_slot_spacing
-        } else {
-            tab.trailing_slot()
-                .map_or(0.0, |slot| slot.layout_bounds.width())
-        };
+        }) + tab
+            .trailing_slot()
+            .map_or(0.0, |slot| slot.layout_bounds.width());
         let content = self.skin.render_tab(
             TabChrome {
                 title: detail.title,
@@ -549,10 +559,55 @@ impl Painter<'_> {
             });
         self.draw(element.into_any_element(), tab.full_bounds, visible);
 
-        if let Some(slot) = status {
-            if let Some(clip) = slot.clipped_to(visible) {
-                self.draw(dirty_dot(&self.style), slot.layout_bounds, clip);
-            }
+        if let Some(slot) = status
+            && let Some(clip) = slot.clipped_to(visible)
+        {
+            let indicator = if detail.dirty {
+                dirty_dot(&self.style)
+            } else {
+                pin_badge(&self.style, tab.selected, focused)
+            };
+            self.draw(
+                div()
+                    .size_full()
+                    .opacity(opacity)
+                    .child(indicator)
+                    .into_any_element(),
+                slot.layout_bounds,
+                clip,
+            );
+        }
+        if tab.pinned {
+            let Some(slot) = tab.trailing_slot() else {
+                return;
+            };
+            let full = slot.layout_bounds;
+            let Ok(bounds) = LogicalRect::new(
+                full.x(),
+                full.y() + inset,
+                full.width(),
+                (full.height() - 2.0 * inset).max(0.0),
+            ) else {
+                return;
+            };
+            let Some(clip) = slot
+                .clipped_to(visible)
+                .and_then(|rect| bounds.intersect(rect))
+            else {
+                return;
+            };
+            self.draw(
+                div()
+                    .size_full()
+                    .opacity(opacity)
+                    .child(pin_badge(&self.style, tab.selected, focused))
+                    .into_any_element(),
+                bounds,
+                clip,
+            );
+            return;
+        }
+        if status.is_some() {
             return;
         }
         let pressed = detail.close && self.tab_pressed(node, TabPressPart::Close(key));

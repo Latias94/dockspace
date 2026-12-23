@@ -17,7 +17,8 @@ impl DockWorkspace {
                         if let Some(placement) = placement {
                             self.windows.request_placement(stamp, placement);
                         } else {
-                            slot.placement = PlacementSync::default();
+                            let baseline = slot.placement.applied().map(|write| write.placement);
+                            slot.placement.clear_for_unplaced_surface(baseline);
                             slot.version = 0;
                             slot.applied_version = None;
                         }
@@ -33,7 +34,14 @@ impl DockWorkspace {
                     }
                 }
             }
-            DockEffect::CloseSurface { surface } => self.retire_window(surface, cx),
+            DockEffect::CloseSurface { surface } => {
+                if let Some(slot) = self.windows.slots.get_mut(&surface)
+                    && let Some(ghost) = &mut slot.ghost
+                {
+                    let _ = ghost.coordinator.apply_effect(&effect);
+                }
+                self.retire_window(surface, cx);
+            }
             DockEffect::UpdateSurfacePlacement { surface, placement } => {
                 if self.is_pop_out(surface)
                     && let Some(stamp) = self.stamp_for(surface)
@@ -59,9 +67,8 @@ impl DockWorkspace {
                 let title = title.map_or_else(|| self.source_title(source, cx), Into::into);
                 let ghost = Ghost {
                     mount: std::cell::RefCell::new(mount),
-                    visible: true,
+                    coordinator: ProvisionalCoordinator::new(surface, bounds),
                     direction: self.direction,
-                    passthrough: true,
                     #[cfg(feature = "native-multiview")]
                     applied: dockspace_os::ProvisionalWindowState::default(),
                 };
@@ -74,26 +81,21 @@ impl DockWorkspace {
                 );
             }
             DockEffect::MoveSurface { surface, bounds } => {
-                if let Some(stamp) = self.stamp_for(surface) {
+                if let Some(slot) = self.windows.slots.get_mut(&surface) {
+                    if let Some(ghost) = &mut slot.ghost {
+                        let _ = ghost.coordinator.apply_effect(&effect);
+                    }
+                    let stamp = slot.stamp(surface);
                     let placement = self.windows.native_placement(bounds);
                     self.windows.request_placement(stamp, placement);
                     self.queue_window_apply(stamp, cx);
                 }
             }
-            DockEffect::SetSurfaceVisible { surface, visible } => {
+            DockEffect::SetSurfaceVisible { surface, .. }
+            | DockEffect::SetSurfacePassthrough { surface, .. } => {
                 self.change_window(surface, cx, |slot| {
                     if let Some(ghost) = &mut slot.ghost {
-                        ghost.visible = visible;
-                    }
-                });
-            }
-            DockEffect::SetSurfacePassthrough {
-                surface,
-                passthrough,
-            } => {
-                self.change_window(surface, cx, |slot| {
-                    if let Some(ghost) = &mut slot.ghost {
-                        ghost.passthrough = passthrough;
+                        let _ = ghost.coordinator.apply_effect(&effect);
                     }
                 });
             }

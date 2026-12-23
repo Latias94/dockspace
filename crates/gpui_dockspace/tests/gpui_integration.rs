@@ -40,6 +40,8 @@ mod sessions;
 mod theming;
 #[path = "gpui_integration/wave2.rs"]
 mod wave2;
+#[path = "gpui_integration/wave6.rs"]
+mod wave6;
 
 const A: ItemId = ItemId::const_new::<1>();
 const B: ItemId = ItemId::const_new::<2>();
@@ -1124,7 +1126,7 @@ fn context_and_actions_menu_keyboard_navigation_can_read_the_workspace(cx: &mut 
                 .simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         }
         work.frame();
-        work.ui.simulate_keystrokes("down enter");
+        work.ui.simulate_keystrokes("down down enter");
         work.frame();
         assert_ne!(work.tabs(A), work.tabs(B));
     }
@@ -1539,9 +1541,9 @@ fn keyboard_can_split_the_context_tab_right_or_down(cx: &mut TestAppContext) {
             .simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         work.frame();
         work.ui.simulate_keystrokes(if axis == Axis::Horizontal {
-            "down enter"
-        } else {
             "down down enter"
+        } else {
+            "down down down enter"
         });
         work.frame();
         let layout = work.layout();
