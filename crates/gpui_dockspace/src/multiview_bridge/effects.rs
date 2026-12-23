@@ -95,8 +95,78 @@ impl DockWorkspace {
                     self.queue_window_apply(stamp, cx);
                 }
             }
-            DockEffect::SetSurfaceVisible { surface, .. }
-            | DockEffect::SetSurfacePassthrough { surface, .. } => {
+            DockEffect::SetSurfaceVisible { surface, visible } => {
+                let mut stamp_to_apply = None;
+                let mut redraw_ghost = None;
+                let mut notify_workspace = false;
+                if let Some(slot) = self.windows.slots.get_mut(&surface) {
+                    let stamp = slot.stamp(surface);
+                    stamp_to_apply = Some(stamp);
+                    if let Some(ghost) = &mut slot.ghost {
+                        let transition = ghost.coordinator.apply_effect(&effect);
+                        if transition == ProvisionalTransition::ReleasePreviewIfHidden {
+                            if ghost.mount.borrow().omit_source().is_some() {
+                                if let Some(handle) = slot.handle {
+                                    redraw_ghost = Some((stamp, handle));
+                                } else {
+                                    // The ghost window has not opened yet, so it has never
+                                    // mounted the live entity.
+                                    ghost.mount.borrow_mut().release();
+                                    notify_workspace = true;
+                                }
+                            }
+                        } else if visible
+                            && ghost.coordinator.desired().visible
+                            && ghost.mount.borrow().omit_source().is_none()
+                            && let Some(source) = self.core.active_drag_source()
+                            && ghost
+                                .mount
+                                .borrow_mut()
+                                .acquire(
+                                    &self.core,
+                                    source,
+                                    Some(
+                                        dockspace_host::windows::CustomPreviewPolicy::UnmountSource,
+                                    ),
+                                )
+                                .is_some()
+                        {
+                            notify_workspace = true;
+                        }
+                    }
+                }
+                if let Some(stamp) = stamp_to_apply {
+                    self.queue_window_apply(stamp, cx);
+                }
+                if let Some((stamp, handle)) = redraw_ghost {
+                    let session = self.window_session(stamp);
+                    let weak = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let should_redraw = weak.upgrade().is_some_and(|workspace| {
+                            let ws = workspace.read(cx);
+                            session.current(ws)
+                                && ws.windows.get(stamp).is_some_and(|slot| {
+                                    slot.handle == Some(handle)
+                                        && slot.ghost.as_ref().is_some_and(|ghost| {
+                                            !ghost.coordinator.desired().visible
+                                                && !ghost.coordinator.is_effectively_visible()
+                                                && ghost.mount.borrow().omit_source().is_some()
+                                        })
+                                })
+                        });
+                        if should_redraw {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            });
+                        }
+                    });
+                }
+                if notify_workspace {
+                    cx.notify();
+                }
+            }
+            DockEffect::SetSurfacePassthrough { surface, .. } => {
                 self.change_window(surface, cx, |slot| {
                     if let Some(ghost) = &mut slot.ghost {
                         let _ = ghost.coordinator.apply_effect(&effect);

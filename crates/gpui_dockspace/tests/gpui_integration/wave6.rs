@@ -1057,3 +1057,572 @@ fn floating_grip_menu_omits_zoom_section_preserving_pop_out_as_first_item(cx: &m
         "first entry in floating menu popped the frame out to a second surface"
     );
 }
+
+#[gpui::test]
+fn active_tab_zoom_ignores_inactive_and_hidden_siblings_and_context_zoom_selects_target_tab(
+    cx: &mut TestAppContext,
+) {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B, C, D]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (_, alpha) = work.panel(A, "Alpha");
+    let (_, beta) = work.panel(B, "Beta");
+    let (_, gamma) = work.panel(C, "Gamma");
+    let (_, delta) = work.panel(D, "Delta");
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
+
+    // Mark inactive sibling C and hidden sibling D as non-zoomable.
+    gamma.zoom_disabled.set(true);
+    delta.zoom_disabled.set(true);
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| core.set_item_visibility(D, false))
+            .unwrap();
+    });
+    work.frame();
+
+    let node = work.tabs(A);
+    assert_eq!(
+        work.read(|ws| ws.dockspace().selected_tab(node)),
+        Some(A.into())
+    );
+
+    // Active zoomable tab A must remain zoomable even though inactive C and hidden D are not.
+    probe.take();
+    work.frame();
+    let max_at = probe.control(DockIcon::Maximize);
+    work.click(max_at);
+    assert_eq!(
+        work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+        Some(ZoomTarget::Node(node))
+    );
+    assert_eq!(
+        work.read(|ws| ws.dockspace().selected_tab(node)),
+        Some(A.into())
+    );
+
+    // Unzoom via Minimize control.
+    probe.take();
+    work.frame();
+    let min_at = probe.control(DockIcon::Minimize);
+    work.click(min_at);
+    assert_eq!(work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)), None);
+
+    // Right-clicking unselected zoomable tab B and invoking Zoom selects B and zooms the container.
+    let b_center = work.tab(B).center();
+    work.ui
+        .simulate_mouse_down(b_center, MouseButton::Right, Modifiers::none());
+    work.frame();
+    assert_eq!(
+        work.read(|ws| ws.dockspace().selected_tab(node)),
+        Some(A.into()),
+        "opening context menu on unselected tab B must not pre-select B"
+    );
+    // Layout section rows: Pin Tab, Split Right, Split Down, Zoom (4th item).
+    work.ui.simulate_keystrokes("down down down down enter");
+    work.frame();
+    assert_eq!(
+        work.read(|ws| ws.dockspace().selected_tab(node)),
+        Some(B.into()),
+        "ZoomTab context action must select B"
+    );
+    assert_eq!(
+        work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+        Some(ZoomTarget::Node(node)),
+        "ZoomTab context action must zoom the container"
+    );
+    assert_eq!(
+        work.read(|ws| ws.focused_node(MAIN_SURFACE)),
+        Some(node),
+        "ZoomTab context action must focus the zoomed container"
+    );
+
+    // Unzoom and switch back to A, then verify right-clicking unselected non-zoomable C disables Zoom.
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| core.unzoom(MAIN_SURFACE)).unwrap();
+        ws.select_tab(node, A.into(), cx).unwrap();
+    });
+    work.frame();
+    let popup_bg = work.read(|ws| ws.theme().popups.bg);
+    let c_center = work.tab(C).center();
+    work.ui
+        .simulate_mouse_down(c_center, MouseButton::Right, Modifiers::none());
+    work.frame();
+    let context_bounds = work.ui.update(|window, _| {
+        let scale = window.scale_factor();
+        let quad = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| quad.background == popup_bg.into())
+            .expect("context menu popup must be painted");
+        Bounds::new(
+            point(
+                px(quad.bounds.origin.x.as_f32() / scale),
+                px(quad.bounds.origin.y.as_f32() / scale),
+            ),
+            size(
+                px(quad.bounds.size.width.as_f32() / scale),
+                px(quad.bounds.size.height.as_f32() / scale),
+            ),
+        )
+    });
+    // Row 0 = Pin Tab, Row 1 = Split Right, Row 2 = Split Down, Row 3 = Zoom (inset 5px, row 28px).
+    let zoom_row_at = point(
+        context_bounds.center().x,
+        context_bounds.top() + px(5.0 + 3.0 * 28.0 + 14.0),
+    );
+    work.click(zoom_row_at);
+    assert_eq!(
+        work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+        None,
+        "disabled Zoom row on non-zoomable tab C must not zoom"
+    );
+    assert_eq!(
+        work.read(|ws| ws.dockspace().selected_tab(node)),
+        Some(A.into()),
+        "disabled Zoom row on non-zoomable tab C must leave selection unchanged"
+    );
+    work.ui.simulate_keystrokes("escape");
+    work.frame();
+
+    // Disable zoom on active tab A while keeping B zoomable: header Maximize disappears,
+    // yet right-clicking unselected zoomable B still allows ZoomTab.
+    alpha.zoom_disabled.set(true);
+    assert!(!beta.zoom_disabled.get());
+    probe.take();
+    work.frame();
+    assert!(
+        !probe
+            .take()
+            .into_iter()
+            .any(|paint| matches!(paint, ChromePaint::Control(DockIcon::Maximize, _))),
+        "tab bar must omit Maximize when active tab A is non-zoomable"
+    );
+    let b_center = work.tab(B).center();
+    work.ui
+        .simulate_mouse_down(b_center, MouseButton::Right, Modifiers::none());
+    work.frame();
+    work.ui.simulate_keystrokes("down down down down enter");
+    work.frame();
+    assert_eq!(
+        work.read(|ws| ws.dockspace().selected_tab(node)),
+        Some(B.into())
+    );
+    assert_eq!(
+        work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+        Some(ZoomTarget::Node(node))
+    );
+}
+
+#[gpui::test]
+fn contained_floating_tab_bar_on_pop_out_omits_dock_pop_out_back(cx: &mut TestAppContext) {
+    let contains = |bounds: LogicalRect, at: Point<Pixels>| {
+        let x = f64::from(at.x);
+        let y = f64::from(at.y);
+        x >= bounds.x() && x <= bounds.max().x() && y >= bounds.y() && y <= bounds.max().y()
+    };
+
+    // Case 1: Pop-out with a main tab bar AND a contained floating frame with its own tab bar.
+    let layout = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B])),
+        )
+        .with_viewport_placement(placement(20.0, 560.0))
+        .with_floating(FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<21>(), DockNode::tabs([C, D])),
+            rect(60.0, 120.0, 320.0, 200.0),
+        )),
+    ])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    work.panel(A, "Main");
+    work.panel(B, "PopOut Main");
+    work.panel(C, "Float Tab 1");
+    work.panel(D, "Float Tab 2");
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
+    work.ui.run_until_parked();
+
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    probe.take();
+    frame(&mut pop);
+    let dock_backs: Vec<Point<Pixels>> = probe
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            ChromePaint::Control(DockIcon::DockBack, at) => Some(at),
+            _ => None,
+        })
+        .collect();
+
+    let pop_layout = work.read(|ws| ws.last_layout(POP_OUT).unwrap().clone());
+    let main_tabs = work.tabs(B);
+    let float_tabs = work.tabs(C);
+    let main_header = pop_layout.tabs(main_tabs).unwrap().header_bounds.unwrap();
+    let float_header = pop_layout.tabs(float_tabs).unwrap().header_bounds.unwrap();
+    let float_title = pop_layout
+        .floating(FLOAT)
+        .unwrap()
+        .visible_title_bounds()
+        .unwrap();
+
+    assert!(
+        dock_backs.iter().any(|&at| contains(main_header, at)),
+        "pop-out main tab bar must render DockPopOutBack"
+    );
+    assert!(
+        dock_backs.iter().any(|&at| contains(float_title, at)),
+        "contained floating title bar must render DockFloatingBack"
+    );
+    assert!(
+        !dock_backs.iter().any(|&at| contains(float_header, at)),
+        "contained floating internal tab bar on a pop-out must not render DockPopOutBack"
+    );
+
+    // Case 2: Pop-out with a bare pane in Main and a contained floating frame with a tab bar
+    // must still omit DockPopOutBack on the floating tab bar AND render the surface fallback DockBack.
+    let bare_main_pop = DockLayout::new([
+        main_surface(DockNode::central_tabs([A])),
+        DockSurface::new(
+            POP_OUT,
+            DockRoot::new(RootId::const_new::<20>(), DockNode::pane(B)),
+        )
+        .with_viewport_placement(placement(20.0, 560.0))
+        .with_floating(FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<21>(), DockNode::tabs([C, D])),
+            rect(60.0, 120.0, 320.0, 200.0),
+        )),
+    ])
+    .unwrap();
+    work.update(|ws, _, cx| ws.replace_dockspace(new_core(bare_main_pop), cx).unwrap());
+    work.ui.run_until_parked();
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    probe.take();
+    frame(&mut pop);
+    let dock_backs: Vec<Point<Pixels>> = probe
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            ChromePaint::Control(DockIcon::DockBack, at) => Some(at),
+            _ => None,
+        })
+        .collect();
+    let pop_layout = work.read(|ws| ws.last_layout(POP_OUT).unwrap().clone());
+    let float_tabs = work.tabs(C);
+    let float_header = pop_layout.tabs(float_tabs).unwrap().header_bounds.unwrap();
+    let float_title = pop_layout
+        .floating(FLOAT)
+        .unwrap()
+        .visible_title_bounds()
+        .unwrap();
+    assert!(
+        !dock_backs.iter().any(|&at| contains(float_header, at)),
+        "contained floating tab bar must never render DockPopOutBack even when main is headerless"
+    );
+    let surface_dock_back = dock_backs
+        .into_iter()
+        .find(|&at| !contains(float_title, at) && contains(pop_layout.main_bounds, at))
+        .expect("headerless pop-out must still render surface-level fallback DockPopOutBack");
+    // While the contained float exists, DockPopOutBack is disabled by core policy.
+    pop.simulate_click(surface_dock_back, Modifiers::none());
+    work.frame();
+    assert_eq!(work.read(|ws| ws.dockspace().surfaces().len()), 2);
+
+    // Once the contained float is closed, surface-level DockPopOutBack becomes enabled and
+    // clicking it returns the headerless pop-out back to primary.
+    work.update(|ws, window, cx| {
+        let root = ws.dockspace().item_location(C).unwrap().root;
+        ws.request_close(CloseScope::Root(root), window, cx)
+            .unwrap();
+    });
+    probe.take();
+    frame(&mut pop);
+    let surface_dock_back = probe.control(DockIcon::DockBack);
+    pop.simulate_click(surface_dock_back, Modifiers::none());
+    work.frame();
+    assert_eq!(
+        work.read(|ws| ws.dockspace().surfaces().len()),
+        1,
+        "clicking enabled surface-level DockPopOutBack returns pop-out to primary"
+    );
+}
+
+#[gpui::test]
+fn zero_tab_bar_height_zoom_renders_clickable_fallback_unzoom_inside_main_bounds(
+    cx: &mut TestAppContext,
+) {
+    use dockspace::EdgeInsets;
+
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+        work.panel(A, "Alpha");
+        work.panel(B, "Beta");
+        let probe = ChromeProbe::default();
+        let node = work.tabs(A);
+        work.update(|ws, _, cx| {
+            ws.set_skin(probe.clone(), cx);
+            ws.set_direction(direction, cx);
+            ws.customize_style(
+                |style| {
+                    style.metrics.tab_bar_height = 0.0;
+                },
+                cx,
+            );
+            ws.edit(cx, |core| {
+                core.config_mut().surface_padding = EdgeInsets::uniform(18.0);
+                core.zoom(MAIN_SURFACE, ZoomTarget::Node(node))
+            })
+            .unwrap();
+        });
+        probe.take();
+        work.frame();
+
+        let layout = work.layout();
+        assert!(
+            layout.needs_surface_unzoom_fallback(),
+            "zero tab_bar_height while zoomed requires surface-level unzoom fallback"
+        );
+        assert!(
+            layout.tabs(node).unwrap().header_bounds.is_none(),
+            "zero tab_bar_height omits tab bar header"
+        );
+
+        let unzoom_at = probe.control(DockIcon::Minimize);
+        let x = f64::from(unzoom_at.x);
+        let y = f64::from(unzoom_at.y);
+        assert!(
+            x >= layout.main_bounds.x()
+                && x <= layout.main_bounds.max().x()
+                && y >= layout.main_bounds.y()
+                && y <= layout.main_bounds.max().y(),
+            "fallback unzoom control ({x}, {y}) must sit inside main_bounds {:?} in {direction:?}",
+            layout.main_bounds
+        );
+
+        // Verify the opaque pill backdrop is painted behind the fallback control inside main_bounds.
+        let pill_bg = work.read(|ws| ws.theme().drawers.mode_pill_bg);
+        let has_pill = work.ui.update(|window, _| {
+            let scale = window.scale_factor();
+            window.painted_quads().into_iter().any(|quad| {
+                if quad.background != pill_bg.into() {
+                    return false;
+                }
+                let qx = f64::from(quad.bounds.origin.x.as_f32() / scale);
+                let qy = f64::from(quad.bounds.origin.y.as_f32() / scale);
+                let qw = f64::from(quad.bounds.size.width.as_f32() / scale);
+                let qh = f64::from(quad.bounds.size.height.as_f32() / scale);
+                x >= qx && x <= qx + qw && y >= qy && y <= qy + qh
+            })
+        });
+        assert!(
+            has_pill,
+            "fallback unzoom control must be wrapped in an opaque pill backdrop"
+        );
+
+        // Clicking the fallback control unzooms the surface cleanly.
+        work.click(unzoom_at);
+        assert_eq!(
+            work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+            None,
+            "clicking fallback unzoom control with tab_bar_height == 0.0 must unzoom"
+        );
+    }
+}
+
+#[gpui::test]
+fn live_tear_off_hide_releases_preview_mount_and_reshow_reacquires_exclusively(
+    cx: &mut TestAppContext,
+) {
+    use dockspace::{EdgeInsets, LogicalSize, ScaleFactor, ViewportSnapshot};
+
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::central_tabs([A, B]), DockNode::tabs([C])],
+        )
+        .unwrap(),
+    );
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (_, state_a) = work.panel(A, "Live Editor");
+    work.panel(B, "Sibling");
+    work.panel(C, "Target");
+
+    let hints = Rc::new(RefCell::new(Vec::new()));
+    let client = PhysicalRect::new(0.0, 0.0, 1000.0, 740.0).unwrap();
+    let viewport = ViewportSnapshot::with_chrome_insets(
+        MAIN_SURFACE,
+        client,
+        client,
+        LogicalSize::new(1000.0, 740.0).unwrap(),
+        EdgeInsets::ZERO,
+        ScaleFactor::new(1.0).unwrap(),
+        ScaleFactor::new(1.0).unwrap(),
+        true,
+    )
+    .unwrap();
+    let samples = Rc::new(RefCell::new(outside_sample()));
+    work.update(|ws, _, cx| {
+        let samples = samples.clone();
+        ws.set_desktop_drag_sampler(move |_, _| Some(samples.borrow().clone()));
+        ws.set_skin(HintSkin(hints.clone()), cx);
+    });
+    work.frame();
+
+    let primary = work.window.window_id();
+    let c_center = center(
+        work.layout()
+            .main
+            .unwrap()
+            .panes
+            .iter()
+            .find(|pane| pane.item == C)
+            .unwrap()
+            .layout_bounds,
+    );
+    let inside_sample = DesktopDragInput {
+        cursor: PhysicalPoint::new(f64::from(c_center.x), f64::from(c_center.y)).unwrap(),
+        hovered_surface: Some(MAIN_SURFACE),
+        hovered_local_pos: Some(
+            LogicalPoint::new(f64::from(c_center.x), f64::from(c_center.y)).unwrap(),
+        ),
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: vec![],
+        viewports: vec![viewport],
+    };
+
+    // Phase 1: Tear off A outside the workspace -> ghost mounts live panel A exclusively.
+    let start = work.tab(A).center();
+    work.press(start);
+    work.drag_to(point(px(600.0), px(300.0)), Modifiers::none());
+    let surface = work
+        .read(DockWorkspace::provisional_surface)
+        .expect("provisional surface created on tear-off");
+    let ghost_handle = get_handle(&mut work, surface);
+    let mut ghost = VisualTestContext::from_window(ghost_handle, cx);
+    state_a.paints.borrow_mut().clear();
+    hints.borrow_mut().clear();
+    work.frame();
+    frame(&mut ghost);
+    work.frame();
+    assert!(
+        hints.borrow().contains(&primary),
+        "source pane shows DraggingOut placeholder while preview is visible outside"
+    );
+    assert!(
+        !state_a.paints.borrow().contains(&primary),
+        "source must not mount live panel A while ghost owns it"
+    );
+    assert!(
+        state_a.paints.borrow().contains(&ghost_handle.window_id()),
+        "ghost window mounts live panel A exclusively"
+    );
+
+    // Phase 2: Drag back inside workspace -> SetSurfaceVisible(false) triggers ghost redraw,
+    // unmounts live panel from ghost, releases PreviewMount, and restores live panel in source.
+    *samples.borrow_mut() = inside_sample;
+    work.drag_to(c_center, Modifiers::none());
+    state_a.paints.borrow_mut().clear();
+    hints.borrow_mut().clear();
+    work.frame();
+    frame(&mut ghost);
+    assert_eq!(
+        work.read(DockWorkspace::provisional_surface),
+        Some(surface),
+        "provisional surface remains alive while hidden during active drag"
+    );
+    assert!(
+        !hints.borrow().contains(&primary),
+        "source pane must not stay stuck on DraggingOut once preview is hidden"
+    );
+    assert!(
+        state_a.paints.borrow().contains(&primary),
+        "source pane remounts live panel A after ghost releases PreviewMount"
+    );
+    assert!(
+        !state_a.paints.borrow().contains(&ghost_handle.window_id()),
+        "hidden ghost must not mount live panel A"
+    );
+
+    // Phase 3: Drag back outside workspace -> SetSurfaceVisible(true) cleanly re-acquires
+    // PreviewMount so source unmounts before ghost remounts live panel A.
+    *samples.borrow_mut() = outside_sample();
+    work.drag_to(point(px(600.0), px(300.0)), Modifiers::none());
+    state_a.paints.borrow_mut().clear();
+    hints.borrow_mut().clear();
+    work.frame();
+    frame(&mut ghost);
+    work.frame();
+    assert!(
+        hints.borrow().contains(&primary),
+        "source pane shows DraggingOut again after re-acquiring preview"
+    );
+    assert!(
+        !state_a.paints.borrow().contains(&primary),
+        "source unmounts live panel A before ghost remounts it"
+    );
+    assert!(
+        state_a.paints.borrow().contains(&ghost_handle.window_id()),
+        "ghost remounts live panel A after SetSurfaceVisible(true)"
+    );
+
+    // Cancel drag cleanly.
+    work.ui.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(work.read(DockWorkspace::provisional_surface).is_none());
+    state_a.paints.borrow_mut().clear();
+    work.frame();
+    assert!(state_a.paints.borrow().contains(&primary));
+}
+
+#[gpui::test]
+fn focus_next_region_after_same_frame_raise_defers_focus_for_occluded_float(
+    cx: &mut TestAppContext,
+) {
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A]))
+        .with_floating(FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([B, C])),
+            rect(200.0, 40.0, 260.0, 220.0),
+        ))
+        .with_floating(FloatingSpec::new(
+            OTHER_FLOAT,
+            DockRoot::new(RootId::const_new::<4>(), DockNode::pane(D)),
+            rect(200.0, 100.0, 260.0, 180.0),
+        ))])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (panel_a, _) = work.panel(A, "Main");
+    let (panel_b, _) = work.panel(B, "Float One Primary");
+    work.panel(C, "Float One Secondary");
+    work.panel(D, "Float Two");
+    work.ui.update(|window, cx| {
+        window.activate_window();
+        panel_a.read(cx).focus.clone().focus(window, cx);
+    });
+    work.frame();
+    assert!(!work.layout().is_pane_content_visible(B));
+
+    // Raise FLOAT in live core before repaint so focusable_regions_into reports
+    // raise_floating == None for FLOAT while stale layout still has B's content occluded.
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| core.bring_floating_to_front(MAIN_SURFACE, FLOAT))
+            .unwrap();
+        // Live region order is [Main, OTHER_FLOAT, FLOAT (frontmost, raise_floating == None)].
+        // Stepping backward from Main targets FLOAT directly with raise_floating == None.
+        assert!(ws.focus_prev_region(MAIN_SURFACE, cx));
+    });
+    work.frame();
+    assert_eq!(work.layout().contained.last().map(|f| f.id), Some(FLOAT));
+    assert!(
+        work.ui
+            .update(|window, cx| panel_b.read(cx).focus.is_focused(window)),
+        "focus_prev_region must defer focus via pending_focus even when raise_floating is None"
+    );
+}

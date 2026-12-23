@@ -317,6 +317,16 @@ impl MenuHostPolicy for GpuiMenuPolicy<'_> {
         self.ws.can_zoom_target(surface, target, self.cx)
     }
 
+    fn can_zoom_tab(
+        &self,
+        _core: &Dockspace,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> bool {
+        self.ws.can_zoom_tab(surface, tabs, key, self.cx)
+    }
+
     fn can_float(&self, core: &Dockspace, source: DragSource) -> bool {
         core.can_float(source).is_ok() && self.ws.require_floatable(source, self.cx).is_ok()
     }

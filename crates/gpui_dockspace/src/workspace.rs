@@ -994,19 +994,39 @@ impl DockWorkspace {
     }
 
     pub(crate) fn can_zoom(&self, surface: SurfaceId, node: NodeId, cx: &App) -> bool {
-        if self.core.can_zoom(surface, ZoomTarget::Node(node)).is_err() {
-            return false;
-        }
-        let mut nonempty = false;
+        self.can_zoom_target(surface, ZoomTarget::Node(node), cx)
+    }
+
+    pub(crate) fn can_zoom_tab(
+        &self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+        cx: &App,
+    ) -> bool {
         self.core
-            .all_in_scope(CloseScope::Node(node), |item| {
-                nonempty = true;
+            .can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |item| {
                 self.panels
                     .get(&item)
                     .is_none_or(|panel| panel.zoomable(cx))
             })
-            .unwrap_or(false)
-            && nonempty
+            .is_ok()
+    }
+
+    pub(crate) fn zoom_tab(
+        &mut self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_zoom_tab(surface, tabs, key, cx)
+            && self.core.zoom_tab(surface, tabs, key).is_ok()
+        {
+            self.reveal_selected_tab(tabs);
+            self.flush_effects(cx);
+            self.focus_node(surface, tabs, cx);
+        }
     }
 
     pub(crate) fn toggle_zoom(&mut self, surface: SurfaceId, node: NodeId, cx: &mut Context<Self>) {

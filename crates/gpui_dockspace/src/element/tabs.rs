@@ -71,7 +71,9 @@ impl Painter<'_> {
         let Some(header_clip) = header.intersect(clip) else {
             return;
         };
-        self.frame.has_tab_header = true;
+        if !matches!(owner, SurfaceHitOwner::Floating(_)) {
+            self.frame.has_tab_header = true;
+        }
         self.draw(self.skin.render_tab_bar(&self.style), header, header_clip);
         let ws = self.workspace.read(self.cx);
         let focused = self.focused_node == Some(tabs.node);
@@ -96,7 +98,9 @@ impl Painter<'_> {
         if let Some(dock) = drawer {
             buttons.extend(drawer_mode_control(ws, self.session.stamp.surface, dock));
         }
-        if ws.is_pop_out(self.session.stamp.surface) {
+        if ws.is_pop_out(self.session.stamp.surface)
+            && !matches!(owner, SurfaceHitOwner::Floating(_))
+        {
             buttons.push((
                 DockIcon::DockBack,
                 self.style.labels.dock_back_to_main.clone(),

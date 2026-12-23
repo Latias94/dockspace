@@ -302,6 +302,9 @@ impl Action {
                         let _ = ws.edit(cx, |core| core.zoom(surface, target));
                     }
                 }
+                DockAction::ZoomTab(surface, tabs, key) => {
+                    ws.zoom_tab(surface, tabs, key, cx);
+                }
                 DockAction::Unzoom(surface) => {
                     let _ = ws.edit(cx, |core| core.unzoom(surface));
                 }
@@ -489,10 +492,10 @@ impl Painter<'_> {
             }
             self.layer_overlays(layout, SurfaceHitOwner::Main);
         }
-        if !self.frame.has_tab_header {
-            let mut buttons = Vec::new();
+        let mut buttons = Vec::new();
+        {
             let ws = self.workspace.read(self.cx);
-            if ws.is_pop_out(self.session.stamp.surface) {
+            if !self.frame.has_tab_header && ws.is_pop_out(self.session.stamp.surface) {
                 buttons.push((
                     HeaderActionId::DockBack,
                     (
@@ -503,25 +506,74 @@ impl Painter<'_> {
                     ),
                 ));
             }
-            if layout.zoomed.is_some() {
-                buttons.push((
-                    HeaderActionId::Zoom,
-                    (
-                        DockIcon::Minimize,
-                        self.style.labels.unzoom.clone(),
-                        true,
-                        Action::Dock(DockAction::Unzoom(self.session.stamp.surface)),
-                    ),
-                ));
-            }
-            if let Ok(rect) = LogicalRect::new(
-                0.0,
-                0.0,
-                plane.width(),
-                f64::from(self.style.metrics.tab_bar_height),
-            ) {
+        }
+        if layout.needs_surface_unzoom_fallback() {
+            buttons.push((
+                HeaderActionId::Zoom,
+                (
+                    DockIcon::Minimize,
+                    self.style.labels.unzoom.clone(),
+                    true,
+                    Action::Dock(DockAction::Unzoom(self.session.stamp.surface)),
+                ),
+            ));
+        }
+        if !buttons.is_empty() {
+            let height = f64::from(self.style.metrics.tab_bar_height)
+                .max(24.0)
+                .min(layout.main_bounds.height());
+            if layout.main_bounds.width() > 0.0
+                && height > 0.0
+                && let Ok(rect) = LogicalRect::new(
+                    layout.main_bounds.x(),
+                    layout.main_bounds.y(),
+                    layout.main_bounds.width(),
+                    height,
+                )
+            {
                 let solved = solve_title(rect, self.direction, &buttons, false, 0.0);
-                self.header_controls(&solved, plane, SurfaceHitOwner::Main, buttons, "surface");
+                let mut pill_bounds: Option<(f64, f64, f64, f64)> = None;
+                for slot in &solved.trailing_actions {
+                    if let Some(visible) = slot.bounds.intersect(layout.main_bounds) {
+                        pill_bounds = Some(match pill_bounds {
+                            Some((min_x, min_y, max_x, max_y)) => (
+                                min_x.min(visible.x()),
+                                min_y.min(visible.y()),
+                                max_x.max(visible.max().x()),
+                                max_y.max(visible.max().y()),
+                            ),
+                            None => (
+                                visible.x(),
+                                visible.y(),
+                                visible.max().x(),
+                                visible.max().y(),
+                            ),
+                        });
+                    }
+                }
+                if let Some((min_x, min_y, max_x, max_y)) = pill_bounds
+                    && let Ok(pill) = LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+                {
+                    self.hitbox(pill, HitboxBehavior::BlockMouse);
+                    self.draw(
+                        div()
+                            .size_full()
+                            .rounded_full()
+                            .bg(self.style.theme.drawers.mode_pill_bg)
+                            .border_1()
+                            .border_color(self.style.theme.drawers.mode_pill_border)
+                            .into_any_element(),
+                        pill,
+                        layout.main_bounds,
+                    );
+                }
+                self.header_controls(
+                    &solved,
+                    layout.main_bounds,
+                    SurfaceHitOwner::Main,
+                    buttons,
+                    "surface",
+                );
             }
         }
         if let Some(menu) =
