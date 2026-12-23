@@ -497,6 +497,12 @@ impl Dockspace {
                 });
             }
         }
+        let live_frontmost = self
+            .tree
+            .surfaces
+            .get(&layout.surface)
+            .and_then(|surface| surface.contained.last())
+            .map(|frame| frame.id);
         for frame in &layout.contained {
             let owner = SurfaceHitOwner::Floating(frame.id);
             if layout.is_rect_fully_occluded_by_upper_layers(frame.clip_bounds, owner) {
@@ -506,7 +512,9 @@ impl Dockspace {
                 out.push(SurfaceRegion {
                     owner,
                     focus_node,
-                    raise_floating: (!frame.is_frontmost).then_some(frame.id),
+                    raise_floating: (!frame.is_frontmost
+                        || live_frontmost.is_some_and(|front| front != frame.id))
+                    .then_some(frame.id),
                 });
             }
         }

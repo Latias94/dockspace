@@ -886,6 +886,26 @@ fn placement_sync_new_methods_and_provisional_coordinator_transitions() {
     assert_eq!(prov.pending_target(), None);
     assert!(!prov.is_effectively_visible());
 
+    // Even while failed-closed, explicit hide/close effects must still emit
+    // ReleasePreviewIfHidden so hosts never leak exclusive PreviewMount leases.
+    assert_eq!(
+        prov.apply_effect(&DockEffect::SetSurfaceVisible {
+            surface: prov_surface,
+            visible: false,
+        }),
+        ProvisionalTransition::ReleasePreviewIfHidden
+    );
+    assert_eq!(prov.pending_target(), None);
+    assert!(!prov.is_effectively_visible());
+    assert_eq!(
+        prov.apply_effect(&DockEffect::CloseSurface {
+            surface: prov_surface,
+        }),
+        ProvisionalTransition::ReleasePreviewIfHidden
+    );
+    assert_eq!(prov.pending_target(), None);
+    assert!(!prov.is_effectively_visible());
+
     // Fresh CreateProvisionalSurface resets the fail-closed latch.
     assert_eq!(
         prov.apply_effect(&DockEffect::CreateProvisionalSurface {
@@ -909,6 +929,101 @@ fn placement_sync_new_methods_and_provisional_coordinator_transitions() {
         ProvisionalTransition::Steady
     );
     assert!(prov.is_effectively_visible());
+}
+
+#[test]
+fn menu_tab_context_layout_tab_in_zoomed_floating_preserves_floating_id() {
+    let fl_id = FloatingId::const_new::<7>();
+    let fl_root = RootId::const_new::<70>();
+    let sub_split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(item(3)), DockNode::pane(item(4))],
+    )
+    .unwrap();
+    let fl_tabs =
+        DockNode::composed_tabs([TabDecl::Item(item(2)), sub_split.named_tab("Sub Split")])
+            .with_selected(1);
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1)])),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, fl_tabs),
+        LogicalRect::new(40.0, 40.0, 420.0, 300.0).unwrap(),
+    ));
+    let mut core =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let tabs_node = core.item_location(item(2)).unwrap().node;
+    let layout_tab_key = core
+        .tabs_members(tabs_node)
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m.key, TabKey::Layout(_)))
+        .unwrap()
+        .key;
+
+    // Zoom the floating root so `layout.contained` is empty and the floating tree renders under `layout.main`.
+    core.zoom(MAIN_SURFACE, ZoomTarget::Root(fl_root)).unwrap();
+    let solved = solve_in(&core, MAIN_SURFACE, LayoutDirection::Ltr);
+    assert_eq!(solved.contained.len(), 0);
+
+    let sections = build_menu(
+        &core,
+        &solved,
+        MenuTarget::TabContext {
+            tabs: tabs_node,
+            key: layout_tab_key,
+        },
+        MenuOptions::default(),
+        &StrictPolicy,
+    );
+    let window_items: Vec<_> = sections
+        .iter()
+        .filter_map(|s| match s {
+            MenuSection::Window(items) => Some(items.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        window_items.iter().any(|item| {
+            item.role == MenuItemRole::DockFloatingBack
+                && item.action == DockAction::DockFloatingBack(MAIN_SURFACE, fl_id)
+                && item.enabled
+        }),
+        "zoomed floating layout tab must resolve DockFloatingBack(fl_id), got {window_items:?}"
+    );
+    assert!(
+        window_items
+            .iter()
+            .any(|item| item.role == MenuItemRole::Float && !item.enabled),
+        "zoomed floating layout tab must disable Float under ShowDisabled, got {window_items:?}"
+    );
+    let omitted = build_menu(
+        &core,
+        &solved,
+        MenuTarget::TabContext {
+            tabs: tabs_node,
+            key: layout_tab_key,
+        },
+        MenuOptions {
+            disabled_policy: DisabledPolicy::OmitDisabled,
+            ..MenuOptions::default()
+        },
+        &StrictPolicy,
+    );
+    assert!(
+        !omitted
+            .iter()
+            .filter_map(|s| match s {
+                MenuSection::Window(items) => Some(items.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .any(|item| item.role == MenuItemRole::Float),
+        "zoomed floating layout tab must omit Float under OmitDisabled"
+    );
 }
 
 #[cfg(feature = "chrome")]

@@ -779,3 +779,172 @@ fn a11y_tablist_children_compute_per_element_occlusion_and_edge_dock_handle_resp
     assert!(tree.nodes[right_handle].state.disabled);
     assert!(!tree.nodes[right_handle].state.focusable);
 }
+
+#[test]
+fn a11y_round2_floating_action_clip_stale_popup_and_non_collapsible_edge_handle() {
+    let item = |i| ItemId::try_new(i).unwrap();
+    let lower_fl = FloatingId::const_new::<1>();
+    let upper_fl = FloatingId::const_new::<2>();
+    let right_root = RootId::const_new::<10>();
+    let lower_root = RootId::const_new::<20>();
+    let upper_root = RootId::const_new::<21>();
+
+    // 1. Closed non-collapsible edge drawer + lower floating clipped past surface right edge,
+    //    plus upper floating covering lower's visible title bar portion.
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1), item(2)])),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Right,
+            DockRoot::new(right_root, DockNode::tabs([item(3)])),
+            160.0,
+        )
+        .with_open(false)
+        .with_collapsible(false)
+        .with_collapsed_strip(16.0),
+    )
+    .with_floating(FloatingSpec::new(
+        lower_fl,
+        DockRoot::new(lower_root, DockNode::pane(item(4))),
+        rect(760.0, 100.0, 300.0, 260.0),
+    ))
+    .with_floating(FloatingSpec::new(
+        upper_fl,
+        DockRoot::new(upper_root, DockNode::pane(item(5))),
+        rect(740.0, 80.0, 220.0, 200.0),
+    ));
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let solved = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 960.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+
+    let mut chrome = ChromeSurfaceState::default();
+    let lower_frame = solved.floating(lower_fl).unwrap();
+    let title = lower_frame.visible_title_bounds().unwrap();
+    // Register one action strictly offscreen past right edge (1035..1059) and one partially
+    // clipped (948..972) whose visible slice (948..960) is covered by upper floating (740..960).
+    chrome.register_floating_action(
+        lower_fl,
+        SolvedHeaderAction {
+            id: HeaderActionId::Close,
+            bounds: rect(1035.0, title.y(), 24.0, title.height()),
+        },
+    );
+    chrome.register_floating_action(
+        lower_fl,
+        SolvedHeaderAction {
+            id: HeaderActionId::PaneMenu,
+            bounds: rect(948.0, title.y(), 24.0, title.height()),
+        },
+    );
+
+    // Open a popup on the main tabs node, then zoom pane(4) so main tabs is absent from layout
+    // while `chrome.popup()` still holds the stale popup!
+    let main_tabs_node = ds.item_location(item(1)).unwrap().node;
+    let main_tabs = solved.tabs(main_tabs_node).unwrap();
+    let popup_menu = PopupMenuRequest::new(
+        rect(10.0, 10.0, 28.0, 28.0),
+        rect(0.0, 0.0, 960.0, 600.0),
+        &main_tabs.members,
+    )
+    .solve();
+    chrome.open_popup(OverflowPopup {
+        node: main_tabs_node,
+        frame: popup_menu.bounds,
+        menu: popup_menu,
+    });
+
+    let mut tree = A11yTree::new();
+    tree.project_into(&ds, &solved, Some(&chrome));
+
+    // Closed non-collapsible drawer handle must be disabled & unfocusable (matches apply_edge_dock_resize).
+    let right_handle = tree
+        .find(A11yIdentity::EdgeDockHandle(DockSide::Right))
+        .unwrap();
+    assert!(tree.nodes[right_handle].state.disabled);
+    assert!(!tree.nodes[right_handle].state.focusable);
+
+    // Both off-screen and upper-layer-covered floating title actions must be occluded & unfocusable.
+    let offscreen_action = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::Floating(lower_fl),
+            HeaderActionId::Close,
+        ))
+        .unwrap();
+    let covered_action = tree
+        .find(A11yIdentity::HeaderAction(
+            A11yActionOwner::Floating(lower_fl),
+            HeaderActionId::PaneMenu,
+        ))
+        .unwrap();
+    assert!(tree.nodes[offscreen_action].state.occluded);
+    assert!(!tree.nodes[offscreen_action].state.focusable);
+    assert!(tree.nodes[covered_action].state.occluded);
+    assert!(!tree.nodes[covered_action].state.focusable);
+
+    // Popup IS projected while `main_tabs_node` is present in `solved`.
+    assert!(tree.find(A11yIdentity::PopupMenu(main_tabs_node)).is_some());
+
+    // Now zoom item(4) so `main_tabs_node` is absent from layout without clearing `chrome.popup()`.
+    ds.zoom(MAIN_SURFACE, dockspace::ZoomTarget::Item(item(4)))
+        .unwrap();
+    let zoomed = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 960.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(zoomed.tabs(main_tabs_node).is_none());
+    tree.project_into(&ds, &zoomed, Some(&chrome));
+    assert!(
+        tree.find(A11yIdentity::PopupMenu(main_tabs_node)).is_none(),
+        "stale popup whose Tabs node is absent from layout must not be projected"
+    );
+
+    // Live allow_edge_dock_toggle = false disables a collapsible closed drawer handle even against
+    // an older solved snapshot where dock.allow_toggle was true.
+    let mut ds2 = Dockspace::from_layout(
+        DockLayout::new([DockSurface::new(
+            MAIN_SURFACE,
+            DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1)])),
+        )
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Right,
+                DockRoot::new(right_root, DockNode::tabs([item(3)])),
+                160.0,
+            )
+            .with_open(false)
+            .with_collapsible(true)
+            .with_collapsed_strip(16.0),
+        )])
+        .unwrap(),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let before_policy_flip = ds2
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 960.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    ds2.policy_mut().allow_edge_dock_toggle = false;
+    tree.project_into(&ds2, &before_policy_flip, None);
+    let h = tree
+        .find(A11yIdentity::EdgeDockHandle(DockSide::Right))
+        .unwrap();
+    assert!(tree.nodes[h].state.disabled);
+    assert!(!tree.nodes[h].state.focusable);
+}

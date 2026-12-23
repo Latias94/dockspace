@@ -185,8 +185,8 @@ impl DesktopSampler {
         windows: &[WindowProbe<'_>],
         backend: &dyn DesktopProbeBackend,
     ) -> Option<DesktopDragInput> {
-        let generation = backend.connection_generation();
         let cursor = backend.desktop_cursor_position()?;
+        let generation = backend.connection_generation();
         let mut own = Vec::with_capacity(windows.len());
         let mut excluded = Vec::new();
         for window in windows {
@@ -257,6 +257,7 @@ mod tests {
         cursor: Option<PhysicalPoint>,
         stacking: Vec<u64>,
         generation: std::cell::Cell<u64>,
+        connect_on_cursor: std::cell::Cell<bool>,
         disconnect: std::cell::Cell<bool>,
         reconnect_on_geometry: std::cell::Cell<bool>,
     }
@@ -266,6 +267,9 @@ mod tests {
             self.generation.get()
         }
         fn desktop_cursor_position(&self) -> Option<PhysicalPoint> {
+            if self.connect_on_cursor.take() {
+                self.generation.set(self.generation.get() + 1);
+            }
             self.cursor
         }
         fn desktop_coordinates_are_logical(&self) -> bool {
@@ -305,6 +309,7 @@ mod tests {
             cursor: PhysicalPoint::new(-40.0, 80.0).ok(),
             stacking: stacking.to_vec(),
             generation: 1.into(),
+            connect_on_cursor: false.into(),
             disconnect: false.into(),
             reconnect_on_geometry: false.into(),
         }
@@ -448,5 +453,17 @@ mod tests {
         w.geometry = None;
         assert!(sampler.sample_with(&[w], &desktop(&[2])).is_none());
         assert!(sampler.sample_with(&[], &desktop(&[])).is_none());
+    }
+
+    #[test]
+    fn cold_connection_generation_bump_during_cursor_probe_is_not_dropped() {
+        let sampler = DesktopSampler::default();
+        let backend = desktop(&[1]);
+        backend.connect_on_cursor.set(true);
+        let sample = sampler
+            .sample_with(&[window()], &backend)
+            .expect("cold X11 connection opened during cursor probe must not discard valid frame");
+        assert_eq!(sample.hovered_surface, Some(MAIN_SURFACE));
+        assert_eq!(backend.generation.get(), 2);
     }
 }

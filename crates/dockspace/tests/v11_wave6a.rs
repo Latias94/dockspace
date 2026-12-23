@@ -1583,3 +1583,143 @@ fn multiview_select_for_rect_seam_tie_break_and_placement_conversions() {
         .unwrap();
     assert_eq!(resolved.to_viewport_placement(), saved);
 }
+
+#[test]
+fn equalize_junction_cancels_conflicting_resize_when_committed_already_equalized() {
+    let grid = DockNode::grid(
+        GridShape::Fixed {
+            rows: std::num::NonZeroUsize::new(2).unwrap(),
+            columns: std::num::NonZeroUsize::new(2).unwrap(),
+        },
+        [
+            DockNode::tabs([A]),
+            DockNode::tabs([B]),
+            DockNode::tabs([C]),
+            DockNode::tabs([D]),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dockspace::from_layout(DockLayout::single(grid), DockPolicy::default()).unwrap();
+    let bounds = rect(0.0, 0.0, 800.0, 600.0);
+    let before = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    let junction = before
+        .all_junctions()
+        .next()
+        .expect("2x2 grid junction")
+        .clone();
+    let origin = junction.hit_bounds.center();
+
+    ds.begin_junction_resize(
+        S,
+        junction.id.clone(),
+        origin,
+        bounds,
+        LayoutDirection::Ltr,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    let skewed_pos = LogicalPoint::new(origin.x() + 100.0, origin.y() + 80.0).unwrap();
+    ds.update_resize(skewed_pos, &DefaultMetrics).unwrap();
+    assert!(ds.is_resizing());
+    let during = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    assert!(
+        (during.pane(A).unwrap().layout_bounds.width()
+            - before.pane(A).unwrap().layout_bounds.width())
+        .abs()
+            > 10.0,
+        "preview resize must skew pane A width"
+    );
+
+    // Equalizing a junction whose committed weights are already equalized must still cancel the
+    // conflicting active resize and snap live weights back to the committed equalized baseline.
+    let changed = ds
+        .equalize_junction(
+            S,
+            &junction.id,
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(!changed);
+    assert!(
+        !ds.is_resizing(),
+        "conflicting active resize must be cancelled"
+    );
+    let after = ds
+        .solve(S, bounds, LayoutDirection::Ltr, &DefaultMetrics)
+        .unwrap();
+    assert!(
+        (after.pane(A).unwrap().layout_bounds.width()
+            - before.pane(A).unwrap().layout_bounds.width())
+        .abs()
+            < 1e-6,
+        "live preview width must snap back to committed equalized baseline"
+    );
+}
+
+#[test]
+fn focusable_regions_updates_raise_floating_against_live_z_order_same_frame() {
+    let f1 = FloatingId::const_new::<10>();
+    let f2 = FloatingId::const_new::<20>();
+    let r1 = RootId::const_new::<100>();
+    let r2 = RootId::const_new::<200>();
+    let surface = DockSurface::new(S, DockRoot::new(MAIN_ROOT, DockNode::central_tabs([A])))
+        .with_floating(FloatingSpec::new(
+            f1,
+            DockRoot::new(r1, DockNode::tabs([B])),
+            rect(40.0, 40.0, 260.0, 200.0),
+        ))
+        .with_floating(FloatingSpec::new(
+            f2,
+            DockRoot::new(r2, DockNode::tabs([C])),
+            rect(200.0, 80.0, 260.0, 200.0),
+        ));
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let stale_layout = ds
+        .solve(
+            S,
+            rect(0.0, 0.0, 1000.0, 700.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+
+    // Initially F1 is behind F2: F1 needs raise, F2 does not.
+    let mut regions = Vec::new();
+    ds.focusable_regions_into(&stale_layout, &mut regions);
+    assert_eq!(
+        regions
+            .iter()
+            .find(|r| r.owner == SurfaceHitOwner::Floating(f1))
+            .unwrap()
+            .raise_floating,
+        Some(f1)
+    );
+    assert_eq!(
+        regions
+            .iter()
+            .find(|r| r.owner == SurfaceHitOwner::Floating(f2))
+            .unwrap()
+            .raise_floating,
+        None
+    );
+
+    // Raise F1 in the same frame before re-solving `stale_layout`: now live Z-order has F1 frontmost,
+    // so querying against `stale_layout` must mark F2 as needing `raise_floating: Some(f2)`.
+    ds.bring_floating_to_front(S, f1).unwrap();
+    ds.focusable_regions_into(&stale_layout, &mut regions);
+    assert_eq!(
+        regions
+            .iter()
+            .find(|r| r.owner == SurfaceHitOwner::Floating(f2))
+            .unwrap()
+            .raise_floating,
+        Some(f2)
+    );
+}

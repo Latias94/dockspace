@@ -65,11 +65,11 @@ impl Dockspace {
         for &arm in &junction.arms {
             crate::resize::equalize_weights(&mut staged, &layout, arm, false)?;
         }
-        if !weights_changed_from_snapshot(&staged, &snapshot) {
-            return Ok(false);
-        }
         if conflicts {
             self.cancel_resize();
+        }
+        if !weights_changed_from_snapshot(&staged, &snapshot) {
+            return Ok(false);
         }
         self.tree = staged;
         self.discard_drop_target(surface);

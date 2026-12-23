@@ -610,7 +610,10 @@ impl A11yTree {
                     layout.is_rect_fully_occluded_by_upper_layers(handle_bounds, owner);
                 let disabled = !core.policy().allow_resizing
                     || dock.auto_collapsed
-                    || (!dock.open && !dock.can_expand());
+                    || (!dock.open
+                        && (!dock.can_expand()
+                            || !dock.collapsible
+                            || !core.policy().allow_edge_dock_toggle));
                 let mut handle_node = A11yNode::new(
                     A11yIdentity::EdgeDockHandle(dock.side),
                     A11yRole::Splitter,
@@ -683,8 +686,10 @@ impl A11yTree {
                 if let Some(chrome) = chrome {
                     let mut title_children = ChildAppender::new(title_idx);
                     for &(action_id, bounds) in chrome.floating_actions(frame.id) {
-                        let action_occluded =
-                            layout.is_rect_fully_occluded_by_upper_layers(bounds, owner);
+                        let action_occluded = title_occluded
+                            || bounds.intersect(title_bounds).is_none_or(|vis| {
+                                layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
+                            });
                         let mut action_node = A11yNode::new(
                             A11yIdentity::HeaderAction(
                                 A11yActionOwner::Floating(frame.id),
@@ -715,6 +720,7 @@ impl A11yTree {
         // 4. Open overflow tab-list popup menu (if any).
         if let Some(chrome) = chrome
             && let Some(popup) = chrome.popup()
+            && layout.tabs(popup.node).is_some()
         {
             let mut popup_node = A11yNode::new(
                 A11yIdentity::PopupMenu(popup.node),

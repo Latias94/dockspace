@@ -281,7 +281,17 @@ impl ProvisionalCoordinator {
             return ProvisionalTransition::Steady;
         }
         if self.failed_closed {
-            return ProvisionalTransition::Steady;
+            return match *effect {
+                DockEffect::CloseSurface { surface }
+                | DockEffect::SetSurfaceVisible {
+                    surface,
+                    visible: false,
+                } if surface == self.surface => {
+                    self.desired.visible = false;
+                    ProvisionalTransition::ReleasePreviewIfHidden
+                }
+                _ => ProvisionalTransition::Steady,
+            };
         }
         match *effect {
             DockEffect::MoveSurface { surface, bounds } if surface == self.surface => {

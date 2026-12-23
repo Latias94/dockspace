@@ -427,10 +427,16 @@ pub fn build_menu(
             };
 
             let layer = layout.layer_for_node(node);
-            let floating_id = layer.and_then(|l| l.floating.map(|f| f.id)).or_else(|| {
-                key.item()
-                    .and_then(|item| core.item_location(item)?.floating)
-            });
+            let floating_id = layer
+                .and_then(|l| l.floating.map(|f| f.id))
+                .or_else(|| {
+                    core.node_location(node)
+                        .and_then(|(s, root)| core.floating_id_for_root(s, root))
+                })
+                .or_else(|| {
+                    key.item()
+                        .and_then(|item| core.item_location(item)?.floating)
+                });
             let drawer = layer.and_then(|l| l.edge_dock);
             let is_pop_out = core.surface_kind(surface) == Some(SurfaceKind::PopOut);
             let right_zone = if layout.direction == LayoutDirection::Rtl {
