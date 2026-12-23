@@ -158,6 +158,7 @@ impl Menu {
             disabled_policy: DisabledPolicy::ShowDisabled,
             drawer_style: DrawerMenuStyle::ModeFirst,
             include_pin_action: true,
+            floating_includes_zoom: false,
         };
         let sections = build_menu(
             &ws.core,
@@ -309,7 +310,7 @@ struct GpuiMenuPolicy<'a> {
 
 impl MenuHostPolicy for GpuiMenuPolicy<'_> {
     fn can_close_scope(&self, _core: &Dockspace, scope: CloseScope) -> bool {
-        self.ws.can_close_scope(scope, self.cx)
+        self.ws.windows.primary_close.is_none() && self.ws.can_close_scope(scope, self.cx)
     }
 
     fn can_zoom(&self, _core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
@@ -813,5 +814,52 @@ impl Painter<'_> {
                 .children(pin);
             self.draw(row.into_any_element(), rect, clip);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{ClosePolicy, DockLayout, DockNode, DockPolicy, ItemPolicyRule};
+    use gpui::{AppContext as _, TestAppContext, size};
+
+    #[gpui::test]
+    fn menu_policy_disables_close_scope_while_primary_close_is_pending(cx: &mut TestAppContext) {
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let mut policy = DockPolicy::default();
+        policy.item_rules.insert(
+            a,
+            ItemPolicyRule::default().with_close(ClosePolicy::Confirm),
+        );
+        let layout = DockLayout::single(DockNode::central_tabs([a, b]));
+        let core = Dockspace::from_layout(layout, policy).unwrap();
+        let ws = cx.new(|cx| DockWorkspace::new(core, cx));
+        let window = cx.open_window(size(px(800.0), px(600.0)), |_, cx| {
+            crate::DockSurfaceView::new(ws.clone(), cx)
+        });
+
+        window
+            .update(cx, |_, window, cx| {
+                assert!(ws.read(cx).can_close_scope(CloseScope::Item(b), cx));
+                assert!(
+                    GpuiMenuPolicy {
+                        ws: ws.read(cx),
+                        cx
+                    }
+                    .can_close_scope(ws.read(cx).dockspace(), CloseScope::Item(b))
+                );
+
+                assert!(!ws.update(cx, |ws, cx| ws.request_primary_window_close(window, cx)));
+                assert!(
+                    !GpuiMenuPolicy {
+                        ws: ws.read(cx),
+                        cx
+                    }
+                    .can_close_scope(ws.read(cx).dockspace(), CloseScope::Item(b)),
+                    "menu close actions must be disabled while primary close is pending"
+                );
+            })
+            .unwrap();
     }
 }

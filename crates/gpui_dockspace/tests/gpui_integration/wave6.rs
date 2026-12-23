@@ -499,3 +499,561 @@ fn skin_labels_serde_defaults_pin_labels_and_parses_css_hex_colors() {
             .is_err()
     );
 }
+
+#[gpui::test]
+fn consecutive_same_frame_tab_focus_commands_advance_without_prepaint(cx: &mut TestAppContext) {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B, C, D]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    work.frame();
+    let node = work.tabs(A);
+
+    // LTR: two focus_tab_right calls in a single update turn advance A -> B -> C,
+    // and focus_tab_right then focus_tab_left advances and returns cleanly.
+    work.update(|ws, _, cx| {
+        assert_eq!(ws.dockspace().selected_tab(node), Some(A.into()));
+        assert!(ws.focus_tab_right(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(B.into()));
+        assert!(ws.focus_tab_right(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(C.into()));
+        assert!(ws.focus_tab_left(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(B.into()));
+        assert!(ws.focus_tab_left(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(A.into()));
+        assert!(ws.focus_tab_right(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(B.into()));
+        assert!(ws.focus_tab_left(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(A.into()));
+        assert!(ws.focus_last_tab(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(D.into()));
+        assert!(ws.focus_first_tab(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(A.into()));
+    });
+
+    // RTL: consecutive same-turn focus_tab_left calls advance logically A -> B -> C.
+    work.update(|ws, _, cx| ws.set_direction(LayoutDirection::Rtl, cx));
+    work.frame();
+    work.update(|ws, _, cx| {
+        assert!(ws.focus_tab_left(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(B.into()));
+        assert!(ws.focus_tab_left(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(C.into()));
+        assert!(ws.focus_tab_right(MAIN_SURFACE, cx));
+        assert_eq!(ws.dockspace().selected_tab(node), Some(B.into()));
+    });
+}
+
+#[gpui::test]
+fn consecutive_unplaced_pop_out_rebinds_preserve_suppressed_baseline(cx: &mut TestAppContext) {
+    let initial = placement(20.0, 440.0);
+    let mut work = Fixture::new(cx, with_pop_out("Initial", initial), DockPolicy::default());
+    work.ui.run_until_parked();
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    frame(&mut pop);
+
+    let unplaced = |item| {
+        DockLayout::new([
+            main_surface(DockNode::central_tabs([A])),
+            DockSurface::new(
+                POP_OUT,
+                DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([item])),
+            ),
+        ])
+        .unwrap()
+    };
+
+    // First unplaced rebind suppresses the initial baseline.
+    work.update(|ws, _, cx| ws.replace_dockspace(new_core(unplaced(B)), cx).unwrap());
+    work.ui.run_until_parked();
+    frame(&mut pop);
+    work.read(|ws| {
+        assert_eq!(ws.dockspace().surface_viewport_placement(POP_OUT), None);
+    });
+
+    // Second consecutive unplaced rebind must preserve the suppressed baseline rather than
+    // re-recording the unchanged window geometry on render / observe_placement.
+    work.update(|ws, _, cx| ws.replace_dockspace(new_core(unplaced(C)), cx).unwrap());
+    work.ui.run_until_parked();
+    frame(&mut pop);
+    work.read(|ws| {
+        assert_eq!(ws.dockspace().surface_viewport_placement(POP_OUT), None);
+        assert!(ws.desired_placement(POP_OUT).is_none());
+        assert!(ws.applied_placement_version(POP_OUT).is_none());
+    });
+
+    // Two back-to-back unplaced rebinds in the same turn also keep the baseline suppressed.
+    work.update(|ws, _, cx| {
+        ws.replace_dockspace(new_core(unplaced(D)), cx).unwrap();
+        ws.replace_dockspace(new_core(unplaced(E)), cx).unwrap();
+    });
+    work.ui.run_until_parked();
+    frame(&mut pop);
+    work.read(|ws| {
+        assert_eq!(ws.dockspace().surface_viewport_placement(POP_OUT), None);
+    });
+
+    // An actual resize clears suppression and records the new placement.
+    pop.simulate_resize(size(px(540.0), px(390.0)));
+    pop.run_until_parked();
+    let recorded = work
+        .read(|ws| ws.dockspace().surface_viewport_placement(POP_OUT))
+        .expect("actual resize records placement after consecutive unplaced rebinds");
+    assert_eq!(recorded.bounds.size().width(), 540.0);
+}
+
+#[gpui::test]
+fn raising_occluded_background_float_focuses_panel_after_post_raise_frame(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A]))
+        .with_floating(FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([B, C])),
+            rect(200.0, 40.0, 260.0, 220.0),
+        ))
+        .with_floating(FloatingSpec::new(
+            OTHER_FLOAT,
+            DockRoot::new(RootId::const_new::<4>(), DockNode::pane(D)),
+            rect(200.0, 100.0, 260.0, 180.0),
+        ))])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (panel_a, _) = work.panel(A, "Main");
+    let (panel_b, _) = work.panel(B, "Float One Primary");
+    let (_, _) = work.panel(C, "Float One Secondary");
+    let (_, _) = work.panel(D, "Float Two");
+    work.ui.update(|window, _| window.activate_window());
+    work.frame();
+
+    let float1_tabs = work.tabs(B);
+    let pre_layout = work.layout();
+    assert!(
+        pre_layout.is_tabs_focusable(float1_tabs),
+        "Float1 tab header must be visible so Float1 is a focusable region"
+    );
+    assert!(
+        !pre_layout.is_pane_content_visible(B),
+        "Float1 pane content must be occluded by Float2 prior to raise"
+    );
+
+    // F6 from Main raises Float1 and focuses panel B's FocusHandle after post-raise prepaint.
+    work.ui.update(|window, cx| {
+        let focus = panel_a.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    work.frame();
+    work.ui.simulate_keystrokes("f6");
+    work.frame();
+    assert_eq!(work.layout().contained.last().map(|f| f.id), Some(FLOAT));
+    assert!(work.layout().is_pane_content_visible(B));
+    assert!(
+        work.ui
+            .update(|window, cx| panel_b.read(cx).focus.is_focused(window)),
+        "F6 must focus panel B after raising an occluded background float"
+    );
+
+    // Put Float2 back in front so Float1's content is occluded again, refocus Main so
+    // DockWorkspace::focused_node is Main, then test the focus_next_region API.
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            core.bring_floating_to_front(MAIN_SURFACE, OTHER_FLOAT)
+        })
+        .unwrap();
+    });
+    work.frame();
+    let a_center = work.tab(A).center();
+    work.click(a_center);
+    work.ui.update(|window, cx| {
+        let focus = panel_a.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    work.frame();
+    assert!(!work.layout().is_pane_content_visible(B));
+
+    assert!(work.update(|ws, _, cx| ws.focus_next_region(MAIN_SURFACE, cx)));
+    work.frame();
+    assert_eq!(work.layout().contained.last().map(|f| f.id), Some(FLOAT));
+    assert!(
+        work.ui
+            .update(|window, cx| panel_b.read(cx).focus.is_focused(window)),
+        "focus_next_region must focus panel B after raising an occluded background float"
+    );
+}
+
+#[gpui::test]
+fn shortcuts_are_suppressed_while_modal_prompt_is_active(cx: &mut TestAppContext) {
+    struct TestPrompt {
+        focus: FocusHandle,
+    }
+    impl gpui::EventEmitter<gpui::PromptResponse> for TestPrompt {}
+    impl gpui::Focusable for TestPrompt {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus.clone()
+        }
+    }
+    impl Render for TestPrompt {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().id("test-modal-prompt").track_focus(&self.focus)
+        }
+    }
+
+    let prompt_entity: Rc<RefCell<Option<Entity<TestPrompt>>>> = Rc::new(RefCell::new(None));
+    let prompt_slot = prompt_entity.clone();
+    cx.update(|cx| {
+        cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
+            let view = cx.new(|cx| TestPrompt {
+                focus: cx.focus_handle(),
+            });
+            *prompt_slot.borrow_mut() = Some(view.clone());
+            handle.with_view(view, window, cx)
+        });
+    });
+
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A, B])).with_floating(
+        FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<3>(), DockNode::pane(C)),
+            rect(320.0, 60.0, 220.0, 160.0),
+        ),
+    )])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let (panel_a, _) = work.panel(A, "Alpha");
+    let (_, _) = work.panel(B, "Beta");
+    let (_, _) = work.panel(C, "Float");
+    work.ui.update(|window, cx| {
+        window.activate_window();
+        let focus = panel_a.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    work.frame();
+    let main_node = work.tabs(A);
+
+    let prompt = work.ui.update(|window, cx| {
+        window.prompt(
+            gpui::PromptLevel::Info,
+            "Confirm action",
+            None,
+            &["OK", "Cancel"],
+            cx,
+        )
+    });
+    // Refocus panel A so focused_within_surface is true while the modal prompt is active,
+    // ensuring window.has_active_prompt() itself is what suppresses the shortcuts.
+    work.ui.update(|window, cx| {
+        let focus = panel_a.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    work.frame();
+    assert!(work.ui.update(|window, _| window.has_active_prompt()));
+
+    // None of F6, Ctrl+Tab, or Ctrl/Cmd+W may fire while a modal prompt is active.
+    work.ui.simulate_keystrokes("f6");
+    work.ui.simulate_keystrokes("ctrl-tab");
+    work.ui.simulate_keystrokes(CLOSE_SHORTCUT);
+    work.frame();
+
+    assert!(work.read(|ws| ws.dockspace().is_item_open(A)));
+    assert!(work.active(A));
+    assert_eq!(
+        work.read(|ws| ws.focused_node(MAIN_SURFACE)),
+        Some(main_node)
+    );
+
+    // Dismiss the in-window prompt and verify shortcuts resume working.
+    let view = prompt_entity.borrow_mut().take().expect("prompt view");
+    work.ui.update(|_, cx| {
+        view.update(cx, |_, cx| cx.emit(gpui::PromptResponse(1)));
+    });
+    drop(prompt);
+    work.frame();
+    assert!(!work.ui.update(|window, _| window.has_active_prompt()));
+    work.ui.update(|window, cx| {
+        let focus = panel_a.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    work.frame();
+    work.ui.simulate_keystrokes("ctrl-tab");
+    work.frame();
+    assert!(work.active(B));
+}
+
+#[gpui::test]
+fn menu_close_actions_are_disabled_while_primary_close_is_pending(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(cx, tabs_layout(), confirm_policy(A));
+    let (_, _) = work.panel(A, "Guarded");
+    let (_, _) = work.panel(B, "Immediate");
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
+    work.frame();
+
+    assert!(
+        !work.update(DockWorkspace::request_primary_window_close),
+        "guarded panel keeps primary window open with pending close confirmation"
+    );
+    work.frame();
+    let plans = work.read(DockWorkspace::pending_close_plans);
+    assert_eq!(plans.len(), 1);
+    let token = plans[0].pending_items[0].token;
+
+    let popup_bg = work.read(|ws| ws.theme().popups.bg);
+
+    // Tab list menu must not paint any close button inside the popup while primary close is pending.
+    let list_trigger = probe.control(DockIcon::ChevronsUpDown);
+    probe.take();
+    work.click(list_trigger);
+    let popup_bounds = work.ui.update(|window, _| {
+        let scale = window.scale_factor();
+        let quad = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| quad.background == popup_bg.into())
+            .expect("tab list popup painted");
+        Bounds::new(
+            point(
+                px(quad.bounds.origin.x.as_f32() / scale),
+                px(quad.bounds.origin.y.as_f32() / scale),
+            ),
+            size(
+                px(quad.bounds.size.width.as_f32() / scale),
+                px(quad.bounds.size.height.as_f32() / scale),
+            ),
+        )
+    });
+    let painted_popup_close = probe.take().into_iter().any(|event| {
+        matches!(event, ChromePaint::Control(DockIcon::Close, at) if popup_bounds.contains(&at))
+    });
+    assert!(
+        !painted_popup_close,
+        "tab list popup must omit close buttons while primary close is pending"
+    );
+    work.ui.simulate_keystrokes("escape");
+    work.frame();
+
+    // Context menu on B must disable Close entries: clicking the bottom row (`Close All Tabs`)
+    // must be a no-op and leave B open and the primary close token still pending.
+    let b_center = work.tab(B).center();
+    work.ui
+        .simulate_mouse_down(b_center, MouseButton::Right, Modifiers::none());
+    work.frame();
+    let context_bounds = work.ui.update(|window, _| {
+        let scale = window.scale_factor();
+        let quad = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| quad.background == popup_bg.into())
+            .expect("context menu popup must be painted");
+        Bounds::new(
+            point(
+                px(quad.bounds.origin.x.as_f32() / scale),
+                px(quad.bounds.origin.y.as_f32() / scale),
+            ),
+            size(
+                px(quad.bounds.size.width.as_f32() / scale),
+                px(quad.bounds.size.height.as_f32() / scale),
+            ),
+        )
+    });
+    let close_all_row = point(
+        context_bounds.center().x,
+        context_bounds.bottom() - px(14.0),
+    );
+    work.click(close_all_row);
+    assert!(
+        work.read(|ws| ws.dockspace().is_item_open(B)),
+        "disabled Close All Tabs row must not close B while primary close is pending"
+    );
+    work.ui.simulate_keystrokes("escape");
+    work.frame();
+
+    // Once primary close is vetoed, Close All Tabs in B's context menu works again.
+    work.update(|ws, _, cx| {
+        assert!(matches!(
+            ws.resolve_close(token, CloseDecision::Veto, cx),
+            CloseResolution::Cancelled { .. }
+        ));
+    });
+    work.frame();
+    let b_center = work.tab(B).center();
+    work.ui
+        .simulate_mouse_down(b_center, MouseButton::Right, Modifiers::none());
+    work.frame();
+    work.ui.simulate_keystrokes("up enter");
+    work.frame();
+    assert!(
+        !work.read(|ws| ws.dockspace().is_item_open(B)),
+        "after vetoing primary close, Close All Tabs in context menu closes B"
+    );
+}
+
+#[gpui::test]
+fn dirty_pinned_tab_renders_both_dirty_dot_and_pin_badge_without_close_button_extent(
+    cx: &mut TestAppContext,
+) {
+    for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut work = Fixture::new(cx, tabs_layout(), DockPolicy::default());
+        let (_, alpha) = work.panel(A, "Pinned Draft");
+        alpha.dirty.set(true);
+        let node = work.tabs(A);
+        work.update(|ws, _, cx| {
+            ws.set_direction(direction, cx);
+            ws.pin_tab(node, A.into(), cx).unwrap();
+            ws.customize_style(
+                |style| {
+                    style.metrics.tab_strip.close_button_extent = 0.0;
+                },
+                cx,
+            );
+        });
+        work.frame();
+
+        let tab_bounds = work.tab(A);
+        let badge = work
+            .ui
+            .debug_bounds("dock-pinned-tab-badge")
+            .expect("dirty pinned tab must still paint pin badge when close_button_extent == 0");
+        assert!(tab_bounds.intersects(&badge));
+
+        let color = work.read(|ws| ws.theme().tabs.dirty_dot);
+        let dot_bounds = work.ui.update(|window, _| {
+            let scale = window.scale_factor();
+            let dot = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| {
+                    quad.background == color.into()
+                        && quad.bounds.size.width == px(4.0).scale(scale)
+                })
+                .expect("dirty pinned tab must paint dirty dot when close_button_extent == 0");
+            assert!(dot.content_mask.bounds.contains(&dot.bounds.center()));
+            Bounds::new(
+                point(
+                    px(dot.bounds.origin.x.as_f32() / scale),
+                    px(dot.bounds.origin.y.as_f32() / scale),
+                ),
+                size(
+                    px(dot.bounds.size.width.as_f32() / scale),
+                    px(dot.bounds.size.height.as_f32() / scale),
+                ),
+            )
+        });
+        assert!(tab_bounds.contains(&dot_bounds.center()));
+        assert!(
+            !dot_bounds.intersects(&badge),
+            "dirty dot and pin badge must not overlap: dot={dot_bounds:?} badge={badge:?}"
+        );
+        assert_eq!(
+            dot_bounds.center().x < badge.center().x,
+            direction == LayoutDirection::Ltr,
+            "dirty dot sits inward of pin badge in {direction:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn a11y_tree_into_rejects_closing_pop_out_slot_and_clears_output(cx: &mut TestAppContext) {
+    let mut work = Fixture::new(
+        cx,
+        with_pop_out("PopOut", placement(20.0, 440.0)),
+        DockPolicy::default(),
+    );
+    work.ui.run_until_parked();
+    let handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(handle, cx);
+    frame(&mut pop);
+
+    let mut tree = A11yTree::new();
+    assert!(work.read(|ws| ws.a11y_tree_into(POP_OUT, &mut tree)));
+    assert!(!tree.is_empty());
+
+    // Mark the pop-out window slot closing without yet pumping deferred window removal.
+    work.update(|ws, _, cx| {
+        ws.close_all_pop_out_windows(cx);
+        assert!(!ws.a11y_tree_into(POP_OUT, &mut tree));
+        assert!(tree.is_empty());
+    });
+}
+
+#[gpui::test]
+fn middle_click_on_pinned_tab_does_not_intercept_or_stop_propagation(cx: &mut TestAppContext) {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B, C]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    work.panel(A, "Alpha");
+    work.panel(B, "Beta");
+    work.panel(C, "Gamma");
+    let node = work.tabs(A);
+    work.update(|ws, _, cx| ws.pin_tab(node, C.into(), cx).unwrap());
+    work.frame();
+
+    // Middle-clicking pinned tab C must not close it and must allow propagation to Root.
+    let c_center = work.tab(C).center();
+    work.middle_clicks.set(0);
+    work.ui
+        .simulate_mouse_down(c_center, MouseButton::Middle, Modifiers::none());
+    work.ui
+        .simulate_mouse_up(c_center, MouseButton::Middle, Modifiers::none());
+    work.frame();
+    assert!(work.read(|ws| ws.dockspace().is_item_open(C)));
+    assert_eq!(
+        work.middle_clicks.get(),
+        1,
+        "middle-clicking a pinned tab must not stop event propagation"
+    );
+
+    // Middle-clicking unpinned tab B still closes B and stops propagation.
+    let b_center = work.tab(B).center();
+    work.ui
+        .simulate_mouse_down(b_center, MouseButton::Middle, Modifiers::none());
+    work.ui
+        .simulate_mouse_up(b_center, MouseButton::Middle, Modifiers::none());
+    work.frame();
+    assert!(!work.read(|ws| ws.dockspace().is_item_open(B)));
+    assert_eq!(
+        work.middle_clicks.get(),
+        1,
+        "middle-clicking an unpinned tab still stops event propagation"
+    );
+}
+
+#[gpui::test]
+fn floating_grip_menu_omits_zoom_section_preserving_pop_out_as_first_item(cx: &mut TestAppContext) {
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A])).with_floating(
+        FloatingSpec::new(
+            FLOAT,
+            DockRoot::new(RootId::const_new::<2>(), DockNode::pane(B)),
+            rect(120.0, 80.0, 260.0, 180.0),
+        ),
+    )])
+    .unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    work.panel(A, "Main");
+    work.panel(B, "Floating");
+    let probe = ChromeProbe::default();
+    work.update(|ws, _, cx| ws.set_skin(probe.clone(), cx));
+    work.frame();
+
+    let grip = probe
+        .take()
+        .into_iter()
+        .find_map(|paint| match paint {
+            ChromePaint::Grip(bounds) => Some(bounds),
+            _ => None,
+        })
+        .expect("floating grip bounds");
+    work.ui
+        .simulate_mouse_down(grip.center(), MouseButton::Right, Modifiers::none());
+    work.ui
+        .simulate_mouse_up(grip.center(), MouseButton::Right, Modifiers::none());
+    work.frame();
+    // First entry in FloatingGrip menu must be Pop Out (not Zoom), moving B to a pop-out window.
+    work.ui.simulate_keystrokes("down enter");
+    work.frame();
+    assert_eq!(
+        work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+        None,
+        "floating menu must not include Zoom when floating_includes_zoom is false"
+    );
+    assert_eq!(
+        work.read(|ws| ws.dockspace().surfaces().len()),
+        2,
+        "first entry in floating menu popped the frame out to a second surface"
+    );
+}

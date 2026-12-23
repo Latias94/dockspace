@@ -221,12 +221,11 @@ impl Painter<'_> {
                 .with_leading(if detail.icon.is_some() { 16.0 } else { 0.0 })
                 .with_closable(detail.close);
             if config.close_button_extent <= 0.0 {
-                if detail.dirty {
-                    measurement.with_status(8.0)
-                } else if member.pinned {
-                    measurement.with_status(16.0)
-                } else {
-                    measurement
+                match (detail.dirty, member.pinned) {
+                    (true, true) => measurement.with_status(24.0),
+                    (true, false) => measurement.with_status(8.0),
+                    (false, true) => measurement.with_status(16.0),
+                    (false, false) => measurement,
                 }
             } else if member.pinned && detail.dirty {
                 measurement
@@ -527,25 +526,31 @@ impl Painter<'_> {
                 });
                 cx.stop_propagation();
             })
-            .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
-                let closed = middle.update(cx, |ws, cx| {
-                    if !session.matches(ws, window) || ws.has_active_gesture() {
-                        return false;
+            .when(!tab.pinned, |el| {
+                el.on_mouse_down(MouseButton::Middle, move |event, window, cx| {
+                    let closed = middle.update(cx, |ws, cx| {
+                        if !session.matches(ws, window)
+                            || ws.has_active_gesture()
+                            || ws.core.is_tab_pinned(node, key)
+                        {
+                            return false;
+                        }
+                        let target = TabTarget {
+                            stamp,
+                            node,
+                            part: TabPressPart::Body(key),
+                        };
+                        if !target.is_live(ws, window) || !ws.middle_tab(target, event.position, cx)
+                        {
+                            return false;
+                        }
+                        Action::Dock(DockAction::CloseTab(node, key)).run(session, ws, window, cx);
+                        true
+                    });
+                    if closed {
+                        cx.stop_propagation();
                     }
-                    let target = TabTarget {
-                        stamp,
-                        node,
-                        part: TabPressPart::Body(key),
-                    };
-                    if !target.is_live(ws, window) || !ws.middle_tab(target, event.position, cx) {
-                        return false;
-                    }
-                    Action::Dock(DockAction::CloseTab(node, key)).run(session, ws, window, cx);
-                    true
-                });
-                if closed {
-                    cx.stop_propagation();
-                }
+                })
             })
             .when_some(detail.tooltip, |el, tooltip| {
                 let style = self.style.clone();
@@ -562,7 +567,28 @@ impl Painter<'_> {
         if let Some(slot) = status
             && let Some(clip) = slot.clipped_to(visible)
         {
-            let indicator = if detail.dirty {
+            let indicator = if detail.dirty && tab.pinned && tab.trailing_slot().is_none() {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .when(self.direction == LayoutDirection::Rtl, |el| {
+                        el.flex_row_reverse()
+                    })
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h_full()
+                            .flex_none()
+                            .child(dirty_dot(&self.style)),
+                    )
+                    .child(div().w(px(16.0)).h_full().flex_none().child(pin_badge(
+                        &self.style,
+                        tab.selected,
+                        focused,
+                    )))
+                    .into_any_element()
+            } else if detail.dirty {
                 dirty_dot(&self.style)
             } else {
                 pin_badge(&self.style, tab.selected, focused)

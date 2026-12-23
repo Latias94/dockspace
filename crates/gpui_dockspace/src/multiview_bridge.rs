@@ -208,7 +208,7 @@ pub(crate) struct WindowRegistry {
     pub(crate) primary: SurfaceId,
     pub(crate) slots: BTreeMap<SurfaceId, WindowSlot>,
     retiring: BTreeMap<WindowId, RetiringWindow>,
-    primary_close: Option<(Stamp, AnyWindowHandle)>,
+    pub(crate) primary_close: Option<(Stamp, AnyWindowHandle)>,
     next_instance: u64,
     placement_version: u64,
     #[cfg(feature = "native-multiview")]

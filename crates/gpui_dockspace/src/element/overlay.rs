@@ -45,7 +45,6 @@ impl Painter<'_> {
         let ws = self.workspace.read(self.cx);
         let source = ws.core.active_drag_source();
         let title = source.map(|source| ws.source_title(source, self.cx));
-        let docking_with_shift = ws.docking_with_shift();
         let pill = shows_drag_pill(overlay).then(|| {
             if let Some((at, source, descriptor)) = ws.drag_pill(self.session.stamp, self.window) {
                 let dragging_group = matches!(
@@ -69,25 +68,9 @@ impl Painter<'_> {
                     }
                 };
                 let floatable = ws.require_floatable(source, self.cx).is_ok();
-                let hint = descriptor.hint.and_then(|kind| match kind {
-                    DragHintKind::HoldShiftToFloat if floatable => {
-                        Some(self.style.labels.float_hint.clone())
-                    }
-                    DragHintKind::HoldShiftToDock => Some(self.style.labels.dock_hint.clone()),
-                    DragHintKind::ReleaseToFloat if floatable => Some(if docking_with_shift {
-                        self.style.labels.release_shift_to_float_hint.clone()
-                    } else {
-                        self.style.labels.float.clone()
-                    }),
-                    DragHintKind::ReleaseToPopOut if floatable => {
-                        Some(self.style.labels.pop_out.clone())
-                    }
-                    DragHintKind::AltToRedock => Some(self.style.labels.dock_back.clone()),
-                    DragHintKind::HoldShiftToFloat
-                    | DragHintKind::ReleaseToFloat
-                    | DragHintKind::ReleaseToPopOut
-                    | DragHintKind::DropRejected => None,
-                });
+                let hint = descriptor
+                    .hint
+                    .and_then(|kind| drag_hint_label(kind, floatable, &self.style.labels));
                 Some((at, label, hint, descriptor.rejected))
             } else if !overlay.drop_allowed
                 && let Some(at) = ws.external_drag_pointer(self.session.stamp)
@@ -278,6 +261,28 @@ impl Painter<'_> {
     }
 }
 
+fn drag_hint_label(
+    kind: DragHintKind,
+    floatable: bool,
+    labels: &crate::DockSkinLabels,
+) -> Option<SharedString> {
+    match kind {
+        DragHintKind::HoldShiftToFloat if floatable => Some(labels.float_hint.clone()),
+        DragHintKind::HoldShiftToDock => Some(labels.dock_hint.clone()),
+        DragHintKind::ReleaseShiftToFloat if floatable => {
+            Some(labels.release_shift_to_float_hint.clone())
+        }
+        DragHintKind::ReleaseToFloat if floatable => Some(labels.float.clone()),
+        DragHintKind::ReleaseToPopOut if floatable => Some(labels.pop_out.clone()),
+        DragHintKind::AltToRedock => Some(labels.dock_back.clone()),
+        DragHintKind::HoldShiftToFloat
+        | DragHintKind::ReleaseShiftToFloat
+        | DragHintKind::ReleaseToFloat
+        | DragHintKind::ReleaseToPopOut
+        | DragHintKind::DropRejected => None,
+    }
+}
+
 fn shows_drag_pill(overlay: &SolvedOverlay) -> bool {
     !overlay.drop_allowed || overlay.floating_preview.is_none()
 }
@@ -316,5 +321,46 @@ mod tests {
         assert!(!shows_drag_pill(&overlay));
         overlay.drop_allowed = false;
         assert!(shows_drag_pill(&overlay));
+    }
+
+    #[test]
+    fn drag_hint_label_maps_release_shift_to_float_and_respects_floatable() {
+        let labels = crate::DockSkinLabels::default();
+        assert_eq!(
+            drag_hint_label(DragHintKind::ReleaseShiftToFloat, true, &labels),
+            Some(labels.release_shift_to_float_hint.clone())
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::ReleaseShiftToFloat, false, &labels),
+            None
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::ReleaseToFloat, true, &labels),
+            Some(labels.float.clone())
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::HoldShiftToDock, false, &labels),
+            Some(labels.dock_hint.clone())
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::HoldShiftToFloat, true, &labels),
+            Some(labels.float_hint.clone())
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::HoldShiftToFloat, false, &labels),
+            None
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::ReleaseToPopOut, true, &labels),
+            Some(labels.pop_out.clone())
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::AltToRedock, false, &labels),
+            Some(labels.dock_back.clone())
+        );
+        assert_eq!(
+            drag_hint_label(DragHintKind::DropRejected, true, &labels),
+            None
+        );
     }
 }
