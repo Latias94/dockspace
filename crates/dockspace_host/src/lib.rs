@@ -1,0 +1,16 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+pub mod actions;
+#[cfg(feature = "chrome")]
+#[cfg_attr(docsrs, doc(cfg(feature = "chrome")))]
+pub mod chrome_input;
+pub mod close;
+pub mod drop_guard;
+pub mod focus;
+pub mod press;
+pub mod session;
+pub mod timing;
+pub mod windows;

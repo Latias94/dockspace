@@ -27,6 +27,7 @@ native-multiview = ["dockspace/multiview", "dep:dockspace_os", "dep:raw-window-h
 [dependencies]
 dockspace = { workspace = true, features = ["multiview"] }
 dockspace_chrome = { workspace = true }
+dockspace_host = { workspace = true, features = ["chrome"] }
 dockspace_os = { workspace = true, optional = true }
 egui = { workspace = true }
 raw-window-handle = { workspace = true, optional = true }

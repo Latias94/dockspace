@@ -38,16 +38,20 @@ jobs:
 
           root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           version = root["workspace"]["package"]["version"]
-          for dep in ("dockspace", "dockspace_chrome", "dockspace_os"):
+          for dep in ("dockspace", "dockspace_chrome", "dockspace_os", "dockspace_host"):
               dep_ver = root["workspace"]["dependencies"][dep]["version"]
               if dep_ver != version:
                   raise SystemExit(f"workspace.dependencies.{dep} ({dep_ver}) != {version}")
+
+          host = tomllib.loads(Path("crates/dockspace_host/Cargo.toml").read_text(encoding="utf-8"))
+          if host["package"]["version"] != {"workspace": True}:
+              raise SystemExit("dockspace_host must inherit the workspace version")
 
           kit_path = Path("crates/gpui_kit_dockspace/Cargo.toml")
           kit = tomllib.loads(kit_path.read_text(encoding="utf-8"))
           if kit["package"]["version"] != version:
               raise SystemExit(f"{kit_path} version ({kit['package']['version']}) != {version}")
-          for dep in ("dockspace", "dockspace_os"):
+          for dep in ("dockspace", "dockspace_chrome", "dockspace_os", "dockspace_host"):
               dep_ver = kit["dependencies"][dep]["version"]
               if dep_ver != version:
                   raise SystemExit(f"{kit_path} {dep} dep ({dep_ver}) != {version}")
@@ -90,13 +94,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Package and verify the five root workspace crates without uploading
+      - name: Package and verify the six root workspace crates without uploading
         run: >-
           cargo package --locked
-          --package dockspace --package dockspace_chrome --package dockspace_os
+          --package dockspace --package dockspace_chrome --package dockspace_os --package dockspace_host
           --package egui_dockspace --package gpui_dockspace
       - name: Verify standalone gpui_kit_dockspace package file list
-        # Before dockspace/dockspace_os at the new version are live on crates.io, a standalone
+        # Before the Kit dependencies at the new version are live on crates.io, a standalone
         # workspace cannot resolve them from the registry when generating a `.crate` lockfile.
         # Full compilation/tests against local path deps already passed in `checks`, and `publish`
         # packages and verifies gpui_kit_dockspace against crates.io right after the root crates publish.
@@ -110,6 +114,7 @@ jobs:
             target/package/dockspace-*.crate
             target/package/dockspace_chrome-*.crate
             target/package/dockspace_os-*.crate
+            target/package/dockspace_host-*.crate
             target/package/egui_dockspace-*.crate
             target/package/gpui_dockspace-*.crate
           if-no-files-found: error
@@ -136,14 +141,14 @@ jobs:
       - name: Obtain a short-lived registry token
         id: auth
         uses: rust-lang/crates-io-auth-action@v1.0.6
-      - name: Publish the five root workspace crates in dependency order
+      - name: Publish the six root workspace crates in dependency order
         run: >-
           cargo publish --locked
-          --package dockspace --package dockspace_chrome --package dockspace_os
+          --package dockspace --package dockspace_chrome --package dockspace_os --package dockspace_host
           --package egui_dockspace --package gpui_dockspace
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      - name: Wait for dockspace and dockspace_os in crates.io sparse index
+      - name: Wait for all Kit workspace dependencies in crates.io sparse index
         run: |
           python3 - <<'PY'
           import json
@@ -156,6 +161,8 @@ jobs:
           version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
           urls = {
               "dockspace": "https://index.crates.io/do/ck/dockspace",
+              "dockspace_chrome": "https://index.crates.io/do/ck/dockspace_chrome",
+              "dockspace_host": "https://index.crates.io/do/ck/dockspace_host",
               "dockspace_os": "https://index.crates.io/do/ck/dockspace_os",
           }
           for attempt in range(30):
@@ -170,10 +177,10 @@ jobs:
                   except urllib.error.URLError:
                       ready = False
               if ready:
-                  print(f"dockspace & dockspace_os {version} visible in crates.io sparse index")
+                  print(f"Kit dependencies {version} visible in crates.io sparse index")
                   raise SystemExit(0)
               time.sleep(5)
-          raise SystemExit(f"Timed out waiting for dockspace/dockspace_os {version} on crates.io")
+          raise SystemExit(f"Timed out waiting for the Kit dependencies {version} on crates.io")
           PY
       - name: Publish standalone gpui_kit_dockspace crate
         run: >-

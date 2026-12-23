@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 dockspace = { path = "../../crates/dockspace", default-features = false }
+dockspace_host = { path = "../../crates/dockspace_host", features = ["chrome"] }
 dockspace_chrome = { path = "../../crates/dockspace_chrome" }
 ratatui = "0.30"
 

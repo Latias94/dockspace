@@ -1515,6 +1515,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dockspace_chrome"
+version = "0.10.0"
+dependencies = [
+ "dockspace",
+]
+
+[[package]]
+name = "dockspace_host"
+version = "0.10.0"
+dependencies = [
+ "dockspace",
+]
+
+[[package]]
 name = "dockspace_os"
 version = "0.10.0"
 dependencies = [
@@ -2908,6 +2922,8 @@ name = "gpui_kit_dockspace"
 version = "0.10.0"
 dependencies = [
  "dockspace",
+ "dockspace_chrome",
+ "dockspace_host",
  "dockspace_os",
  "gpui-kit",
  "raw-window-handle",

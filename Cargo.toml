@@ -4,6 +4,7 @@ members = [
     "crates/dockspace",
     "crates/dockspace_chrome",
     "crates/dockspace_os",
+    "crates/dockspace_host",
     "crates/egui_dockspace",
     "crates/gpui_dockspace",
 ]
@@ -34,6 +35,7 @@ codegen-units = 1
 [workspace.dependencies]
 dockspace = { version = "0.10.0", path = "crates/dockspace", default-features = false }
 dockspace_chrome = { version = "0.10.0", path = "crates/dockspace_chrome" }
+dockspace_host = { version = "0.10.0", path = "crates/dockspace_host", default-features = false }
 dockspace_os = { version = "0.10.0", path = "crates/dockspace_os", default-features = false }
 eframe = { version = "0.38.1", default-features = false }
 egui = { version = "0.38.1", default-features = false }

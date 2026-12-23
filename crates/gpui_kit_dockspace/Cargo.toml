@@ -31,6 +31,8 @@ test-support = ["gpui-kit/test-support"]
 
 [dependencies]
 dockspace = { version = "0.10.0", path = "../dockspace", default-features = false, features = ["multiview"] }
+dockspace_chrome = { version = "0.10.0", path = "../dockspace_chrome", default-features = false }
+dockspace_host = { version = "0.10.0", path = "../dockspace_host", default-features = false }
 dockspace_os = { version = "0.10.0", path = "../dockspace_os", optional = true }
 gpui-kit = { version = "1.0.0", default-features = false, features = ["component"] }
 raw-window-handle = "0.6"

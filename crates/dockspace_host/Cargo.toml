@@ -1,0 +1,30 @@
+[package]
+name = "dockspace_host"
+description = "Toolkit-independent session, close, drop and input coordination for dockspace hosts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://frankorz.com/dockspace/"
+readme = "README.md"
+keywords = ["docking", "tabs", "layout", "gui", "chrome"]
+categories = ["gui"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+chrome = ["dep:dockspace_chrome"]
+serde = ["dep:serde", "dockspace_chrome?/serde"]
+
+[dependencies]
+dockspace_chrome = { workspace = true, optional = true }
+dockspace = { workspace = true, default-features = false }
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

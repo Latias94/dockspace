@@ -881,6 +881,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dockspace_host"
+version = "0.10.0"
+dependencies = [
+ "dockspace",
+ "dockspace_chrome",
+ "serde",
+]
+
+[[package]]
 name = "dockspace_os"
 version = "0.10.0"
 dependencies = [
@@ -1033,6 +1042,7 @@ version = "0.10.0"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
+ "dockspace_host",
  "dockspace_os",
  "eframe",
  "egui",
@@ -1768,6 +1778,7 @@ version = "0.10.0"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
+ "dockspace_host",
  "dockspace_os",
  "gpui",
  "raw-window-handle",

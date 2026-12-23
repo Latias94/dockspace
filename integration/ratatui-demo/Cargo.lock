@@ -308,6 +308,7 @@ version = "0.10.0"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
+ "dockspace_host",
  "ratatui",
 ]
 
@@ -316,6 +317,14 @@ name = "dockspace_chrome"
 version = "0.10.0"
 dependencies = [
  "dockspace",
+]
+
+[[package]]
+name = "dockspace_host"
+version = "0.10.0"
+dependencies = [
+ "dockspace",
+ "dockspace_chrome",
 ]
 
 [[package]]

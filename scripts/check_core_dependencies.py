@@ -18,6 +18,10 @@ CHROME_ALLOWED_PACKAGES = frozenset({
     "dockspace_chrome", "dockspace", "thiserror", "thiserror-impl",
     "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
 })
+HOST_ALLOWED_PACKAGES = frozenset({
+    "dockspace_host", "dockspace_chrome", "dockspace", "thiserror", "thiserror-impl",
+    "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
+})
 
 
 def graph_error(
@@ -79,7 +83,9 @@ def check_dependencies() -> int:
     metadata = json.loads(cargo_output("metadata", "--format-version", "1", "--no-deps", "--locked"))
     if check_package_dependencies(metadata, "dockspace", ALLOWED_PACKAGES) != 0:
         return 1
-    return check_package_dependencies(metadata, "dockspace_chrome", CHROME_ALLOWED_PACKAGES)
+    if check_package_dependencies(metadata, "dockspace_chrome", CHROME_ALLOWED_PACKAGES) != 0:
+        return 1
+    return check_package_dependencies(metadata, "dockspace_host", HOST_ALLOWED_PACKAGES)
 
 
 def self_test() -> int:
@@ -98,6 +104,20 @@ def self_test() -> int:
                 file=sys.stderr,
             )
             return 1
+    chrome = allowed + "dockspace_chrome v0.10.0\n"
+    host = chrome + "dockspace_host v0.10.0\n"
+    for name, packages, valid, forbidden in (
+        ("dockspace", ALLOWED_PACKAGES, allowed, ["dockspace_host", "dockspace_chrome"]),
+        ("dockspace_chrome", CHROME_ALLOWED_PACKAGES, chrome, ["dockspace_host", "serde_json"]),
+        ("dockspace_host", HOST_ALLOWED_PACKAGES, host, ["serde_json", "gpui", "web-time"]),
+    ):
+        if graph_error(valid, root_package=name, allowed=packages):
+            return 1
+        for dep in forbidden + ["dockspace_os", "egui", "tokio", "windows-sys"]:
+            error = graph_error(valid + dep, root_package=name, allowed=packages)
+            if not error or dep not in error:
+                print(f"{name} failed to reject {dep}", file=sys.stderr)
+                return 1
     print("Core dependency check self-test passed.")
     return 0
 
