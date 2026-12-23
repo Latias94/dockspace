@@ -41,6 +41,7 @@ pub mod view;
 pub mod workspace;
 
 pub use dockspace;
+pub use dockspace_chrome;
 pub use element::DockspaceElement;
 pub use panel::{DockPanel, DockPanelHandle, DockPanelView};
 pub use skin::*;

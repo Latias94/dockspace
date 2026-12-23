@@ -116,16 +116,8 @@ impl DockWorkspace {
         }
     }
 
-    pub(crate) fn can_close_tab_batch(
-        &self,
-        tabs_node: NodeId,
-        batch: TabSelection,
-        cx: &App,
-    ) -> bool {
-        self.primary_close.is_none()
-            && self
-                .tab_batch_scopes(tabs_node, batch, cx)
-                .any(|scope| self.can_close_scope_in_chrome(scope, cx))
+    pub(crate) const fn has_primary_close(&self) -> bool {
+        self.primary_close.is_some()
     }
 
     fn tab_batch_scopes(

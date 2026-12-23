@@ -58,16 +58,16 @@ fn start_open(
                 .expect("live window state");
             state.title_changed = false;
             (
-                state.placement.sync.desired().map(|w| w.placement),
-                state.placement.sync.pending(),
-                state.placement.minimized(),
+                state.placement.desired().map(|w| w.placement),
+                state.placement.pending(),
+                state.desired_minimized(),
                 state.title.clone(),
                 state.ghost.clone(),
                 ws.pop_out_window_customizer.clone(),
             )
         });
     let mut options = if let Some(ghost) = &ghost {
-        provisional_window_options(ghost.desired.bounds, cx)
+        provisional_window_options(ghost.coordinator.desired().bounds, cx)
     } else {
         pop_out_window_options(placement, origin_display, title.as_deref(), cx)
     };
@@ -127,9 +127,7 @@ fn start_open(
                         state.pending = None;
                         state.default_title = default_title;
                         if !initial_minimized {
-                            state
-                                .placement
-                                .acknowledge(initial_write, initial_minimized);
+                            state.acknowledge_placement(initial_write, initial_minimized, None);
                         }
                         true
                     });
@@ -247,9 +245,8 @@ pub(super) fn reconcile_window(
         return;
     };
     if let Some(ghost) = &state.ghost {
-        let (desired, applied) = (ghost.desired, ghost.applied);
-        if applied != Some(desired) {
-            reconcile_ghost(workspace, instance, handle, desired, cx);
+        if let Some(target) = ghost.coordinator.pending_target() {
+            reconcile_ghost(workspace, instance, handle, target, cx);
         }
         return;
     }
@@ -258,14 +255,12 @@ pub(super) fn reconcile_window(
             .surface_windows
             .get_mut(&instance.surface())
             .expect("live window state");
-        let placement = state.placement.needs_apply().then_some({
-            (
-                state.placement.sync.pending(),
-                state.placement.sync.desired().map(|w| w.placement),
-                state.placement.minimized(),
-                state.placement.update_bounds(),
-            )
-        });
+        let placement = state.has_pending_placement().then_some((
+            state.placement.pending(),
+            state.placement.desired().map(|w| w.placement),
+            state.desired_minimized(),
+            state.placement.bounds_changed_since_applied(),
+        ));
         let title = std::mem::take(&mut state.title_changed).then(|| {
             state
                 .title
@@ -318,13 +313,10 @@ pub(super) fn reconcile_window(
     {
         workspace.update(cx, |ws, _| {
             if ws.live_surface_instance(instance) {
-                let desired = &mut ws
-                    .surface_windows
+                ws.surface_windows
                     .get_mut(&instance.surface())
                     .expect("live window state")
-                    .placement;
-                desired.cleared_bounds = cleared_bounds;
-                desired.acknowledge(write, minimized);
+                    .acknowledge_placement(write, minimized, cleared_bounds);
             }
         });
         schedule_geometry_sync(workspace, instance, handle, cx);
@@ -335,7 +327,7 @@ fn reconcile_ghost(
     workspace: &Entity<DockWorkspace>,
     instance: SurfaceInstance,
     handle: AnyWindowHandle,
-    desired: GhostPlacement,
+    target: ProvisionalTarget,
     cx: &mut App,
 ) {
     #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
@@ -362,9 +354,9 @@ fn reconcile_ghost(
                         handle,
                         &mut native,
                         dockspace_os::ProvisionalWindowDesired {
-                            placement: Some(desired.bounds),
-                            visible: Some(desired.visible && desired.passthrough),
-                            passthrough: Some(desired.passthrough),
+                            placement: Some(target.bounds),
+                            visible: Some(target.visible && target.passthrough),
+                            passthrough: Some(target.passthrough),
                         },
                     )
                     .all_ok()
@@ -376,7 +368,28 @@ fn reconcile_ghost(
                 }
             })
             .unwrap_or(false);
-    if !success {
+    let transition = workspace.update(cx, |ws, cx| {
+        if ws.live_surface_instance(instance)
+            && let Some(ghost) = ws
+                .surface_windows
+                .get_mut(&instance.surface())
+                .and_then(|state| state.ghost.as_mut())
+        {
+            let transition = ghost
+                .coordinator
+                .record_apply_result(target, success, !success);
+            if success {
+                #[cfg(feature = "native-multiview")]
+                {
+                    ghost.native = native;
+                }
+                cx.notify();
+            }
+            return Some(transition);
+        }
+        None
+    });
+    if transition == Some(ProvisionalTransition::FailClosed) || !success {
         workspace.update(cx, |ws, cx| {
             ws.fail_surface_open(
                 instance,
@@ -386,23 +399,8 @@ fn reconcile_ghost(
         });
         return;
     }
-    workspace.update(cx, |ws, cx| {
-        if ws.live_surface_instance(instance)
-            && let Some(ghost) = ws
-                .surface_windows
-                .get_mut(&instance.surface())
-                .and_then(|state| state.ghost.as_mut())
-        {
-            #[cfg(feature = "native-multiview")]
-            {
-                ghost.native = native;
-            }
-            ghost.applied = Some(desired);
-            cx.notify();
-        }
-    });
     schedule_geometry_sync(workspace, instance, handle, cx);
-    if (!desired.visible || !desired.passthrough)
+    if (!target.visible || !target.passthrough)
         && workspace
             .read(cx)
             .live_preview_mount

@@ -4,6 +4,9 @@ use dockspace::{
     FloatingId, FloatingTitleTarget, LayoutDirection, RootId, SurfaceId, TabKey, ZoomTarget,
 };
 use dockspace_chrome::concentric_inner_radius;
+use dockspace_host::menus::{
+    DisabledPolicy, DrawerMenuStyle, MenuItemRole, MenuOptions, MenuSection, MenuTarget, build_menu,
+};
 use gpui::{
     AnyElement, App, CursorStyle, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
@@ -19,7 +22,7 @@ use gpui_kit::component::{
 
 use crate::workspace::{DockWorkspace, SurfaceInstance};
 
-use super::tab_bar::tab_plain_title;
+use super::tab_bar::{WorkspaceMenuPolicy, tab_plain_title};
 use super::{
     DOCK_BACK_SVG, DockSkinLabels, FloatingChromeContext, ProvisionalGhostContext, ResolvedMetrics,
     ghost_button_variant,
@@ -104,6 +107,7 @@ pub(super) fn render_title_bar(
         title_fg.opacity(0.14),
         cx,
     );
+    let controls = floating_controls_from_menu(ws, surface, fl_id, ctx, cx);
     let actions = FloatingActions {
         workspace: ctx.workspace.clone(),
         instance,
@@ -111,11 +115,7 @@ pub(super) fn render_title_bar(
         id: fl_id,
         root: ctx.floating.root,
         panel,
-        controls: [
-            (FloatingAction::DockBack, ctx.can_dock_back),
-            (FloatingAction::PopOut, ctx.can_pop_out),
-            (FloatingAction::Close, ctx.can_close),
-        ],
+        controls,
         labels: skin.labels.clone(),
         button_variant,
     };
@@ -229,6 +229,52 @@ pub(super) fn render_title_bar(
         .into_any_element()
 }
 
+fn floating_menu_options() -> MenuOptions {
+    MenuOptions {
+        disabled_policy: DisabledPolicy::ShowDisabled,
+        drawer_style: DrawerMenuStyle::ModeFirst,
+        include_pin_action: true,
+    }
+}
+
+fn floating_controls_from_menu(
+    ws: &DockWorkspace,
+    surface: SurfaceId,
+    id: FloatingId,
+    ctx: &FloatingChromeContext<'_>,
+    cx: &App,
+) -> [(FloatingAction, bool); 3] {
+    let mut can_dock_back = ctx.can_dock_back;
+    let mut can_pop_out = ctx.can_pop_out;
+    let mut can_close = ctx.can_close;
+    if let Some(layout) = ws.last_layout(surface) {
+        let policy = WorkspaceMenuPolicy::new(ws, cx);
+        for section in build_menu(
+            ws.dockspace(),
+            layout,
+            MenuTarget::Floating { id },
+            floating_menu_options(),
+            &policy,
+        ) {
+            if let MenuSection::Window(items) | MenuSection::Close(items) = section {
+                for item in items {
+                    match item.role {
+                        MenuItemRole::DockFloatingBack => can_dock_back = item.enabled,
+                        MenuItemRole::PopOut => can_pop_out = item.enabled,
+                        MenuItemRole::Close => can_close = item.enabled,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    [
+        (FloatingAction::DockBack, can_dock_back),
+        (FloatingAction::PopOut, can_pop_out),
+        (FloatingAction::Close, can_close),
+    ]
+}
+
 #[derive(Clone, Copy)]
 enum FloatingAction {
     DockBack,
@@ -320,38 +366,110 @@ impl FloatingActions {
 
     fn menu(&self, mut menu: PopupMenu, window: &mut Window, cx: &mut App) -> PopupMenu {
         menu = menu.scrollable(true);
-        if let Some((key, target)) = self.panel {
+        let (zoom_entry, sections) = {
             let ws = self.workspace.read(cx);
-            let restore = ws.dockspace().can_unzoom(self.surface);
-            if restore || ws.can_zoom_target_in_chrome(self.surface, target, cx) {
-                let (label, icon) = if restore {
-                    (&self.labels.restore_layout, IconName::Minimize)
-                } else {
-                    (&self.labels.maximize_panel, IconName::Maximize)
-                };
-                let workspace = self.workspace.clone();
-                let surface = self.surface;
-                menu = menu.item(PopupMenuItem::new(label.clone()).icon(icon).on_click(
-                    move |_, window, cx| {
-                        workspace.update(cx, |ws, cx| {
-                            let _ = ws.toggle_zoom(surface, target, window, cx);
-                        });
-                    },
-                ));
-            }
-            if let Some(panel) = key.item().and_then(|item| ws.panel(item)) {
-                menu = panel.popup_menu(menu.separator(), window, cx);
-            }
+            let zoom_entry = self.panel.and_then(|(_, target)| {
+                let restore = ws.dockspace().can_unzoom(self.surface);
+                (restore || ws.can_zoom_target_in_chrome(self.surface, target, cx))
+                    .then_some((restore, target))
+            });
+            let sections = ws.last_layout(self.surface).map(|layout| {
+                let policy = WorkspaceMenuPolicy::new(ws, cx);
+                build_menu(
+                    ws.dockspace(),
+                    layout,
+                    MenuTarget::Floating { id: self.id },
+                    floating_menu_options(),
+                    &policy,
+                )
+            });
+            (zoom_entry, sections)
+        };
+
+        let mut has_prior_section = false;
+        if let Some((restore, target)) = zoom_entry {
+            let (label, icon) = if restore {
+                (&self.labels.restore_layout, IconName::Minimize)
+            } else {
+                (&self.labels.maximize_panel, IconName::Maximize)
+            };
+            let workspace = self.workspace.clone();
+            let surface = self.surface;
+            menu = menu.item(PopupMenuItem::new(label.clone()).icon(icon).on_click(
+                move |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        let _ = ws.toggle_zoom(surface, target, window, cx);
+                    });
+                },
+            ));
+            has_prior_section = true;
         }
-        for (action, enabled) in self.controls {
-            let (_, label, icon) = action.appearance(&self.labels);
-            let actions = self.clone();
-            menu = menu.item(
-                PopupMenuItem::new(label)
-                    .icon(icon)
-                    .disabled(!enabled)
-                    .on_click(move |_, window, cx| actions.run(action, window, cx)),
-            );
+
+        if let Some(sections) = sections {
+            for section in sections {
+                match section {
+                    MenuSection::PanelCustom(item) => {
+                        if let Some(panel) = self.workspace.read(cx).panel(item) {
+                            if has_prior_section {
+                                menu = menu.separator();
+                            }
+                            menu = panel.popup_menu(menu, window, cx);
+                            has_prior_section = true;
+                        }
+                    }
+                    MenuSection::Window(items) | MenuSection::Close(items) => {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        if has_prior_section {
+                            menu = menu.separator();
+                        }
+                        for item in items {
+                            let action = match item.role {
+                                MenuItemRole::DockFloatingBack => FloatingAction::DockBack,
+                                MenuItemRole::PopOut => FloatingAction::PopOut,
+                                MenuItemRole::Close => FloatingAction::Close,
+                                _ => continue,
+                            };
+                            let (_, label, icon) = action.appearance(&self.labels);
+                            let actions = self.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .icon(icon)
+                                    .disabled(!item.enabled)
+                                    .on_click(move |_, window, cx| actions.run(action, window, cx)),
+                            );
+                        }
+                        has_prior_section = true;
+                    }
+                    MenuSection::TabList(_) | MenuSection::Layout(_) => {}
+                }
+            }
+        } else {
+            if let Some((key, _)) = self.panel
+                && let Some(panel) = key
+                    .item()
+                    .and_then(|item| self.workspace.read(cx).panel(item))
+            {
+                if has_prior_section {
+                    menu = menu.separator();
+                }
+                menu = panel.popup_menu(menu, window, cx);
+                has_prior_section = true;
+            }
+            if has_prior_section {
+                menu = menu.separator();
+            }
+            for (action, enabled) in self.controls {
+                let (_, label, icon) = action.appearance(&self.labels);
+                let actions = self.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| actions.run(action, window, cx)),
+                );
+            }
         }
         menu
     }

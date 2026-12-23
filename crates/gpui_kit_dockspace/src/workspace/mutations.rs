@@ -364,6 +364,48 @@ impl DockWorkspace {
         Ok(changed)
     }
 
+    /// Returns whether `key` is pinned at the leading edge of `tabs_node`.
+    #[must_use]
+    pub fn is_tab_pinned(&self, tabs_node: NodeId, key: TabKey) -> bool {
+        self.dockspace.is_tab_pinned(tabs_node, key)
+    }
+
+    /// Sets whether `key` is pinned at the leading edge of `tabs_node`.
+    pub fn set_tab_pinned(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        self.dockspace.set_tab_pinned(tabs_node, key, pinned)?;
+        if self.dockspace.selected_tab(tabs_node) == Some(key) {
+            self.reveal_tab_in_scroll(tabs_node, key);
+        }
+        self.sync_and_notify(cx);
+        Ok(())
+    }
+
+    /// Pins `key` to the leading edge of `tabs_node`.
+    pub fn pin_tab(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        self.set_tab_pinned(tabs_node, key, true, cx)
+    }
+
+    /// Unpins `key` inside `tabs_node`.
+    pub fn unpin_tab(
+        &mut self,
+        tabs_node: NodeId,
+        key: TabKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        self.set_tab_pinned(tabs_node, key, false, cx)
+    }
+
     /// Toggles temporary zoom on `target` inside `surface`.
     pub fn toggle_zoom(
         &mut self,

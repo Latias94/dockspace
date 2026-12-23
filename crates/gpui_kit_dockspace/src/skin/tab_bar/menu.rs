@@ -1,7 +1,12 @@
 //! Tab actions shared by the overflow button and context menu.
 
 use dockspace::{
-    DockSide, DragSource, DropZone, EdgeDockMode, LayoutDirection, NodeId, TabKey, ZoomTarget,
+    CloseScope, DockSide, Dockspace, EdgeDockMode, ItemId, NodeId, SurfaceId, TabKey, ZoomTarget,
+};
+use dockspace_host::actions::DockAction;
+use dockspace_host::menus::{
+    DisabledPolicy, DrawerMenuStyle, MenuHostPolicy, MenuItem, MenuItemRole, MenuOptions,
+    MenuSection, MenuTarget, build_menu,
 };
 use gpui::{App, Entity, IntoElement, Pixels, Point, Window};
 use gpui_kit::component::{
@@ -12,42 +17,59 @@ use gpui_kit::component::{
 
 use crate::skin::{
     DOCK_BACK_SVG, DockSkinLabels, FLOAT_WINDOW_SVG, GUIDE_SPLIT_BOTTOM_SVG, GUIDE_SPLIT_RIGHT_SVG,
+    PIN_OFF_SVG, PIN_SVG,
 };
 use crate::workspace::{DockWorkspace, SurfaceInstance};
-use dockspace::TabSelection;
 
 const SPLIT_RIGHT_SVG: &[u8] = GUIDE_SPLIT_RIGHT_SVG;
 const SPLIT_DOWN_SVG: &[u8] = GUIDE_SPLIT_BOTTOM_SVG;
 
-fn split_tab_actions(
-    mut menu: PopupMenu,
-    workspace: &Entity<DockWorkspace>,
-    node: NodeId,
-    key: TabKey,
-    labels: &DockSkinLabels,
-) -> PopupMenu {
-    for (label, icon, zone) in [
-        (&labels.split_right, SPLIT_RIGHT_SVG, DropZone::Right),
-        (&labels.split_down, SPLIT_DOWN_SVG, DropZone::Bottom),
-    ] {
-        let workspace = workspace.clone();
-        menu = menu.item(
-            PopupMenuItem::new(label.clone())
-                .icon(Icon::default().data(icon))
-                .on_click(move |_, _, cx| {
-                    workspace.update(cx, |ws, cx| {
-                        let zone =
-                            if zone == DropZone::Right && ws.direction() == LayoutDirection::Rtl {
-                                DropZone::Left
-                            } else {
-                                zone
-                            };
-                        let _ = ws.split_tab(node, key, zone, cx);
-                    });
-                }),
-        );
+pub(in crate::skin) struct WorkspaceMenuPolicy<'a> {
+    ws: &'a DockWorkspace,
+    cx: &'a App,
+    tab_key: Option<(NodeId, TabKey)>,
+}
+
+impl<'a> WorkspaceMenuPolicy<'a> {
+    pub(in crate::skin) const fn new(ws: &'a DockWorkspace, cx: &'a App) -> Self {
+        Self {
+            ws,
+            cx,
+            tab_key: None,
+        }
     }
-    menu
+
+    pub(in crate::skin) const fn for_tab(
+        ws: &'a DockWorkspace,
+        cx: &'a App,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> Self {
+        Self {
+            ws,
+            cx,
+            tab_key: Some((tabs, key)),
+        }
+    }
+}
+
+impl MenuHostPolicy for WorkspaceMenuPolicy<'_> {
+    fn can_close_scope(&self, _core: &Dockspace, scope: CloseScope) -> bool {
+        !self.ws.has_primary_close() && self.ws.can_close_scope_in_chrome(scope, self.cx)
+    }
+
+    fn can_zoom(&self, _core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
+        if let (ZoomTarget::Node(node), Some((tabs, key))) = (target, self.tab_key)
+            && node == tabs
+        {
+            return self.ws.can_zoom_tab_key(surface, node, key, self.cx);
+        }
+        self.ws.can_zoom_target_in_chrome(surface, target, self.cx)
+    }
+
+    fn has_panel_custom_actions(&self, item: ItemId) -> bool {
+        self.ws.panel(item).is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,8 +97,6 @@ impl TabBinding {
 pub(super) struct TabActions {
     pub(super) workspace: Entity<DockWorkspace>,
     pub(super) binding: TabBinding,
-    pub(super) dock_back: bool,
-    pub(super) edge_mode: Option<(DockSide, EdgeDockMode)>,
     pub(super) labels: DockSkinLabels,
     pub(super) button_variant: ButtonCustomVariant,
 }
@@ -93,7 +113,7 @@ impl TabActions {
             return;
         }
         let menu = PopupMenu::build(window, cx, |menu, window, cx| {
-            self.menu(key, menu, window, cx)
+            self.context_menu(key, menu, window, cx)
         });
         self.workspace.update(cx, |ws, cx| {
             ws.open_tab_context_menu(
@@ -119,138 +139,282 @@ impl TabActions {
         .compact()
         .icon(IconName::Ellipsis)
         .tooltip(self.labels.panel_actions.clone())
-        .dropdown_menu(move |menu, window, cx| self.menu(key, menu, window, cx))
+        .dropdown_menu(move |menu, window, cx| {
+            self.menu_for(
+                MenuTarget::PanelActions {
+                    node: self.binding.node,
+                    key,
+                },
+                key,
+                menu,
+                window,
+                cx,
+            )
+        })
     }
 
-    #[allow(clippy::too_many_lines)]
-    pub(super) fn menu(
+    pub(super) fn context_menu(
         &self,
         key: TabKey,
         menu: PopupMenu,
         window: &mut Window,
         cx: &mut App,
     ) -> PopupMenu {
-        let Self {
-            workspace,
-            binding,
-            dock_back,
-            edge_mode,
-            labels,
-            button_variant: _,
-        } = self;
-        let binding = *binding;
+        self.menu_for(
+            MenuTarget::TabContext {
+                tabs: self.binding.node,
+                key,
+            },
+            key,
+            menu,
+            window,
+            cx,
+        )
+    }
+
+    fn menu_for(
+        &self,
+        target: MenuTarget,
+        key: TabKey,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> PopupMenu {
+        let binding = self.binding;
         let (surface, node) = (binding.instance.surface(), binding.node);
         let mut menu = menu.scrollable(true);
-        let ws = workspace.read(cx);
-        let dockspace = ws.dockspace();
-        if !binding.matches(ws, key, window) {
-            return menu;
-        }
-        let source = DragSource::Tab { tabs: node, key };
-        let can_split = dockspace.can_split_tab(node, key).is_ok();
-        let can_float = dockspace.can_float(source).is_ok();
-        let can_pop_out = dockspace.can_pop_out(source).is_ok();
-        let can_restore = dockspace.can_unzoom(surface);
-        let can_zoom = can_restore || ws.can_zoom_tab_key(surface, node, key, cx);
-        let can_close = dockspace.can_close_tab(node, key)
-            && ws.can_close_scope_in_chrome(key.close_scope(), cx);
-        let can_close_all = ws.can_close_tab_batch(node, TabSelection::All, cx);
-        let can_close_other = ws.can_close_tab_batch(node, TabSelection::Others(key), cx);
-        let can_close_right = ws.can_close_tab_batch(node, TabSelection::RightOf(key), cx);
-        let panel = key.item().and_then(|item| ws.panel(item));
-        let dock_back = *dock_back
-            && dockspace_host::actions::DockAction::DockPopOutBack(surface)
-                .eligible(dockspace, None);
+        let sections = {
+            let ws = self.workspace.read(cx);
+            if !binding.matches(ws, key, window) {
+                return menu;
+            }
+            let Some(layout) = ws.last_layout(surface) else {
+                return menu;
+            };
+            let policy = WorkspaceMenuPolicy::for_tab(ws, cx, node, key);
+            let options = MenuOptions {
+                disabled_policy: DisabledPolicy::OmitDisabled,
+                drawer_style: DrawerMenuStyle::ModeFirst,
+                include_pin_action: true,
+            };
+            build_menu(ws.dockspace(), layout, target, options, &policy)
+        };
 
-        if let Some((side, mode)) = *edge_mode
-            && dockspace.can_change_edge_dock_mode(surface, side)
-        {
-            let workspace = workspace.clone();
-            let (label, icon) = super::super::edge_dock::mode_action(labels, mode);
-            menu = menu.item(
-                PopupMenuItem::new(label)
-                    .icon(icon)
+        let mut has_prior_section = false;
+        for section in sections {
+            match section {
+                MenuSection::TabList(_) => {}
+                MenuSection::PanelCustom(item) => {
+                    if let Some(panel) = self.workspace.read(cx).panel(item) {
+                        if has_prior_section {
+                            menu = menu.separator();
+                        }
+                        menu = panel.popup_menu(menu, window, cx);
+                        has_prior_section = true;
+                    }
+                }
+                MenuSection::Layout(items)
+                | MenuSection::Window(items)
+                | MenuSection::Close(items) => {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    if has_prior_section {
+                        menu = menu.separator();
+                    }
+                    for item in items {
+                        menu = self.push_menu_item(menu, binding, key, item);
+                    }
+                    has_prior_section = true;
+                }
+            }
+        }
+        menu
+    }
+
+    fn push_menu_item(
+        &self,
+        menu: PopupMenu,
+        binding: TabBinding,
+        key: TabKey,
+        item: MenuItem,
+    ) -> PopupMenu {
+        let workspace = self.workspace.clone();
+        let labels = &self.labels;
+        let (surface, node) = (binding.instance.surface(), binding.node);
+        let disabled = !item.enabled;
+        match item.role {
+            MenuItemRole::SelectTab { .. } => menu,
+            MenuItemRole::SetDrawerMode { side, target_mode } => {
+                let (label, icon) = match target_mode {
+                    EdgeDockMode::Island => (
+                        labels.show_as_island.clone(),
+                        Icon::default().data(FLOAT_WINDOW_SVG),
+                    ),
+                    EdgeDockMode::Docked => (
+                        labels.dock_to_edge.clone(),
+                        Icon::default().data(DOCK_BACK_SVG),
+                    ),
+                };
+                menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .disabled(disabled)
+                        .on_click(move |_, _, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                if ws.dockspace().edge_dock_mode(surface, side) != Some(target_mode)
+                                {
+                                    let _ = ws.toggle_edge_dock_mode(surface, side, cx);
+                                }
+                            });
+                        }),
+                )
+            }
+            MenuItemRole::CollapseDrawer {
+                side,
+                physical_side,
+            } => {
+                let icon = match physical_side {
+                    DockSide::Left => IconName::PanelLeftClose,
+                    DockSide::Right => IconName::PanelRightClose,
+                    DockSide::Top => IconName::ChevronUp,
+                    DockSide::Bottom => IconName::PanelBottom,
+                };
+                menu.item(
+                    PopupMenuItem::new(labels.collapse_dock.clone())
+                        .icon(icon)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                let _ = ws.toggle_edge_dock(surface, side, window, cx);
+                            });
+                        }),
+                )
+            }
+            MenuItemRole::PinTab => menu.item(
+                PopupMenuItem::new(labels.pin_tab.clone())
+                    .icon(Icon::default().data(PIN_SVG))
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window) {
+                                let _ = ws.pin_tab(node, key, cx);
+                            }
+                        });
+                    }),
+            ),
+            MenuItemRole::UnpinTab => menu.item(
+                PopupMenuItem::new(labels.unpin_tab.clone())
+                    .icon(Icon::default().data(PIN_OFF_SVG))
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window) {
+                                let _ = ws.unpin_tab(node, key, cx);
+                            }
+                        });
+                    }),
+            ),
+            MenuItemRole::SplitRight | MenuItemRole::SplitDown => {
+                let DockAction::Split(tabs_node, tab_key, zone) = item.action else {
+                    return menu;
+                };
+                let (label, icon) = if item.role == MenuItemRole::SplitRight {
+                    (&labels.split_right, SPLIT_RIGHT_SVG)
+                } else {
+                    (&labels.split_down, SPLIT_DOWN_SVG)
+                };
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .icon(Icon::default().data(icon))
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                if binding.matches(ws, tab_key, window) {
+                                    let _ = ws.split_tab(tabs_node, tab_key, zone, cx);
+                                }
+                            });
+                        }),
+                )
+            }
+            MenuItemRole::Zoom => menu.item(
+                PopupMenuItem::new(labels.maximize_panel.clone())
+                    .icon(IconName::Maximize)
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window)
+                                && ws.can_zoom_tab_key(surface, node, key, cx)
+                                && ws.select_tab(node, key, window, cx).is_ok()
+                            {
+                                let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node), window, cx);
+                            }
+                        });
+                    }),
+            ),
+            MenuItemRole::Unzoom => menu.item(
+                PopupMenuItem::new(labels.restore_layout.clone())
+                    .icon(IconName::Minimize)
+                    .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         workspace.update(cx, |ws, cx| {
-                            let _ = ws.toggle_edge_dock_mode(surface, side, cx);
+                            let _ = ws.unzoom(surface, cx);
                         });
                     }),
-            );
-        }
-        if can_split {
-            menu = split_tab_actions(menu, workspace, node, key, labels);
-        }
-        if can_zoom {
-            let workspace = workspace.clone();
-            let (label, icon) = if can_restore {
-                (&labels.restore_layout, IconName::Minimize)
-            } else {
-                (&labels.maximize_panel, IconName::Maximize)
-            };
-            menu = menu.item(PopupMenuItem::new(label.clone()).icon(icon).on_click(
-                move |_, window, cx| {
-                    workspace.update(cx, |ws, cx| {
-                        if can_restore
-                            || (ws.can_zoom_tab_key(surface, node, key, cx)
-                                && ws.select_tab(node, key, window, cx).is_ok())
-                        {
-                            let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node), window, cx);
-                        }
-                    });
-                },
-            ));
-        }
-
-        if can_float || can_pop_out || dock_back {
-            menu = menu.separator();
-        }
-        if can_float {
-            let workspace = workspace.clone();
-            menu = menu.item(
+            ),
+            MenuItemRole::Float => menu.item(
                 PopupMenuItem::new(labels.float_in_window.clone())
                     .icon(Icon::default().data(FLOAT_WINDOW_SVG))
+                    .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            let _ = ws.float_tab(surface, node, key, window, cx);
+                            if binding.matches(ws, key, window) {
+                                let _ = ws.float_tab(surface, node, key, window, cx);
+                            }
                         });
                     }),
-            );
-        }
-        if can_pop_out {
-            let workspace = workspace.clone();
-            menu = menu.item(
+            ),
+            MenuItemRole::PopOut => menu.item(
                 PopupMenuItem::new(labels.pop_out_to_os_window.clone())
                     .icon(IconName::ExternalLink)
+                    .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            let _ = ws.pop_out_tab(node, key, window, cx);
+                            if binding.matches(ws, key, window) {
+                                let _ = ws.pop_out_tab(node, key, window, cx);
+                            }
                         });
                     }),
-            );
-        }
-        if dock_back {
-            let workspace = workspace.clone();
-            menu = menu.item(
+            ),
+            MenuItemRole::DockFloatingBack => {
+                let DockAction::DockFloatingBack(target_surface, floating) = item.action else {
+                    return menu;
+                };
+                menu.item(
+                    PopupMenuItem::new(labels.dock_back.clone())
+                        .icon(Icon::default().data(DOCK_BACK_SVG))
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                let _ = ws.dock_floating_back(target_surface, floating, window, cx);
+                            });
+                        }),
+                )
+            }
+            MenuItemRole::DockPopOutBack => menu.item(
                 PopupMenuItem::new(labels.dock_back_to_main.clone())
                     .icon(Icon::default().data(DOCK_BACK_SVG))
+                    .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         workspace.update(cx, |ws, cx| {
                             let _ = ws.dock_surface_back_to_primary(surface, cx);
                         });
                     }),
-            );
-        }
-        if let Some(panel) = panel {
-            menu = panel.popup_menu(menu.separator(), window, cx);
-        }
-        if can_close || can_close_all {
-            menu = menu.separator();
-        }
-        if can_close {
-            let workspace = workspace.clone();
-            menu = menu.item(
+            ),
+            MenuItemRole::Close => menu.item(
                 PopupMenuItem::new(labels.close_tab.clone())
                     .icon(IconName::Close)
+                    .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
                             if binding.matches(ws, key, window) {
@@ -258,48 +422,40 @@ impl TabActions {
                             }
                         });
                     }),
-            );
-        }
-        if can_close_other {
-            let workspace = workspace.clone();
-            menu = menu.item(
-                PopupMenuItem::new(labels.close_other_tabs.clone()).on_click(
-                    move |_, window, cx| {
+            ),
+            MenuItemRole::CloseOtherTabs => menu.item(
+                PopupMenuItem::new(labels.close_other_tabs.clone())
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
                             if binding.matches(ws, key, window) {
                                 ws.close_other_tabs(node, key, window, cx);
                             }
                         });
-                    },
-                ),
-            );
-        }
-        if can_close_right {
-            let workspace = workspace.clone();
-            menu = menu.item(
-                PopupMenuItem::new(labels.close_tabs_to_right.clone()).on_click(
-                    move |_, window, cx| {
+                    }),
+            ),
+            MenuItemRole::CloseTabsToRight => menu.item(
+                PopupMenuItem::new(labels.close_tabs_to_right.clone())
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
                             if binding.matches(ws, key, window) {
                                 ws.close_tabs_to_right(node, key, window, cx);
                             }
                         });
-                    },
-                ),
-            );
+                    }),
+            ),
+            MenuItemRole::CloseAllTabs => menu.item(
+                PopupMenuItem::new(labels.close_all_tabs.clone())
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            if binding.matches(ws, key, window) {
+                                ws.close_all_tabs(node, window, cx);
+                            }
+                        });
+                    }),
+            ),
         }
-        if can_close_all {
-            let workspace = workspace.clone();
-            menu = menu.item(PopupMenuItem::new(labels.close_all_tabs.clone()).on_click(
-                move |_, window, cx| {
-                    workspace.update(cx, |ws, cx| {
-                        if binding.matches(ws, key, window) {
-                            ws.close_all_tabs(node, window, cx);
-                        }
-                    });
-                },
-            ));
-        }
-        menu
     }
 }

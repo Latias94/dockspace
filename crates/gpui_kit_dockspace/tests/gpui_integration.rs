@@ -9372,3 +9372,443 @@ mod sessions {
         });
     }
 }
+
+mod wave6 {
+    use super::*;
+    use dockspace::{EdgeDockSpec, FloatingSpec, SurfaceHitOwner};
+    use dockspace_chrome::a11y::{A11yIdentity, A11yRole, A11yTree};
+
+    fn popup_menu_labels_in_visual_order(window: &Window) -> Vec<String> {
+        let Some(menu) = test_support::find(window, &[], &"popup-menu".into()) else {
+            return Vec::new();
+        };
+        let mut items: Vec<_> = test_support::snapshots(window)
+            .into_iter()
+            .filter(|element| {
+                element.path().starts_with(menu.path())
+                    && element.role() == Some(gpui::Role::MenuItem)
+            })
+            .filter_map(|element| Some((element.bounds().top(), element.label()?.to_owned())))
+            .collect();
+        items.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+        items.into_iter().map(|(_, label)| label).collect()
+    }
+
+    #[gpui_kit::test]
+    fn tab_pinning_via_api_and_menus_hides_close_and_keeps_close_all_last(cx: &mut TestAppContext) {
+        let [a, b, c] = [101, 102, 103].map(|n| ItemId::try_new(n).unwrap());
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let layout = DockLayout::single(DockNode::central_tabs([a, b, c]));
+            let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            let pa = cx.new(|cx| DemoPanel::new("Alpha", "a", cx));
+            let pb = cx.new(|cx| DemoPanel::new("Beta", "b", cx));
+            let pc = cx.new(|cx| DemoPanel::new("Gamma", "c", cx));
+            ws.update(cx, |ws, cx| {
+                ws.register_panel(a, pa, cx);
+                ws.register_panel(b, pb, cx);
+                ws.register_panel(c, pc, cx);
+            });
+            ws
+        });
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        redraw(&mut ui);
+
+        let node = ui.update(|_, cx| {
+            workspace
+                .read(cx)
+                .dockspace()
+                .item_location(a)
+                .unwrap()
+                .node
+        });
+
+        // 1. Pin `c` via workspace API -> moves to leading edge, shows pin indicator, hides close button.
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(!ws.is_tab_pinned(node, c.into()));
+                ws.pin_tab(node, c.into(), cx).unwrap();
+                assert!(ws.is_tab_pinned(node, c.into()));
+                ws.select_tab(node, c.into(), window, cx).unwrap();
+            });
+        });
+        redraw(&mut ui);
+
+        let pinned_uid = node.get() << 16;
+        ui.update(|window, cx| {
+            let members = workspace.read(cx).dockspace().tabs_members(node).unwrap();
+            assert_eq!(members[0].key, TabKey::Item(c));
+            assert!(members[0].pinned);
+            assert!(
+                test_support::find(window, &[], &("dockspace-tab-pinned", pinned_uid).into())
+                    .is_some(),
+                "pinned tab must render a pin indicator"
+            );
+            assert!(
+                test_support::find(window, &[], &("dockspace-tab-close", pinned_uid).into())
+                    .is_none(),
+                "pinned tab must suppress its close button even when selected"
+            );
+        });
+
+        // 2. Pin `b` from its right-click tab context menu; verify `Close All Tabs` is the final item.
+        let b_pos = ui.update(|_, cx| {
+            workspace
+                .read(cx)
+                .measured_tab_bounds(MAIN_SURFACE, node, b.into())
+                .unwrap()
+                .center()
+        });
+        right_click(&mut ui, b_pos);
+        let pin_click = ui.update(|window, _| {
+            let labels = popup_menu_labels_in_visual_order(window);
+            assert!(labels.iter().any(|l| l == "Pin Tab"), "{labels:?}");
+            assert_eq!(labels.last().map(String::as_str), Some("Close All Tabs"));
+            popup_item(window, "Pin Tab").unwrap().center()
+        });
+        ui.simulate_click(pin_click, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.is_tab_pinned(node, b.into()));
+            let keys: Vec<_> = ws
+                .dockspace()
+                .tabs_members(node)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.key)
+                .collect();
+            assert_eq!(keys, vec![c.into(), b.into(), a.into()]);
+        });
+
+        // 3. Select pinned `b` and open the panel actions `⋯` menu -> offers `Unpin Tab`,
+        //    omits `Close Tab`, and keeps `Close All Tabs` last (since `a` is still unpinned).
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_tab(node, b.into(), window, cx).unwrap();
+            });
+        });
+        redraw(&mut ui);
+        let more = control_bounds(&mut ui, ("dockspace-more", node.get())).center();
+        ui.simulate_click(more, Modifiers::none());
+        redraw(&mut ui);
+        let unpin_click = ui.update(|window, _| {
+            let labels = popup_menu_labels_in_visual_order(window);
+            assert!(labels.iter().any(|l| l == "Unpin Tab"), "{labels:?}");
+            assert!(!labels.iter().any(|l| l == "Pin Tab"), "{labels:?}");
+            assert!(!labels.iter().any(|l| l == "Close Tab"), "{labels:?}");
+            assert_eq!(labels.last().map(String::as_str), Some("Close All Tabs"));
+            popup_item(window, "Unpin Tab").unwrap().center()
+        });
+        ui.simulate_click(unpin_click, Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            assert!(!workspace.read(cx).is_tab_pinned(node, b.into()));
+        });
+
+        // 4. Close All Tabs closes only unpinned tabs (`b`, `a`), preserving pinned `c`.
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_all_tabs(node, window, cx);
+                assert!(ws.dockspace().is_item_open(c));
+                assert!(!ws.dockspace().is_item_open(a));
+                assert!(!ws.dockspace().is_item_open(b));
+                ws.set_tab_pinned(node, c.into(), false, cx).unwrap();
+                assert!(!ws.is_tab_pinned(node, c.into()));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn region_focus_navigation_and_rtl_tab_focus_navigation(cx: &mut TestAppContext) {
+        let [a, b, c, drawer_item, fl1_item, fl2_item] =
+            [201, 202, 203, 204, 205, 206].map(|n| ItemId::try_new(n).unwrap());
+        let drawer_root = RootId::const_new::<31>();
+        let fl1_id = FloatingId::const_new::<41>();
+        let fl2_id = FloatingId::const_new::<42>();
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut surface = DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(MAIN_ROOT, DockNode::central_tabs([a, b, c])),
+            );
+            surface.edge_docks.push(EdgeDockSpec::new(
+                DockSide::Left,
+                DockRoot::new(drawer_root, DockNode::tabs([drawer_item])),
+                180.0,
+            ));
+            surface.floating.push(FloatingSpec::new(
+                fl1_id,
+                DockRoot::new(RootId::const_new::<43>(), DockNode::tabs([fl1_item])),
+                LogicalRect::new(260.0, 40.0, 220.0, 180.0).unwrap(),
+            ));
+            surface.floating.push(FloatingSpec::new(
+                fl2_id,
+                DockRoot::new(RootId::const_new::<44>(), DockNode::tabs([fl2_item])),
+                LogicalRect::new(520.0, 40.0, 220.0, 180.0).unwrap(),
+            ));
+            let layout = DockLayout::new([surface]).unwrap();
+            let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            for (item, title) in [
+                (a, "First"),
+                (b, "Second"),
+                (c, "Third"),
+                (drawer_item, "Drawer"),
+                (fl1_item, "Float One"),
+                (fl2_item, "Float Two"),
+            ] {
+                let panel = cx.new(|cx| DemoPanel::new(title, title, cx));
+                ws.update(cx, |ws, cx| ws.register_panel(item, panel, cx));
+            }
+            ws
+        });
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+        redraw(&mut ui);
+
+        let (main_node, drawer_node, fl1_node, fl2_node) = ui.update(|_, cx| {
+            let ds = workspace.read(cx).dockspace();
+            (
+                ds.item_location(a).unwrap().node,
+                ds.item_location(drawer_item).unwrap().node,
+                ds.item_location(fl1_item).unwrap().node,
+                ds.item_location(fl2_item).unwrap().node,
+            )
+        });
+
+        // 1. LTR visual tab navigation on Main.
+        let main_tab_a = ui.update(|_, cx| {
+            workspace
+                .read(cx)
+                .measured_tab_bounds(MAIN_SURFACE, main_node, a.into())
+                .unwrap()
+                .center()
+        });
+        ui.simulate_click(main_tab_a, Modifiers::none());
+        redraw(&mut ui);
+
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(a.into()));
+                assert!(ws.focus_tab_right(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(b.into()));
+                assert!(ws.focus_last_tab(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(c.into()));
+                assert!(!ws.focus_last_tab(MAIN_SURFACE, window, cx));
+                assert!(ws.focus_tab_left(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(b.into()));
+                assert!(ws.focus_first_tab(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(a.into()));
+                assert!(!ws.focus_first_tab(MAIN_SURFACE, window, cx));
+            });
+        });
+
+        // 2. RTL visual tab navigation flips physical Left/Right while First/Last stay logical.
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_direction(LayoutDirection::Rtl, cx));
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(a.into()));
+                assert!(ws.focus_tab_left(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(b.into()));
+                assert!(ws.focus_tab_left(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(c.into()));
+                assert!(ws.focus_tab_right(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(b.into()));
+                assert!(ws.focus_first_tab(MAIN_SURFACE, window, cx));
+                assert_eq!(ws.dockspace().selected_tab(main_node), Some(a.into()));
+            });
+        });
+
+        // Restore LTR for region navigation checks.
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_direction(LayoutDirection::Ltr, cx));
+        });
+        redraw(&mut ui);
+
+        // 3. Region cycling: Main -> EdgeDock -> Float 1 (raises non-frontmost) -> Float 2 -> back.
+        let first_step = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(ws.focused_node(MAIN_SURFACE, window, cx), Some(main_node));
+                assert!(ws.focus_next_region(MAIN_SURFACE, window, cx));
+                ws.focused_node(MAIN_SURFACE, window, cx)
+            })
+        });
+        assert_eq!(first_step, Some(drawer_node));
+        redraw(&mut ui);
+
+        let second_step = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.focus_next_region(MAIN_SURFACE, window, cx));
+                let focused = ws.focused_node(MAIN_SURFACE, window, cx);
+                let frontmost = ws
+                    .dockspace()
+                    .contained_floatings(MAIN_SURFACE)
+                    .last()
+                    .copied();
+                (focused, frontmost)
+            })
+        });
+        assert_eq!(second_step, (Some(fl1_node), Some(fl1_id)));
+        redraw(&mut ui);
+
+        // After raising `fl1`, region order is `[Main, EdgeDock, fl2, fl1]`.
+        // `F6` wraps from `fl1` back to `Main`; `Shift+F6` returns to `fl1`;
+        // `focus_prev_region` moves to `fl2` (raising it) and then back to `EdgeDock`.
+        ui.simulate_keystrokes("f6");
+        redraw(&mut ui);
+        let after_f6 =
+            ui.update(|window, cx| workspace.read(cx).focused_node(MAIN_SURFACE, window, cx));
+        assert_eq!(after_f6, Some(main_node));
+
+        ui.simulate_keystrokes("shift-f6");
+        redraw(&mut ui);
+        let after_shift_f6 =
+            ui.update(|window, cx| workspace.read(cx).focused_node(MAIN_SURFACE, window, cx));
+        assert_eq!(after_shift_f6, Some(fl1_node));
+
+        let to_fl2 = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
+                let focused = ws.focused_node(MAIN_SURFACE, window, cx);
+                let frontmost = ws
+                    .dockspace()
+                    .contained_floatings(MAIN_SURFACE)
+                    .last()
+                    .copied();
+                (focused, frontmost)
+            })
+        });
+        assert_eq!(to_fl2, (Some(fl2_node), Some(fl2_id)));
+        redraw(&mut ui);
+
+        // Now region order is `[Main, EdgeDock, fl1, fl2]`; stepping backward twice reaches `EdgeDock`.
+        let back_to_fl1 = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
+                ws.focused_node(MAIN_SURFACE, window, cx)
+            })
+        });
+        assert_eq!(back_to_fl1, Some(fl1_node));
+        redraw(&mut ui);
+
+        let back_to_drawer = ui.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
+                assert!(ws.focus_prev_region(MAIN_SURFACE, window, cx));
+                ws.focused_node(MAIN_SURFACE, window, cx)
+            })
+        });
+        assert_eq!(back_to_drawer, Some(drawer_node));
+    }
+
+    #[gpui_kit::test]
+    fn a11y_tree_into_projects_presented_surface_and_reuses_capacity(cx: &mut TestAppContext) {
+        let [a, b, c, d] = [301, 302, 303, 304].map(|n| ItemId::try_new(n).unwrap());
+        let drawer_root = RootId::const_new::<51>();
+        let fl_id = FloatingId::const_new::<52>();
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut surface = DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(
+                    MAIN_ROOT,
+                    DockNode::central_tabs([a, b]).with_pinned_count(1),
+                ),
+            );
+            surface.edge_docks.push(EdgeDockSpec::new(
+                DockSide::Left,
+                DockRoot::new(drawer_root, DockNode::tabs([c])),
+                180.0,
+            ));
+            surface.floating.push(FloatingSpec::new(
+                fl_id,
+                DockRoot::new(RootId::const_new::<53>(), DockNode::tabs([d])),
+                LogicalRect::new(360.0, 80.0, 260.0, 180.0).unwrap(),
+            ));
+            DockWorkspace::new(
+                DockLayout::new([surface]).unwrap(),
+                DockPolicy::default(),
+                cx,
+            )
+            .unwrap()
+        });
+
+        let mut tree = A11yTree::new();
+        // Before first prepaint, no presented layout exists yet.
+        assert!(!cx.update(|cx| workspace.read(cx).a11y_tree_into(MAIN_SURFACE, &mut tree)));
+        assert!(tree.is_empty());
+
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+        redraw(&mut ui);
+
+        let main_node = ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+            ws.dockspace().item_location(a).unwrap().node
+        });
+
+        assert_eq!(tree.root, Some(0));
+        assert_eq!(tree.get(0).unwrap().id, A11yIdentity::Surface(MAIN_SURFACE));
+        assert_eq!(tree.get(0).unwrap().role, A11yRole::Surface);
+        assert!(
+            tree.find(A11yIdentity::Region(SurfaceHitOwner::Main))
+                .is_some()
+        );
+        assert!(
+            tree.find(A11yIdentity::Region(SurfaceHitOwner::DockedEdge(
+                drawer_root
+            )))
+            .is_some()
+        );
+        assert!(
+            tree.find(A11yIdentity::Region(SurfaceHitOwner::Floating(fl_id)))
+                .is_some()
+        );
+        assert!(tree.find(A11yIdentity::FloatingTitleBar(fl_id)).is_some());
+        assert!(tree.find(A11yIdentity::TabList(main_node)).is_some());
+        assert!(tree.find(A11yIdentity::Pane(a)).is_some());
+
+        let tab_a = tree
+            .get(tree.find(A11yIdentity::Tab(main_node, a.into())).unwrap())
+            .unwrap();
+        assert!(tab_a.state.pinned);
+        assert!(tab_a.state.selected);
+        assert_eq!(tab_a.position, Some((1, 2)));
+
+        let tab_b = tree
+            .get(tree.find(A11yIdentity::Tab(main_node, b.into())).unwrap())
+            .unwrap();
+        assert!(!tab_b.state.pinned);
+        assert!(!tab_b.state.selected);
+        assert_eq!(tab_b.position, Some((2, 2)));
+
+        // Steady-state re-projection reuses arena capacity cleanly.
+        let capacity = tree.nodes.capacity();
+        assert!(ui.update(|_, cx| workspace.read(cx).a11y_tree_into(MAIN_SURFACE, &mut tree)));
+        assert_eq!(tree.nodes.capacity(), capacity);
+
+        // Unknown surface clears output and returns false.
+        assert!(!ui.update(|_, cx| {
+            workspace
+                .read(cx)
+                .a11y_tree_into(SurfaceId::const_new::<999>(), &mut tree)
+        }));
+        assert!(tree.is_empty());
+    }
+}

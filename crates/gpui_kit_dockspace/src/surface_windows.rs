@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use dockspace::{
-    DockEffect, DragSource, ItemId, PaneSizing, PhysicalRect, SurfaceId, SurfaceKind,
-    ViewportPlacement,
+    DockEffect, DragSource, ItemId, PaneSizing, SurfaceId, SurfaceKind, ViewportPlacement,
 };
 use gpui::{
     AnyView, AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, EntityId,
@@ -22,8 +21,8 @@ use gpui::{
 
 use super::DockWorkspace;
 use crate::multiview_bridge::{
-    SurfaceWindowRecord, apply_window_placement, pop_out_window_options,
-    provisional_window_options, viewport_placement,
+    SurfaceWindowRecord, apply_window_placement, desktop_viewport_placement,
+    pop_out_window_options, provisional_window_options, viewport_placement,
 };
 use crate::panel::DockPanelHandle;
 use crate::view::{DockSurfaceView, ProvisionalDragView};
@@ -32,7 +31,10 @@ use dockspace_host::session::{
     ExistingWindowSlot, ReconcilePlan, SessionStamp, ShutdownMode, SurfaceInstance as HostInstance,
     WindowSlotState, retain_focus_effects,
 };
-use dockspace_host::windows::{CustomPreviewPolicy, PlacementSync, PlacementWrite, PreviewMount};
+use dockspace_host::windows::{
+    CustomPreviewPolicy, PlacementSync, PlacementWrite, PreviewMount, ProvisionalCoordinator,
+    ProvisionalTarget, ProvisionalTransition,
+};
 
 /// A GPUI mount carries the session stamp allocated before asynchronous open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,77 +61,24 @@ struct PendingSurfaceOpen {
     task: Option<Task<()>>,
 }
 
-/// Window options apply the revision captured at submission. Later requests update this same
-/// entry even when the first frame has already registered the window.
-#[derive(Default)]
-struct DesiredPlacement {
-    sync: PlacementSync,
-    // The diagnostic API reports host writes, independent of subsequent OS observations.
-    #[cfg(feature = "test-support")]
-    last_write: Option<ViewportPlacement>,
-    // A restored surface can have no durable bounds but still require a state change.
-    presentation_only: Option<bool>,
-    cleared_bounds: Option<ViewportPlacement>,
-}
-
-impl DesiredPlacement {
-    fn request(&mut self, placement: ViewportPlacement, minimized: bool) {
-        self.cleared_bounds = None;
-        self.presentation_only = None;
-        self.sync.request(placement, minimized);
-    }
-    fn request_minimized(&mut self, minimized: bool) {
-        if let Some(write) = self.sync.desired() {
-            self.request(write.placement, minimized);
-        } else {
-            self.presentation_only = Some(minimized);
-        }
-    }
-    fn minimized(&self) -> bool {
-        self.presentation_only
-            .unwrap_or_else(|| self.sync.desired().is_some_and(|w| w.minimized))
-    }
-    fn needs_apply(&self) -> bool {
-        self.sync.pending().is_some() || self.presentation_only.is_some()
-    }
-    fn acknowledge(&mut self, write: Option<PlacementWrite>, minimized: bool) {
-        #[cfg(feature = "test-support")]
-        if self.sync.desired() == write {
-            self.last_write = write.map(|w| w.placement);
-        }
-        if let Some(write) = write {
-            self.sync.acknowledge(write, true);
-        } else if self.presentation_only == Some(minimized) {
-            self.presentation_only = None;
-        }
-    }
-    fn update_bounds(&self) -> bool {
-        self.sync.pending().is_some_and(|w| {
-            self.sync.applied().is_none_or(|a| {
-                a.placement.bounds != w.placement.bounds
-                    || a.placement.coordinate_space != w.placement.coordinate_space
-                    || a.placement.scale_factor.to_bits() != w.placement.scale_factor.to_bits()
-            })
-        })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct GhostPlacement {
-    bounds: PhysicalRect,
-    visible: bool,
-    passthrough: bool,
-}
-
 #[derive(Clone)]
 struct GhostWindow {
-    desired: GhostPlacement,
-    applied: Option<GhostPlacement>,
+    coordinator: ProvisionalCoordinator,
     #[cfg(feature = "native-multiview")]
     native: dockspace_os::ProvisionalWindowState,
     source: Option<DragSource>,
     panel: Option<(ItemId, DockPanelHandle)>,
     origin: Option<SurfaceInstance>,
+}
+
+impl GhostWindow {
+    fn is_visible_with_passthrough(&self) -> bool {
+        self.coordinator.is_effectively_visible()
+            && self
+                .coordinator
+                .applied()
+                .is_some_and(|target| target.passthrough)
+    }
 }
 
 pub(super) struct SurfaceWindowState {
@@ -138,13 +87,66 @@ pub(super) struct SurfaceWindowState {
     pub(super) record: Option<SurfaceWindowRecord>,
     pending: Option<PendingSurfaceOpen>,
     closing: bool,
-    placement: DesiredPlacement,
+    placement: PlacementSync,
+    // A restored or newly opened surface without durable bounds can still need a presentation change.
+    presentation_override: Option<bool>,
+    // Diagnostic API reports programmatic writes independently of subsequent OS observations.
+    #[cfg(feature = "test-support")]
+    last_applied_placement: Option<ViewportPlacement>,
     title: Option<String>,
     title_changed: bool,
     default_title: SharedString,
     activate: bool,
     focus_item: Option<ItemId>,
     ghost: Option<GhostWindow>,
+}
+
+impl SurfaceWindowState {
+    fn request_placement(&mut self, placement: ViewportPlacement, minimized: bool) {
+        self.presentation_override = None;
+        self.placement.request(placement, minimized);
+    }
+
+    fn request_minimized(&mut self, minimized: bool) {
+        if self
+            .placement
+            .desired()
+            .or(self.placement.applied())
+            .is_some()
+        {
+            self.presentation_override = None;
+            self.placement.request_minimized(minimized);
+        } else {
+            self.presentation_override = Some(minimized);
+        }
+    }
+
+    fn desired_minimized(&self) -> bool {
+        self.presentation_override
+            .unwrap_or_else(|| self.placement.desired().is_some_and(|w| w.minimized))
+    }
+
+    fn has_pending_placement(&self) -> bool {
+        self.placement.pending().is_some() || self.presentation_override.is_some()
+    }
+
+    fn acknowledge_placement(
+        &mut self,
+        write: Option<PlacementWrite>,
+        minimized: bool,
+        unplaced_baseline: Option<ViewportPlacement>,
+    ) {
+        #[cfg(feature = "test-support")]
+        if self.placement.desired() == write {
+            self.last_applied_placement = write.map(|w| w.placement);
+        }
+        if let Some(write) = write {
+            self.placement.acknowledge(write, true);
+        } else if self.presentation_override == Some(minimized) {
+            self.presentation_override = None;
+            self.placement.clear_for_unplaced_surface(unplaced_baseline);
+        }
+    }
 }
 
 pub(super) struct LivePreviewMount {
@@ -264,7 +266,7 @@ impl DockWorkspace {
         else {
             return false;
         };
-        state.placement.request_minimized(minimized);
+        state.request_minimized(minimized);
         let instance = state.instance;
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
@@ -295,7 +297,10 @@ impl DockWorkspace {
                 record: None,
                 pending: None,
                 closing: false,
-                placement: DesiredPlacement::default(),
+                placement: PlacementSync::default(),
+                presentation_override: None,
+                #[cfg(feature = "test-support")]
+                last_applied_placement: None,
                 title: None,
                 title_changed: false,
                 default_title: SharedString::default(),
@@ -379,9 +384,14 @@ impl DockWorkspace {
             state.focus_item = None;
             if state.kind == SurfaceKind::PopOut {
                 state.title_changed = true;
-                state.placement = DesiredPlacement::default();
+                state.placement.clear_for_unplaced_surface(None);
+                state.presentation_override = None;
+                #[cfg(feature = "test-support")]
+                {
+                    state.last_applied_placement = None;
+                }
                 // Apply normal presentation even when the restored placement is absent.
-                state.placement.request_minimized(false);
+                state.request_minimized(false);
             }
             self.surface_windows.insert(surface, state);
         }
@@ -516,7 +526,7 @@ impl DockWorkspace {
         let state = &self.surface_windows[&instance.surface()];
         if state.kind != SurfaceKind::PopOut
             || state.pending.is_some()
-            || state.placement.needs_apply()
+            || state.has_pending_placement()
         {
             return;
         }
@@ -524,17 +534,15 @@ impl DockWorkspace {
             .dockspace
             .surface_viewport_placement(instance.surface());
         let observed = viewport_placement(window, previous);
-        if previous.is_none() && state.placement.cleared_bounds == observed.placement {
-            return;
-        }
-        let desired = &mut self
+        let state = self
             .surface_windows
             .get_mut(&instance.surface())
-            .expect("live window state")
-            .placement;
-        let minimized = observed.minimized.unwrap_or_else(|| desired.minimized());
+            .expect("live window state");
+        let minimized = observed
+            .minimized
+            .unwrap_or_else(|| state.desired_minimized());
         if let Some(placement) = observed.placement.or(previous)
-            && let Some(placement) = desired.sync.observe(placement, minimized)
+            && let Some(placement) = state.placement.observe(placement, minimized)
             && previous != Some(placement)
             && self
                 .dockspace
@@ -560,16 +568,16 @@ impl DockWorkspace {
         else {
             return;
         };
-        let desired = &mut state.placement;
-        if desired
-            .sync
+        if state
+            .placement
             .desired()
             .is_some_and(|w| w.placement == placement)
         {
             return;
         }
-        if state.pending.is_some() || desired.needs_apply() {
-            desired.request(placement, desired.minimized());
+        let minimized = state.desired_minimized();
+        if state.pending.is_some() || state.has_pending_placement() {
+            state.request_placement(placement, minimized);
             let instance = state.instance;
             let workspace = cx.weak_entity();
             cx.defer(move |cx| {
@@ -578,7 +586,7 @@ impl DockWorkspace {
                 }
             });
         } else {
-            desired.sync.observe(placement, desired.minimized());
+            state.placement.seed_applied(placement, minimized);
         }
     }
 
@@ -739,12 +747,4 @@ impl DockWorkspace {
         });
         Some(instance)
     }
-}
-
-fn desktop_viewport_placement(bounds: PhysicalRect) -> ViewportPlacement {
-    let mut placement = ViewportPlacement::physical(bounds);
-    if cfg!(target_os = "macos") {
-        placement.coordinate_space = dockspace::ViewportCoordinateSpace::Logical;
-    }
-    placement
 }

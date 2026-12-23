@@ -1,6 +1,9 @@
 //! Palette derivation and typed overrides for the dock-owned parts of the chrome.
 
-use dockspace_chrome::{composite_srgb_over, concentric_inner_radius, prefer_dark_ink_on_srgb};
+use dockspace_chrome::color::{Srgba8, is_dark_hsla, prefer_dark_ink_over};
+use dockspace_chrome::concentric_inner_radius;
+use dockspace_chrome::theme::{sanitize_bounded_f32, sanitize_non_negative_or_default_f32};
+pub use dockspace_chrome::{TabIndicatorPlacement, TabIndicatorScope};
 use dockspace_host::drag::DragHintKind;
 use gpui::{App, Hsla, Pixels, SharedString, px};
 use gpui_kit::component::{Theme, button::ButtonCustomVariant, tab::TabVariant};
@@ -186,7 +189,7 @@ impl DockPalette {
     }
     /// Whether pane surfaces have low lightness.
     pub fn is_dark(self) -> bool {
-        self.surface.l < 0.5
+        is_dark_hsla(self.surface.l)
     }
 }
 
@@ -198,11 +201,9 @@ fn srgb_u8(channel: f32) -> u8 {
 pub(super) fn contrast_foreground_for(bg: Hsla, backdrop: Hsla) -> Hsla {
     let fg = bg.to_rgb();
     let back = backdrop.to_rgb();
-    let [r, g, b] = composite_srgb_over(
-        [srgb_u8(fg.r), srgb_u8(fg.g), srgb_u8(fg.b), srgb_u8(fg.a)],
-        [srgb_u8(back.r), srgb_u8(back.g), srgb_u8(back.b)],
-    );
-    if prefer_dark_ink_on_srgb(r, g, b) {
+    let fg = Srgba8::rgba(srgb_u8(fg.r), srgb_u8(fg.g), srgb_u8(fg.b), srgb_u8(fg.a));
+    let back = [srgb_u8(back.r), srgb_u8(back.g), srgb_u8(back.b)];
+    if prefer_dark_ink_over(fg, back) {
         gpui::hsla(0.0, 0.0, 0.08, 1.0)
     } else {
         gpui::white()
@@ -455,7 +456,7 @@ impl DockTheme {
     }
     /// Whether pane surfaces have low lightness.
     pub fn is_dark(&self) -> bool {
-        self.surfaces.pane.l < 0.5
+        is_dark_hsla(self.surfaces.pane.l)
     }
 }
 
@@ -482,30 +483,6 @@ impl std::fmt::Debug for DockThemeSource {
             Self::Fixed(theme) => formatter.debug_tuple("Fixed").field(theme).finish(),
         }
     }
-}
-
-/// Placement of the focus indicator. A native Underline tab owns the bottom stroke.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabIndicatorPlacement {
-    /// Hide the adapter indicator.
-    None,
-    /// Top edge of the header.
-    #[default]
-    Top,
-    /// Bottom edge unless the native variant already underlines the selection.
-    Bottom,
-}
-
-/// Horizontal extent of the focus indicator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TabIndicatorScope {
-    /// Follow the selected native scroll child, clipped to the strip.
-    ActiveTab,
-    /// Span the entire header.
-    #[default]
-    TabBar,
 }
 
 /// An explicit tab width change. Omit the field to keep the existing cap.
@@ -685,6 +662,10 @@ settings!(
         pop_out_to_os_window: SharedString = "Pop Out to OS Window".into(),
         /// Menu action to close the active tab (`Close Tab`).
         close_tab: SharedString = "Close Tab".into(),
+        /// Menu action to pin a tab to the leading edge of its container (`Pin Tab`).
+        pin_tab: SharedString = "Pin Tab".into(),
+        /// Menu action to unpin a pinned tab (`Unpin Tab`).
+        unpin_tab: SharedString = "Unpin Tab".into(),
         /// Menu action to close visible closable tabs in the container (`Close All Tabs`).
         close_all_tabs: SharedString = "Close All Tabs".into(),
         /// Menu action to move a tab into a new container on the right (`Split Right`).
@@ -811,69 +792,70 @@ impl std::ops::Deref for ResolvedMetrics {
 
 impl ResolvedMetrics {
     pub(crate) fn new(mut style: DockStyle, host: &Theme) -> Self {
-        fn finite(value: f32, fallback: f32, max: f32) -> f32 {
-            if value.is_finite() {
-                value.clamp(0.0, max)
-            } else {
-                fallback
-            }
-        }
-        fn non_negative_or_default(value: f32, fallback: f32, max: f32) -> f32 {
-            if value.is_finite() && value >= 0.0 {
-                value.min(max)
-            } else {
-                fallback
-            }
-        }
         let metrics = &mut style.metrics;
         let defaults = DockChromeMetrics::default();
-        metrics.tab_bar_height =
-            non_negative_or_default(metrics.tab_bar_height, defaults.tab_bar_height, 96.0);
-        metrics.floating_title_height = non_negative_or_default(
+        metrics.tab_bar_height = sanitize_non_negative_or_default_f32(
+            metrics.tab_bar_height,
+            defaults.tab_bar_height,
+            96.0,
+        );
+        metrics.floating_title_height = sanitize_non_negative_or_default_f32(
             metrics.floating_title_height,
             defaults.floating_title_height,
             96.0,
         );
         metrics.tab_max_width = metrics
             .tab_max_width
-            .map(|width| finite(width, 220.0, 8192.0));
-        metrics.tab_indicator_thickness = finite(
+            .map(|width| sanitize_bounded_f32(width, 220.0, 0.0, 8192.0));
+        metrics.tab_indicator_thickness = sanitize_bounded_f32(
             metrics.tab_indicator_thickness,
             defaults.tab_indicator_thickness,
+            0.0,
             32.0,
         );
-        metrics.tab_indicator_inset_x = finite(metrics.tab_indicator_inset_x, 0.0, 4096.0);
-        metrics.focus_border_width = finite(
+        metrics.tab_indicator_inset_x =
+            sanitize_bounded_f32(metrics.tab_indicator_inset_x, 0.0, 0.0, 4096.0);
+        metrics.focus_border_width = sanitize_bounded_f32(
             metrics.focus_border_width,
             defaults.focus_border_width,
+            0.0,
             32.0,
         );
-        metrics.splitter_pill_thickness = finite(
+        metrics.splitter_pill_thickness = sanitize_bounded_f32(
             metrics.splitter_pill_thickness,
             defaults.splitter_pill_thickness,
+            0.0,
             64.0,
         );
-        metrics.splitter_pill_hover_length = finite(
+        metrics.splitter_pill_hover_length = sanitize_bounded_f32(
             metrics.splitter_pill_hover_length,
             defaults.splitter_pill_hover_length,
+            0.0,
             512.0,
         );
-        metrics.splitter_pill_active_length = finite(
+        metrics.splitter_pill_active_length = sanitize_bounded_f32(
             metrics.splitter_pill_active_length,
             defaults.splitter_pill_active_length,
+            0.0,
             512.0,
         );
-        let inherited = finite(host.radius_lg.into(), 0.0, 4096.0);
+        let inherited = sanitize_bounded_f32(host.radius_lg.into(), 0.0, 0.0, 4096.0);
         for radius in [
             &mut metrics.card_radius,
             &mut metrics.island_radius,
             &mut metrics.floating_radius,
         ] {
-            *radius = Some(finite(radius.unwrap_or(inherited), inherited, 4096.0));
+            *radius = Some(sanitize_bounded_f32(
+                radius.unwrap_or(inherited),
+                inherited,
+                0.0,
+                4096.0,
+            ));
         }
-        style.theme.tabs.dragging_opacity = finite(style.theme.tabs.dragging_opacity, 0.45, 1.0);
+        style.theme.tabs.dragging_opacity =
+            sanitize_bounded_f32(style.theme.tabs.dragging_opacity, 0.45, 0.0, 1.0);
         Self {
-            radius: px(finite(host.radius.into(), 0.0, 4096.0)),
+            radius: px(sanitize_bounded_f32(host.radius.into(), 0.0, 0.0, 4096.0)),
             shadows: metrics.shadows_enabled.unwrap_or(host.shadow),
             drag_hint: Cell::new(ResolvedDragHint::Unresolved),
             style,
@@ -1200,5 +1182,41 @@ mod tests {
             contrast_foreground_for(color(0x18_5c_c4), color(0xff_ff_ff)),
             gpui::white()
         );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn pin_labels_default_for_legacy_configs_and_indicator_enums_keep_wire_compat() {
+        let legacy: DockSkinLabels = serde_json::from_str(r#"{"close_tab":"Dismiss"}"#).unwrap();
+        assert_eq!(legacy.close_tab.as_ref(), "Dismiss");
+        assert_eq!(legacy.pin_tab.as_ref(), "Pin Tab");
+        assert_eq!(legacy.unpin_tab.as_ref(), "Unpin Tab");
+
+        let patch: DockSkinLabelsPatch =
+            serde_json::from_str(r#"{"pin_tab":"Keep Open","unpin_tab":"Allow Close"}"#).unwrap();
+        assert!(!patch.is_empty());
+        let mut labels = DockSkinLabels::default();
+        labels.apply_patch(&patch);
+        assert_eq!(labels.pin_tab.as_ref(), "Keep Open");
+        assert_eq!(labels.unpin_tab.as_ref(), "Allow Close");
+
+        for placement in [
+            TabIndicatorPlacement::None,
+            TabIndicatorPlacement::Top,
+            TabIndicatorPlacement::Bottom,
+        ] {
+            let json = serde_json::to_string(&placement).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TabIndicatorPlacement>(&json).unwrap(),
+                placement
+            );
+        }
+        for scope in [TabIndicatorScope::ActiveTab, TabIndicatorScope::TabBar] {
+            let json = serde_json::to_string(&scope).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TabIndicatorScope>(&json).unwrap(),
+                scope
+            );
+        }
     }
 }
