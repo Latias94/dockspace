@@ -590,11 +590,7 @@ impl Element for DockspaceElement {
                 }
             }
 
-            if layout.zoomed.is_some()
-                && layout
-                    .main
-                    .as_ref()
-                    .is_none_or(|tree| tree.tabs.iter().all(|t| t.header_bounds.is_none()))
+            if layout.needs_surface_unzoom_fallback()
                 && let Some(instance) = instance
             {
                 let main_bounds = logical_to_bounds(layout.main_bounds, origin);

@@ -71,21 +71,17 @@ impl DockWorkspace {
         Some(self.detached_panel(item)?.title.clone())
     }
 
-    fn visible_items_in_tab(&self, key: TabKey) -> impl Iterator<Item = ItemId> + '_ {
-        self.dockspace
-            .close_scope_items(key.close_scope())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|&item| self.dockspace.is_item_open(item))
-    }
-
     pub(crate) fn can_zoom_target_in_chrome(
         &self,
         surface: SurfaceId,
         target: ZoomTarget,
         cx: &App,
     ) -> bool {
-        self.dockspace.can_zoom(surface, target).is_ok() && self.zoom_panels_allow(target, cx)
+        self.dockspace
+            .can_zoom_with(surface, target, None, |item| {
+                self.panel_allows_zoom(item, cx)
+            })
+            .is_ok()
     }
 
     /// Returns whether the live container and its selected panel allow zooming.
@@ -114,11 +110,10 @@ impl DockWorkspace {
         cx: &App,
     ) -> bool {
         self.dockspace
-            .can_zoom(surface, ZoomTarget::Node(node))
+            .can_zoom_with(surface, ZoomTarget::Node(node), Some(key), |item| {
+                self.panel_allows_zoom(item, cx)
+            })
             .is_ok()
-            && self
-                .visible_items_in_tab(key)
-                .all(|item| self.panel_allows_zoom(item, cx))
     }
 
     fn panel_allows_zoom(&self, item: ItemId, cx: &App) -> bool {
@@ -130,29 +125,6 @@ impl DockWorkspace {
             },
             |detached| detached.zoomable,
         )
-    }
-
-    fn zoom_panels_allow(&self, target: ZoomTarget, cx: &App) -> bool {
-        let items = match target {
-            ZoomTarget::Item(item) => return self.panel_allows_zoom(item, cx),
-            ZoomTarget::Root(root) => self.dockspace.items_in_root(root),
-            ZoomTarget::Node(node) => {
-                if let Some(members) = self.dockspace.tabs_members(node) {
-                    return members
-                        .into_iter()
-                        .find(|member| member.visible && member.selected)
-                        .is_none_or(|member| {
-                            self.visible_items_in_tab(member.key)
-                                .all(|item| self.panel_allows_zoom(item, cx))
-                        });
-                }
-                self.dockspace.items_in_node(node)
-            }
-        };
-        items
-            .into_iter()
-            .filter(|&item| self.dockspace.is_item_open(item))
-            .all(|item| self.panel_allows_zoom(item, cx))
     }
 
     /// Selects `key` inside `tabs_node`, updating the focused container and scrolling the tab into view.
@@ -304,10 +276,31 @@ impl DockWorkspace {
         target: ZoomTarget,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
-        if !self.zoom_panels_allow(target, cx) {
-            return Err(DockError::PolicyRejected("panel cannot be zoomed"));
-        }
+        self.dockspace
+            .can_zoom_with(surface, target, None, |item| {
+                self.panel_allows_zoom(item, cx)
+            })?;
         self.dockspace.zoom(surface, target)?;
+        self.sync_and_notify(cx);
+        Ok(())
+    }
+
+    /// Selects `key` inside `tabs` (if not already selected) and temporarily zooms `tabs`
+    /// across `surface`.
+    pub fn zoom_tab(
+        &mut self,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(), DockError> {
+        self.dockspace
+            .can_zoom_with(surface, ZoomTarget::Node(tabs), Some(key), |item| {
+                self.panel_allows_zoom(item, cx)
+            })?;
+        self.dockspace.zoom_tab(surface, tabs, key)?;
+        self.note_tabs_focused(tabs, key);
+        self.reveal_tab_in_scroll(tabs, key);
         self.sync_and_notify(cx);
         Ok(())
     }

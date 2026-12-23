@@ -27,29 +27,11 @@ const SPLIT_DOWN_SVG: &[u8] = GUIDE_SPLIT_BOTTOM_SVG;
 pub(in crate::skin) struct WorkspaceMenuPolicy<'a> {
     ws: &'a DockWorkspace,
     cx: &'a App,
-    tab_key: Option<(NodeId, TabKey)>,
 }
 
 impl<'a> WorkspaceMenuPolicy<'a> {
     pub(in crate::skin) const fn new(ws: &'a DockWorkspace, cx: &'a App) -> Self {
-        Self {
-            ws,
-            cx,
-            tab_key: None,
-        }
-    }
-
-    pub(in crate::skin) const fn for_tab(
-        ws: &'a DockWorkspace,
-        cx: &'a App,
-        tabs: NodeId,
-        key: TabKey,
-    ) -> Self {
-        Self {
-            ws,
-            cx,
-            tab_key: Some((tabs, key)),
-        }
+        Self { ws, cx }
     }
 }
 
@@ -59,12 +41,17 @@ impl MenuHostPolicy for WorkspaceMenuPolicy<'_> {
     }
 
     fn can_zoom(&self, _core: &Dockspace, surface: SurfaceId, target: ZoomTarget) -> bool {
-        if let (ZoomTarget::Node(node), Some((tabs, key))) = (target, self.tab_key)
-            && node == tabs
-        {
-            return self.ws.can_zoom_tab_key(surface, node, key, self.cx);
-        }
         self.ws.can_zoom_target_in_chrome(surface, target, self.cx)
+    }
+
+    fn can_zoom_tab(
+        &self,
+        _core: &Dockspace,
+        surface: SurfaceId,
+        tabs: NodeId,
+        key: TabKey,
+    ) -> bool {
+        self.ws.can_zoom_tab_key(surface, tabs, key, self.cx)
     }
 
     fn can_dock_pop_out_back(&self, core: &Dockspace, surface: SurfaceId) -> bool {
@@ -185,7 +172,7 @@ impl TabActions {
         cx: &mut App,
     ) -> PopupMenu {
         let binding = self.binding;
-        let (surface, node) = (binding.instance.surface(), binding.node);
+        let surface = binding.instance.surface();
         let mut menu = menu.scrollable(true);
         let sections = {
             let ws = self.workspace.read(cx);
@@ -195,7 +182,7 @@ impl TabActions {
             let Some(layout) = ws.last_layout(surface) else {
                 return menu;
             };
-            let policy = WorkspaceMenuPolicy::for_tab(ws, cx, node, key);
+            let policy = WorkspaceMenuPolicy::new(ws, cx);
             let options = MenuOptions {
                 disabled_policy: DisabledPolicy::OmitDisabled,
                 drawer_style: DrawerMenuStyle::ModeFirst,
@@ -342,21 +329,33 @@ impl TabActions {
                         }),
                 )
             }
-            MenuItemRole::Zoom => menu.item(
-                PopupMenuItem::new(labels.maximize_panel.clone())
-                    .icon(IconName::Maximize)
-                    .disabled(disabled)
-                    .on_click(move |_, window, cx| {
-                        workspace.update(cx, |ws, cx| {
-                            if binding.matches(ws, key, window)
-                                && ws.can_zoom_tab_key(surface, node, key, cx)
-                                && ws.select_tab(node, key, window, cx).is_ok()
-                            {
-                                let _ = ws.zoom(surface, ZoomTarget::Node(node), cx);
-                            }
-                        });
-                    }),
-            ),
+            MenuItemRole::Zoom => match item.action {
+                DockAction::ZoomTab(target_surface, tabs, tab_key) => menu.item(
+                    PopupMenuItem::new(labels.maximize_panel.clone())
+                        .icon(IconName::Maximize)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                if binding.matches(ws, tab_key, window) {
+                                    let _ = ws.zoom_tab(target_surface, tabs, tab_key, cx);
+                                }
+                            });
+                        }),
+                ),
+                DockAction::Zoom(target_surface, target) => menu.item(
+                    PopupMenuItem::new(labels.maximize_panel.clone())
+                        .icon(IconName::Maximize)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                if binding.matches(ws, key, window) {
+                                    let _ = ws.zoom(target_surface, target, cx);
+                                }
+                            });
+                        }),
+                ),
+                _ => menu,
+            },
             MenuItemRole::Unzoom => menu.item(
                 PopupMenuItem::new(labels.restore_layout.clone())
                     .icon(IconName::Minimize)
