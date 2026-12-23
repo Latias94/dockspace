@@ -110,17 +110,15 @@ mod color {
     enum Color {
         Channels([f32; 4]),
         Hex(String),
-        Css(Hsla),
     }
 
     impl Color {
         fn resolve<E: serde::de::Error>(self) -> Result<Hsla, E> {
             match self {
                 Self::Channels([h, s, l, a]) => Ok(Hsla { h, s, l, a }),
-                Self::Hex(raw) => parse_css_hex(&raw)
+                Self::Hex(raw) => parse_css_hex(raw.trim())
                     .map(super::srgba_to_hsla)
                     .map_err(E::custom),
-                Self::Css(value) => Ok(value),
             }
         }
     }
@@ -782,5 +780,26 @@ impl DockStyle {
     pub fn with_patch(mut self, patch: &DockStylePatch) -> Self {
         self.apply_patch(patch);
         self
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_color_deserialization_trims_surrounding_whitespace() {
+        let patch: DockStylePatch = serde_json::from_str(
+            r#"{"theme":{"surfaces":{"pane":" #f5f5f5ff "},"tabs":{"hover_bg":"\t#0f8\n"}}}"#,
+        )
+        .expect("whitespace-padded CSS hex should deserialize cleanly");
+        assert_eq!(
+            patch.theme.surfaces.pane,
+            Some(Hsla::from(rgba(0xf5f5_f5ff)))
+        );
+        assert_eq!(
+            patch.theme.tabs.hover_bg,
+            Some(Hsla::from(rgba(0x00ff_88ff)))
+        );
     }
 }

@@ -88,13 +88,22 @@ impl DockWorkspace {
     /// Projects the latest presented docking frame for `surface` into `out`, reusing its
     /// arena capacity across frames.
     ///
-    /// Returns `false` and clears `out` if `surface` has no solved layout yet.
+    /// Returns `false` and clears `out` if `surface` has no current live solved layout.
     pub fn a11y_tree_into(
         &self,
         surface: SurfaceId,
         out: &mut dockspace_host::a11y::A11yTree,
     ) -> bool {
-        let Some(slot) = self.windows.slots.get(&surface) else {
+        if !self.session.is_current(&self.core) {
+            out.clear();
+            return false;
+        }
+        let Some(slot) = self
+            .windows
+            .slots
+            .get(&surface)
+            .filter(|slot| !slot.closing())
+        else {
             out.clear();
             return false;
         };
@@ -176,9 +185,31 @@ impl DockWorkspace {
             .and_then(|item| layout.pane(item))
             .map(|pane| pane.tabs_node.unwrap_or(pane.node))
             .or_else(|| self.focused_node(surface));
-        let nav = FocusNavigator {
+        let mut synced_layout;
+        let resolved_layout: &SurfaceLayout = if matches!(
+            command,
+            FocusCommand::FocusTabLeft
+                | FocusCommand::FocusTabRight
+                | FocusCommand::FocusFirstTab
+                | FocusCommand::FocusLastTab
+        ) && let Some(target_node) = (FocusNavigator {
             core: &self.core,
             layout: &layout,
+        })
+        .target(focused)
+            && let Some(tabs) = layout.tabs(target_node)
+            && let Some(live_selected) = self.core.selected_tab(target_node)
+            && tabs.selected != Some(live_selected)
+        {
+            synced_layout = (*layout).clone();
+            sync_layout_selected_tab(&mut synced_layout, target_node, live_selected);
+            &synced_layout
+        } else {
+            &layout
+        };
+        let nav = FocusNavigator {
+            core: &self.core,
+            layout: resolved_layout,
         };
         let Some(intent) = nav.resolve(focused, command) else {
             return false;
@@ -226,6 +257,14 @@ impl DockWorkspace {
             }
             pane_item
         };
+        if let Some(stamp) = window
+            .as_ref()
+            .and_then(|window| self.window_stamp(window))
+            .or_else(|| self.stamp_for(surface))
+            && let Some(slot) = self.windows.get_mut(stamp)
+        {
+            slot.pending_focus = None;
+        }
         if let Some(window) = window {
             let stamp = self.window_stamp(window);
             let frame_focus = stamp
@@ -246,7 +285,13 @@ impl DockWorkspace {
                     focus.focus(window, cx);
                 }
                 if let (Some(stamp), Some(item)) = (stamp, item) {
-                    self.defer_focus(stamp, item, cx);
+                    if raise_floating.is_some() {
+                        if let Some(slot) = self.windows.get_mut(stamp) {
+                            slot.pending_focus = Some(item);
+                        }
+                    } else {
+                        self.defer_focus(stamp, item, cx);
+                    }
                 }
             }
         } else if let Some(item) = item
@@ -256,7 +301,13 @@ impl DockWorkspace {
                 .get(stamp)
                 .is_some_and(|slot| slot.frame.is_some())
         {
-            self.defer_focus(stamp, item, cx);
+            if raise_floating.is_some() {
+                if let Some(slot) = self.windows.get_mut(stamp) {
+                    slot.pending_focus = Some(item);
+                }
+            } else {
+                self.defer_focus(stamp, item, cx);
+            }
         }
         if raise_floating.is_some() {
             self.flush_effects(cx);
@@ -271,7 +322,8 @@ impl DockWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.focused_within_surface(stamp, window, cx)
+        if window.has_active_prompt()
+            || !self.focused_within_surface(stamp, window, cx)
             || self.has_active_gesture()
             || self
                 .menu
@@ -440,5 +492,67 @@ impl DockWorkspace {
         } else {
             None
         }
+    }
+}
+
+fn sync_tree_selected_tab(tree: &mut dockspace::SolvedTree, node: NodeId, selected: TabKey) {
+    if let Some(tabs) = tree.tabs.iter_mut().find(|tabs| tabs.node == node) {
+        tabs.selected = Some(selected);
+        for member in &mut tabs.members {
+            member.selected = member.key == selected;
+        }
+    }
+}
+
+fn sync_layout_selected_tab(layout: &mut SurfaceLayout, node: NodeId, selected: TabKey) {
+    if let Some(main) = &mut layout.main {
+        sync_tree_selected_tab(main, node, selected);
+    }
+    for dock in &mut layout.edge_docks {
+        if let Some(tree) = &mut dock.tree {
+            sync_tree_selected_tab(tree, node, selected);
+        }
+    }
+    for frame in &mut layout.contained {
+        sync_tree_selected_tab(&mut frame.tree, node, selected);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{DockLayout, DockNode, DockPolicy, Dockspace, LogicalRect, MAIN_SURFACE};
+    use dockspace_host::a11y::A11yTree;
+    use gpui::{AppContext as _, TestAppContext};
+    use std::rc::Rc;
+
+    #[gpui::test]
+    fn a11y_tree_into_rejects_stale_session_and_clears_output(cx: &mut TestAppContext) {
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let make_core =
+            || Dockspace::from_layout(layout.clone(), DockPolicy::default()).expect("valid layout");
+        let workspace = cx.new(|cx| DockWorkspace::new(make_core(), cx));
+        workspace.update(cx, |ws, _| {
+            let solved = ws
+                .core
+                .solve_frame(
+                    MAIN_SURFACE,
+                    LogicalRect::new(0.0, 0.0, 800.0, 600.0).unwrap(),
+                    dockspace::LayoutDirection::Ltr,
+                    &dockspace::DefaultMetrics,
+                )
+                .unwrap();
+            ws.windows.slots.get_mut(&MAIN_SURFACE).unwrap().layout = Some(Rc::new(solved));
+            let mut tree = A11yTree::new();
+            assert!(ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+            assert!(!tree.is_empty());
+
+            // Simulate a raw core replacement before flush_effects rebinds the session.
+            ws.core = make_core();
+            assert!(!ws.session.is_current(&ws.core));
+            assert!(!ws.a11y_tree_into(MAIN_SURFACE, &mut tree));
+            assert!(tree.is_empty());
+        });
     }
 }

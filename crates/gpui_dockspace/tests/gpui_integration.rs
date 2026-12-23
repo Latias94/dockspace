@@ -313,14 +313,19 @@ struct Root {
     mount_origin: Point<Pixels>,
     modal: FocusHandle,
     modal_visible: bool,
+    middle_clicks: Rc<Cell<usize>>,
 }
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let middle_clicks = self.middle_clicks.clone();
         div()
             .size_full()
             .pl(self.mount_origin.x)
             .pt(self.mount_origin.y)
+            .on_mouse_down(MouseButton::Middle, move |_, _, _| {
+                middle_clicks.set(middle_clicks.get() + 1);
+            })
             .children(self.surface_visible.then(|| self.surface.clone()))
             .children(self.modal_visible.then(|| {
                 div()
@@ -337,6 +342,7 @@ struct Fixture {
     ws: Entity<DockWorkspace>,
     window: gpui::WindowHandle<Root>,
     ui: VisualTestContext,
+    middle_clicks: Rc<Cell<usize>>,
 }
 
 impl Fixture {
@@ -349,15 +355,23 @@ impl Fixture {
     fn mount(cx: &mut TestAppContext, ws: Entity<DockWorkspace>) -> Self {
         #[cfg(feature = "motion")]
         ws.update(cx, |ws, cx| ws.set_motion(None, cx));
+        let middle_clicks = Rc::new(Cell::new(0));
+        let root_middle_clicks = middle_clicks.clone();
         let window = cx.open_window(size(px(1000.0), px(740.0)), |_, cx| Root {
             surface: cx.new(|cx| DockSurfaceView::new(ws.clone(), cx)),
             surface_visible: true,
             mount_origin: Point::default(),
             modal: cx.focus_handle(),
             modal_visible: false,
+            middle_clicks: root_middle_clicks,
         });
         let ui = VisualTestContext::from_window(window.into(), cx);
-        let mut this = Self { ws, window, ui };
+        let mut this = Self {
+            ws,
+            window,
+            ui,
+            middle_clicks,
+        };
         this.frame();
         this
     }

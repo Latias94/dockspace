@@ -17,7 +17,11 @@ impl DockWorkspace {
                         if let Some(placement) = placement {
                             self.windows.request_placement(stamp, placement);
                         } else {
-                            let baseline = slot.placement.applied().map(|write| write.placement);
+                            let baseline = slot
+                                .placement
+                                .applied()
+                                .map(|write| write.placement)
+                                .or_else(|| slot.placement.suppressed_baseline());
                             slot.placement.clear_for_unplaced_surface(baseline);
                             slot.version = 0;
                             slot.applied_version = None;
