@@ -59,7 +59,6 @@ use dockspace_host::{
 struct SurfaceRuntime {
     surface: SurfaceId,
     solve_buffers: SolveBuffers,
-    layout: SurfaceLayout,
     chrome: ChromeSurfaceState,
     input: ChromeInputStateMachine,
     hover_reveal: HoverRevealTimer<HoverTarget>,
@@ -73,9 +72,15 @@ struct SurfaceRuntime {
 1. **Use `solve_into` / `solve_frame_into` / `solve_frame_animated_into`** so `SurfaceLayout` vectors retain their capacity across frames:
    ```rust,ignore
    // Static solve (or animated solve when feature = "motion" is enabled):
+   // `solve_frame_*_into` borrows the solved `&SurfaceLayout` directly from `SolveBuffers`
+   // (use `solve_into(..., &mut layout)` when you own a separate `SurfaceLayout` buffer).
    #[cfg(feature = "motion")]
-   {
-       let motion = dockspace::MotionFrame::new(now, os_reduce_motion);
+   let layout = {
+       let motion = dockspace::MotionFrame {
+           now,
+           settings: None,
+           preference: motion_preference, // MotionPreference::{Full, Reduced, Unknown}
+       };
        core.solve_frame_animated_into(
            surface,
            bounds,
@@ -83,30 +88,26 @@ struct SurfaceRuntime {
            metrics,
            motion,
            &mut rt.solve_buffers,
-           &mut rt.layout,
-       )?;
-   }
+       )?
+   };
    #[cfg(not(feature = "motion"))]
-   {
-       core.solve_frame_into(
-           surface,
-           bounds,
-           direction,
-           metrics,
-           &mut rt.solve_buffers,
-           &mut rt.layout,
-       )?;
-   }
+   let layout = core.solve_frame_into(
+       surface,
+       bounds,
+       direction,
+       metrics,
+       &mut rt.solve_buffers,
+   )?;
    ```
    - `solve_frame_into` / `solve_frame_animated_into` automatically caches `LayoutMetrics::pane_sizing` and `chrome_insets` across the outermost solve frame, eliminating redundant host queries and `RefCell` side-channel eavesdropping.
    - Read the already-solved constraints directly from each `SolvedPane`:
      - `pane.sizing: PaneSizing` — exact `min`/`max`/`preferred`/`fixed` values used during this solve.
      - `pane.overflowed: bool` — whether this pane had to clip/compress below its minimum.
    - Check effective motion anywhere in your chrome using the single canonical rule:
-     - `core.effective_motion_enabled(os_reduce_motion)` (or `MotionSettings::effective_preference(os_reduce_motion)`). Never hand-roll separate `reduce_motion` branches across chrome animations, menus, and hover transitions.
+     - `core.effective_motion_enabled(settings, motion_preference)` (or `MotionSettings::effective_preference(motion_preference)`). Never hand-roll separate `reduce_motion` branches across chrome animations, menus, and hover transitions.
 
 2. **Use core-minted `StaticDragFrame<'_>` during live drags**:
-   - When computing drag target geometry or feeding desktop drag updates, obtain a `StaticDragFrame` from `Dockspace::static_drag_frame(...)` rather than calling `solve()` manually with ad-hoc headers. This guarantees drag preview targeting and drop commit agree on floating title heights and bounds.
+   - When computing drag target geometry or feeding desktop drag updates, obtain a `StaticDragFrame` from `Dockspace::prepare_static_drag_frame(...)` rather than calling `solve()` manually with ad-hoc headers. This guarantees drag preview targeting and drop commit agree on floating title heights and bounds.
 
 3. **Drain events/effects and query items with zero allocations**:
    - Prefer `core.drain_events_into(&mut events_scratch)` and `core.drain_effects_into(&mut effects_scratch)` over allocating fresh `Vec`s.
@@ -120,7 +121,7 @@ struct SurfaceRuntime {
 5. **Separate animation frames from dwell timers (`FrameDemand`)**:
    - Combine layout animation demand, core hover-tab dwell deadlines, strip auto-scroll wakes, and handle hover reveal deadlines into one `FrameDemand`:
      ```rust,ignore
-     let mut demand = FrameDemand::from_frame(core, &rt.layout);
+     let mut demand = FrameDemand::from_frame(core, layout);
      demand = demand.merge(rt.hover_reveal.into_frame_demand(now));
      if let Some(step) = auto_scroll_step {
          demand = demand.merge(FrameDemand::scroll(now, step));
@@ -142,10 +143,10 @@ If your toolkit renders tab bars directly (like `gpui_dockspace`, `egui_dockspac
    - Call `TabStripRequest::measure(...) -> MeasuredTabStrip` only when tab membership, selection, labels, or closeability (`core.can_close_tab(node, key)`) change.
    - On scroll, resize, or `LayoutDirection` flip, call `measured.reproject_into(header, scroll_offset, direction, &mut strip)` with zero text re-shaping.
 3. **Register per-frame chrome into `ChromeSurfaceState`**:
-   - At the start of each frame, clear transient per-frame action hit rects (`chrome.clear_frame_actions()`), install or reproject each visible tab strip (automatically binding `(surface, node)` for clipped drop queries), register floating/edge header actions (`SolvedHeader::action_hit_bounds(min_extent)`), and prune dead strips using `chrome.retain_tabs(|node| core.has_tabs(node))` (preserving scroll offsets of temporarily hidden or zoomed-out containers!).
-   - Call `chrome.retain_presented_strips(&rt.layout)` if your toolkit needs presented-only visibility tracking without losing scroll cache.
+   - At the start of each frame, clear transient per-frame action hit rects (`chrome.clear_actions()`), install or reproject each visible tab strip (automatically binding `(surface, node)` for clipped drop queries), register floating/edge header actions (`SolvedHeader::action_hit_bounds(min_extent)`), and prune dead strips using `chrome.prune_nodes(|node| core.has_tabs(node))` (preserving scroll offsets of temporarily hidden or zoomed-out containers!).
+   - Call `chrome.retain_presented_strips(|node| layout.tabs(node).is_some())` if your toolkit needs presented-only visibility tracking without losing scroll cache.
 4. **Hit-test in canonical 6-layer front-to-back order**:
-   - `ChromeSurfaceState::hit_test(&rt.layout, point, options)` enforces the exact desktop arbitration order:
+   - `ChromeSurfaceState::hit_test(layout, point, options)` enforces the exact desktop arbitration order:
      1. Modal block (`options.modal_blocked`)
      2. Open overflow popup (row close -> row body -> border -> `PopupDismissOutside`)
      3. Contained floating frames (front-to-back: 8-way resize -> header actions -> title -> internal splitters/junctions -> tab strips -> panes -> background; non-frontmost hits also report `hit.raise_floating = Some(id)` so the host raises and dispatches the original hit in a single click)
@@ -164,7 +165,7 @@ If your toolkit renders tab bars directly (like `gpui_dockspace`, `egui_dockspac
 
 If your toolkit provides its own native tab-bar widget (like `gpui-component`'s `TabBar` in `gpui_kit_dockspace`):
 
-1. Measure each mounted visible tab's actual bounds during layout/prepaint and build `NativeTabStrip::from_slots(NativeTabStripInput { member_count, visible_slots, ... })` — always pass the **full** `member_count` (including hidden/unmounted members) and each mounted slot's original `ordinal` so drop gap indices match `dockspace::resolve_tab_gap_index` even with hidden or off-screen tabs.
+1. Measure each mounted visible tab's actual bounds during layout/prepaint and build `NativeTabStrip::from_slots(NativeTabStripInput { member_count, slots, visible_ordinals, ... })` — always pass the **full** `member_count` (including hidden/unmounted members) and each mounted slot's original `ordinal` so drop gap indices match `dockspace::resolve_tab_gap_index` even with hidden or off-screen tabs.
 2. When dragging near a scrollable strip edge, step `AutoScrollConfig`. Whenever `AutoScrollStep::needs_slot_resample` is `true`, set `DropFrame::needs_slot_resample = true` and wait for the widget to paint and re-report fresh slot rects before resolving any drop.
 3. Use `dockspace_host::press::PressTracker` directly for click/double-click/middle-click/drag-slop capture on native controls, synced via `PressContext { stamp, popup }`.
 
@@ -179,7 +180,7 @@ Share tactile polish, theming, and accessibility math instead of re-deriving it 
 
 ### 4.4 Declarative Menus, Tab Pinning, Keyboard Navigation & Undo/Redo
 
-- **Declarative menu blueprints (`dockspace_host::menus`)**: implement `MenuHostPolicy` for panel permissions (`closable`, `floatable`, `zoomable`, `pop_out_leaves_open_item`) and call `build_menu(&core, Some(&layout), target, &policy, options)` to obtain ordered, non-empty `Vec<MenuSection>` (`Layout`, `Window`, `PanelCustom(item)` extension slot, `Close`, `TabList`). Handles `DisabledPolicy::{ShowDisabled, OmitDisabled}`, `DrawerMenuStyle::{ModeFirst, CollapseAndModeAfterZoom}`, RTL `SplitRight`/`CloseTabsToRight`, and `PinTab`/`UnpinTab` while keeping `CloseAllTabs` final for wrap-up keyboard navigation.
+- **Declarative menu blueprints (`dockspace_host::menus`)**: implement `MenuHostPolicy` for panel permissions (`closable`, `floatable`, `zoomable`, `pop_out_leaves_open_item`) and call `build_menu(&core, layout, target, options, &policy)` to obtain ordered, non-empty `Vec<MenuSection>` (`Layout`, `Window`, `PanelCustom(item)` extension slot, `Close`, `TabList`). Handles `DisabledPolicy::{ShowDisabled, OmitDisabled}`, `DrawerMenuStyle::{ModeFirst, CollapseAndModeAfterZoom}`, `floating_includes_zoom`, RTL `SplitRight`/`CloseTabsToRight`, and `PinTab`/`UnpinTab` while keeping `CloseAllTabs` final for wrap-up keyboard navigation.
 - **First-class Tab Pinning (`dockspace`)**: `Dockspace::{pin_tab, unpin_tab, set_tab_pinned, is_tab_pinned, pinned_tab_count, can_pin_tab, can_unpin_tab}` maintains a contiguous leading pinned prefix (`children[..pinned_count]`, Schema v4 backward-compatible `pinned_count` emitting 0 extra bytes when unpinned). Pinned tabs reject interactive close (`can_close_tab`, `Ctrl+W`, middle-click, `TabCloseCandidates` batch closes) while still closing cleanly on app shutdown (`can_close_for_shutdown`) and `remove_item`, clamp drag gaps to pinned/unpinned zones, suppress dead close slots in `dockspace_chrome`, and invalidate `TabGapIdentity` on in-place pin changes.
 - **Keyboard tablist & region navigation (`dockspace_host::focus`)**: `FocusNavigator::resolve` supports RTL-aware `FocusTabLeft`/`FocusTabRight`/`FocusFirstTab`/`FocusLastTab` plus `F6`/`Shift+F6` landmark region cycling (`FocusNextRegion`/`FocusPrevRegion` over `Dockspace::focusable_regions_into`, skipping auto-collapsed and fully occluded layers and flagging `raise_floating` on background floats).
 - **Optional transactional Layout Undo/Redo (`dockspace::LayoutHistory`)**: bounded `VecDeque<DockLayout>` snapshot stack keyed by `(instance_id, durable_version)` with `PartialEq` deduplication. `apply_undo(&mut core)` / `apply_redo(&mut core)` integrate directly inside `SessionState::run_workspace_transition`, updating cursor and version stamp only after `reset_layout` succeeds so failed transitions leave history intact and post-edit `record(&core)` never wipes the redo stack.
@@ -230,7 +231,7 @@ Configure one `CloseCoordinator::new(PopOutCloseBehavior, CloseConflictPolicy, E
    - Cancel gestures cleanly on `Escape` (ahead of focused text editors), window blur/deactivation, non-primary button release, and lost pointer capture (`pressed_button != Left`).
 2. **Drag pill feedback (`resolve_drag_pill`)**:
    - Pass `&core`, `&status`, `source`, `modifiers`, `docking_with_shift`, and `supports_tear_off` to `dockspace_host::drag::resolve_drag_pill(...)`.
-   - Returns `DragPillDescriptor { title: Option<TitleSource>, item_count, hint: Option<DragHintKind>, rejected }`, guaranteeing consistent modifier hints (`HoldShiftToFloat`, `HoldShiftToDock`, `ReleaseToFloat`, `ReleaseToPopOut`, `AltToRedock`, `DropRejected`) and preserving hints across `DragHoverState` transitions.
+   - Returns `DragPillDescriptor { title: Option<TitleSource>, item_count, hint: Option<DragHintKind>, rejected }`, guaranteeing consistent modifier hints (`HoldShiftToFloat`, `HoldShiftToDock`, `ReleaseShiftToFloat`, `ReleaseToFloat`, `ReleaseToPopOut`, `AltToRedock`, `DropRejected`) and preserving hints across `DragHoverState` transitions.
    - For external data drags over tab strips, call `resolve_external_tab_slot(measured, fallback, header_hit_blocked)` so blocked header chrome always vetoes fallback slots.
 3. **Measurement-based deferred drop validation (`PendingDropGuard`)**:
    - Whenever a release crosses a frame boundary or another viewport (e.g. async drag-drop callbacks or immediate-mode cross-viewport passes), capture `PendingDropGuard::external(...)` or `PendingDropGuard::internal(...)` against a `DropFrame`.
@@ -245,7 +246,7 @@ Configure one `CloseCoordinator::new(PopOutCloseBehavior, CloseConflictPolicy, E
 ### 6.1 Placement Projection, Sync & Provisional Coordination (`dockspace_host::{placement, windows}`)
 
 Enable `dockspace_host`'s optional `multiview` feature (zero extra crate deps, `wasm32`-clean) to reuse pure-math cross-monitor placement and provisional ghost orchestration:
-- **Native snapshot & apply planning**: `observe_native_placement(snapshot, backing_scale, previous)` normalizes `scale_factor.max(0.25)`, preserves normal bounds across `Maximized`/`Minimized`, and maps `Logical`/`Physical`; `plan_native_placement_apply(...)` plans the exact `Normal -> move_window -> Maximized/Minimized` sequence.
+- **Native snapshot & apply planning**: `observe_native_placement(snapshot, backing_scale)` normalizes `scale_factor` (`<= 0.0` or non-finite -> `1.0`, else `.max(0.25)`), preserves normal bounds across `Maximized`/`Minimized`, and maps `Logical`/`Physical`; `plan_native_placement_apply(...)` plans the exact `Normal -> move_window -> Maximized/Minimized` sequence.
 - **Monitor & toolkit display projection**: `MonitorWorkArea::select_for_rect` (half-open seam ownership + primary tie-break), `match_display` (ID + scaled L1 match), `project_placement_to_displays` (empty-monitor fallback + macOS screen-local origin subtraction), `resolve_native_placement`, `project_logical_pop_out`, and `ZoomedScale` (zoom-independent desktop unit scaling for zoomable UIs like `egui`).
 - **Placement sync (`PlacementSync`)**: keep one `PlacementSync` per persistent window; supports `request`, `request_minimized` (presentation-only), `seed_applied`, `bounds_changed_since_applied`, `clear_for_unplaced_surface(suppressed_baseline)`, `pending`, `acknowledge`, and `observe` (suppresses observations while a write is pending, never persists iconic coordinates, and preserves normal bounds when `Maximized`).
 - **Provisional ghost coordination (`ProvisionalCoordinator`)**: tracks desired vs applied `(bounds, visible, passthrough)` from `DockEffect::{MoveSurface, SetSurfaceVisible, SetSurfacePassthrough}`, enforces passthrough-gated visibility when configured, tracks `native_managed` geometry ownership, and returns `ProvisionalTransition::{Steady, Retry, FailClosed, ReleasePreviewIfHidden}` for clean teardown with `PreviewMount`.

@@ -28,7 +28,7 @@ Renderer-neutral docking layout, constraint solver, gesture, and multiview engin
 
 - **Minimal dependency footprint**: only `thiserror` (+ optional `serde`/`serde_json`). Zero GUI, GPU, OS, or async runtime dependencies — runs natively on desktop, terminal (`ratatui`), and `wasm32-unknown-unknown`.
 - **Complete editor docking model**:
-  - Bare `Pane`s (no forced tab bars), `Tabs` supporting direct items and named nested `Layout` tabs, N-ary `Split`, Fixed & Auto shared-track `Grid`s with atomic multi-arm `SplitterJunction`s, and persistent `Central` anchors (`RootAllocation::PreferCentral`).
+  - Bare `Pane`s (no forced tab bars), `Tabs` supporting direct items, first-class tab pinning, and named nested `Layout` tabs, N-ary `Split`, Fixed & Auto shared-track `Grid`s with atomic multi-arm junctions (`JunctionId` / `SolvedJunction`), and persistent `Central` anchors (`RootAllocation::PreferCentral`).
   - Per-pane `PaneSizing` (`min` / `max` / `preferred` / `fixed`), `Adjacent` & `Outward` resize propagation, `Clip` & `Compress` overflow policies, double-click equalize, and `Escape` cancel restore.
   - Collapsible `EdgeDock` drawers (`Left` / `Right` / `Top` / `Bottom`) supporting `EdgeDockMode::Docked` and overlay `EdgeDockMode::Island`, `LayoutConfig::island()` / `docked()` spacing presets, snap-to-collapse, full `LayoutDirection::Rtl` mirroring, and transient container/root `Zoom`.
   - Contained floating frames (move, 8-way resize, Z-order, internal splits/grids, `Alt`-drag to redock, `DockReturnAnchor`, `FloatingRebaseMode` coordinate rebasing), 5-way `DropGuides` with hover-tab dwell, explicit `DragHoverState`, external data drag (`AnyDrag`), and deferred async `ClosePlan` / `CloseToken` approval.
