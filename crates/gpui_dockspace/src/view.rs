@@ -254,9 +254,31 @@ impl Render for ProvisionalDragView {
             })
             .unwrap_or_else(|| skin.render_hint(DockHint::DraggingOut, &style));
         let border_width = 1.0;
+        let viewport = window.viewport_size();
+        let frame_bounds = dockspace::LogicalRect::new(
+            0.0,
+            0.0,
+            (f64::from(viewport.width) - 4.0).max(0.0),
+            (f64::from(viewport.height) - 4.0).max(0.0),
+        )
+        .ok();
+        let frame_radius = frame_bounds.map_or(style.metrics.floating_radius, |bounds| {
+            crate::ResolvedMetrics::radius(style.metrics.floating_radius, bounds)
+        });
+        let title_width = frame_bounds.map_or_else(
+            || f64::from(frame_radius) * 2.0,
+            |bounds| (bounds.width() - 2.0 * f64::from(border_width)).max(0.0),
+        );
         let mut title_style = (*style).clone();
-        title_style.metrics.floating_radius =
-            crate::ResolvedMetrics::inner(style.metrics.floating_radius, border_width);
+        title_style.metrics.floating_radius = dockspace::LogicalRect::new(
+            0.0,
+            0.0,
+            title_width,
+            f64::from(style.metrics.floating_title_height),
+        )
+        .map_or(0.0, |bounds| {
+            crate::ResolvedMetrics::inner_radius(frame_radius, border_width, bounds)
+        });
         div().size_full().p(px(2.0)).child(
             div()
                 .size_full()

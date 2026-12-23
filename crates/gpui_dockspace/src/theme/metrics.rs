@@ -1,6 +1,6 @@
 use super::DockStyle;
 use dockspace::LogicalRect;
-use dockspace_chrome::TabStripConfig;
+use dockspace_chrome::{TabStripConfig, concentric_inner_radius};
 use gpui::FontWeight;
 
 /// Edge for the selected tab marker.
@@ -244,12 +244,10 @@ impl ResolvedMetrics {
     }
 
     pub(crate) fn radius(radius: f32, bounds: LogicalRect) -> f32 {
-        radius
-            .min((bounds.width().min(bounds.height()) * 0.5) as f32)
-            .max(0.0)
+        concentric_inner_radius(f64::from(radius), 0.0, bounds) as f32
     }
 
-    pub(crate) fn inner(outer: f32, inset: f32) -> f32 {
-        (outer - inset).max(0.0)
+    pub(crate) fn inner_radius(outer: f32, inset: f32, bounds: LogicalRect) -> f32 {
+        concentric_inner_radius(f64::from(outer), f64::from(inset), bounds) as f32
     }
 }

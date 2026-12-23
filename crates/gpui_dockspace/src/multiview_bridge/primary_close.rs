@@ -86,16 +86,14 @@ impl DockWorkspace {
         let origin = self
             .window_stamp(window)
             .map(|stamp| self.window_session(stamp));
-        let document = self.session;
+        let document = self.session.session();
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let Some(workspace) = weak.upgrade() else {
                 return;
             };
             let ws = workspace.read(cx);
-            if ws.session != document
-                || ws.binding != dockspace_host::session::CoreBinding::capture(&ws.core)
-            {
+            if ws.session.session() != document || !ws.session.is_current(&ws.core) {
                 return;
             }
             let Some(first) = plan

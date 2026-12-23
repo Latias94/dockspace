@@ -833,9 +833,10 @@ impl Painter<'_> {
                 .size_full()
                 .flex()
                 .items_center()
-                .rounded(px(crate::ResolvedMetrics::inner(
+                .rounded(px(crate::ResolvedMetrics::inner_radius(
                     style.metrics.popup_radius,
                     INSET as f32,
+                    rect,
                 )))
                 .when(rtl, Styled::flex_row_reverse)
                 .when(focused, |el| el.bg(hover))

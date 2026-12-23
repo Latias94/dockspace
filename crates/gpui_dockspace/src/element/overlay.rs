@@ -1,7 +1,8 @@
 use dockspace::{
-    DragHoverState, DragSource, DropGuideCluster, GuideClusterScope, LogicalPoint, LogicalRect,
-    SolvedOverlay, SurfaceHitOwner, SurfaceLayout, TabGapIndicator,
+    DragSource, DropGuideCluster, GuideClusterScope, LogicalPoint, LogicalRect, SolvedOverlay,
+    SurfaceHitOwner, SurfaceLayout, TabGapIndicator, TitleSource,
 };
+use dockspace_host::drag::DragHintKind;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{IntoElement as _, ParentElement as _, SharedString, Styled as _, TextRun, div, px};
 
@@ -44,60 +45,69 @@ impl Painter<'_> {
         let ws = self.workspace.read(self.cx);
         let source = ws.core.active_drag_source();
         let title = source.map(|source| ws.source_title(source, self.cx));
-        let state = ws.core.active_drag_hover_state();
-        let pointer = ws.drag_pointer(self.session.stamp);
         let docking_with_shift = ws.docking_with_shift();
+        let pill = shows_drag_pill(overlay).then(|| {
+            if let Some((at, source, descriptor)) = ws.drag_pill(self.session.stamp, self.window) {
+                let dragging_group = matches!(
+                    source,
+                    DragSource::Tabs(_) | DragSource::Root(_) | DragSource::Floating(_)
+                );
+                let label = if descriptor.rejected {
+                    self.style.labels.drop_not_allowed.clone()
+                } else if dragging_group {
+                    self.style.labels.group.clone()
+                } else {
+                    match descriptor.title {
+                        Some(TitleSource::Explicit(text)) => SharedString::from(text.to_owned()),
+                        Some(TitleSource::Item(item)) => ws.panel(item).map_or_else(
+                            || self.style.labels.floating.clone(),
+                            |panel| panel.title(self.cx),
+                        ),
+                        None => title
+                            .clone()
+                            .unwrap_or_else(|| self.style.labels.floating.clone()),
+                    }
+                };
+                let floatable = ws.require_floatable(source, self.cx).is_ok();
+                let hint = descriptor.hint.and_then(|kind| match kind {
+                    DragHintKind::HoldShiftToFloat if floatable => {
+                        Some(self.style.labels.float_hint.clone())
+                    }
+                    DragHintKind::HoldShiftToDock => Some(self.style.labels.dock_hint.clone()),
+                    DragHintKind::ReleaseToFloat if floatable => Some(if docking_with_shift {
+                        self.style.labels.release_shift_to_float_hint.clone()
+                    } else {
+                        self.style.labels.float.clone()
+                    }),
+                    DragHintKind::ReleaseToPopOut if floatable => {
+                        Some(self.style.labels.pop_out.clone())
+                    }
+                    DragHintKind::AltToRedock => Some(self.style.labels.dock_back.clone()),
+                    DragHintKind::HoldShiftToFloat
+                    | DragHintKind::ReleaseToFloat
+                    | DragHintKind::ReleaseToPopOut
+                    | DragHintKind::DropRejected => None,
+                });
+                Some((at, label, hint, descriptor.rejected))
+            } else if !overlay.drop_allowed
+                && let Some(at) = ws.external_drag_pointer(self.session.stamp)
+            {
+                Some((at, self.style.labels.drop_not_allowed.clone(), None, true))
+            } else {
+                None
+            }
+        });
         if let Some(bounds) = overlay.floating_preview {
             let frame = self.skin.render_floating_preview(
-                title
-                    .clone()
-                    .unwrap_or_else(|| self.style.labels.floating.clone()),
+                title.unwrap_or_else(|| self.style.labels.floating.clone()),
                 self.style.labels.float.clone(),
                 self.direction,
                 &self.style,
             );
             self.draw(frame, bounds, plane);
         }
-        if let Some((at, modifiers)) = pointer.filter(|_| shows_drag_pill(overlay)) {
-            let dragging_group = matches!(
-                source,
-                Some(DragSource::Tabs(_) | DragSource::Root(_) | DragSource::Floating(_))
-            );
-            let invalid = match state {
-                Some(DragHoverState::PolicyRejected) => true,
-                Some(DragHoverState::Target) => false,
-                Some(
-                    DragHoverState::OwnChrome
-                    | DragHoverState::ForeignWindow
-                    | DragHoverState::OutsideWorkspace,
-                ) => return,
-                None => !overlay.drop_allowed,
-            };
-            let label = if invalid {
-                Some(self.style.labels.drop_not_allowed.clone())
-            } else if dragging_group {
-                Some(self.style.labels.group.clone())
-            } else {
-                title
-            };
-            if let Some(label) = label {
-                let ws = self.workspace.read(self.cx);
-                let hint = (!invalid
-                    && source.is_some_and(|source| {
-                        ws.core.can_float(source).is_ok()
-                            && ws.require_floatable(source, self.cx).is_ok()
-                    }))
-                .then(|| {
-                    match (docking_with_shift, modifiers.shift) {
-                        (false, false) => &self.style.labels.float_hint,
-                        (false, true) => &self.style.labels.float,
-                        (true, false) => &self.style.labels.dock_hint,
-                        (true, true) => &self.style.labels.release_shift_to_float_hint,
-                    }
-                    .clone()
-                });
-                self.drag_pill(at, plane, label, hint, invalid);
-            }
+        if let Some((at, label, hint, invalid)) = pill.flatten() {
+            self.drag_pill(at, plane, label, hint, invalid);
         }
     }
 

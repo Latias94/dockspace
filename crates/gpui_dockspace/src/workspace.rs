@@ -5,7 +5,8 @@ use dockspace_host::{
         PopOutCloseBehavior,
     },
     focus::{FocusCommand, FocusIntent, FocusNavigator},
-    session::{CoreBinding, HostSession, ReconcilePlan},
+    gesture::GestureCoordinator,
+    session::{ReconcilePlan, SessionState},
     windows::{prune_node_map, prune_surface_map},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,8 +89,8 @@ struct TabScroll {
 /// Use [`Self::edit`] for core operations without a dedicated GPUI method.
 pub struct DockWorkspace {
     pub(crate) core: Dockspace,
-    pub(crate) session: HostSession,
-    pub(crate) binding: CoreBinding,
+    pub(crate) session: SessionState,
+    pub(crate) gestures: GestureCoordinator,
     pub(crate) close: CloseCoordinator,
     pub(crate) windows: WindowRegistry,
     pub(crate) panels: BTreeMap<ItemId, AnyDockPanel>,
@@ -108,7 +109,7 @@ pub struct DockWorkspace {
     pub(crate) press: dockspace_host::press::PressTracker<gesture::Press>,
     resample: Option<Stamp>,
     panel_observations: BTreeMap<ItemId, Subscription>,
-    chrome_hover: Option<ChromeHover>,
+    chrome_hover: ChromeHover,
     pub(crate) chrome_pointer: Option<Stamp>,
     hover: Option<DragHover>,
     hover_timer: Option<HoverTimer>,
@@ -161,8 +162,8 @@ impl DockWorkspace {
         core.emit_open_pop_out_effects();
         let workspace = Self {
             windows: WindowRegistry::new(core.primary_surface()),
-            session: HostSession::default(),
-            binding: CoreBinding::capture(&core),
+            session: SessionState::new(&core),
+            gestures: GestureCoordinator::default(),
             close: Self::close_coordinator(behavior),
             last_geometry_version: core.geometry_version(),
             core,
@@ -181,7 +182,7 @@ impl DockWorkspace {
             press: gesture::tracker(),
             resample: None,
             panel_observations: BTreeMap::new(),
-            chrome_hover: None,
+            chrome_hover: ChromeHover::default(),
             chrome_pointer: None,
             hover: None,
             hover_timer: None,
@@ -224,16 +225,38 @@ impl DockWorkspace {
     /// Returns [`DockError::InvalidLayout`] if the primary surface IDs differ.
     pub fn replace_dockspace(
         &mut self,
-        core: Dockspace,
+        mut core: Dockspace,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
         if core.primary_surface() != self.windows.primary {
             return Err(DockError::InvalidLayout("primary surface mismatch"));
         }
-        self.close.cancel_primary(&mut self.core);
-        self.core = core;
-        self.close.cancel_detached_for(&mut self.core);
-        self.rebind(cx);
+        let slots: Vec<_> = self.windows.existing().collect();
+        let plan = if let Ok(plan) = self.session.replace(
+            &mut self.core,
+            &mut core,
+            &mut self.close,
+            slots.iter().copied(),
+        ) {
+            plan
+        } else {
+            self.close.cancel_primary(&mut self.core);
+            let ((), plan) = self
+                .session
+                .run_workspace_transition::<(), (), std::convert::Infallible>(
+                    &mut self.core,
+                    &mut self.close,
+                    &slots,
+                    None,
+                    |current| {
+                        *current = core;
+                        Ok(())
+                    },
+                )
+                .unwrap_or_else(|err| match err {});
+            plan
+        };
+        self.apply_rebind(plan, cx);
         self.flush_effects(cx);
         Ok(())
     }
@@ -245,10 +268,7 @@ impl DockWorkspace {
         result
     }
 
-    fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.session.advance();
-        self.binding = CoreBinding::capture(&self.core);
-        let plan = ReconcilePlan::diff(&self.core, self.windows.existing());
+    fn apply_rebind(&mut self, plan: ReconcilePlan, cx: &mut Context<Self>) {
         self.menu = None;
         self.clear_interaction(cx);
         self.scroll.clear();
@@ -260,11 +280,28 @@ impl DockWorkspace {
 
     /// Distributes pending core effects and refreshes all mounted surfaces.
     pub fn flush_effects(&mut self, cx: &mut Context<Self>) {
-        if self.binding != CoreBinding::capture(&self.core) {
-            // A raw edit can swap out the batch owner. The coordinator remembers
-            // its requests until this controller is installed again.
-            self.close.cancel_primary(&mut self.core);
-            self.rebind(cx);
+        if !self.session.is_current(&self.core) {
+            // A raw edit can swap out the batch owner or primary surface.
+            let slots: Vec<_> = self.windows.existing().collect();
+            let plan = if let Ok(plan) =
+                self.session
+                    .install(&mut self.core, &mut self.close, slots.iter().copied())
+            {
+                plan
+            } else {
+                let ((), plan) = self
+                    .session
+                    .run_workspace_transition::<(), (), std::convert::Infallible>(
+                        &mut self.core,
+                        &mut self.close,
+                        &slots,
+                        None,
+                        |_| Ok(()),
+                    )
+                    .unwrap_or_else(|err| match err {});
+                plan
+            };
+            self.apply_rebind(plan, cx);
         }
         self.cancel_stale_primary_close();
         for surface in self.core.surfaces() {
@@ -496,6 +533,30 @@ impl DockWorkspace {
         cx.notify();
     }
 
+    #[cfg(feature = "motion")]
+    fn resolved_motion(
+        &self,
+        cx: &App,
+    ) -> Option<(dockspace::MotionSettings, dockspace::MotionPreference)> {
+        let (settings, preference) = self.motion?;
+        let preference = if cx.reduce_motion() {
+            dockspace::MotionPreference::Reduced
+        } else {
+            preference
+        };
+        Some((settings, preference))
+    }
+
+    /// Returns whether layout and overlay motion are enabled under the current settings and host preference.
+    #[cfg(feature = "motion")]
+    pub fn effective_motion_enabled(&self, cx: &App) -> bool {
+        let (settings, preference) = match self.resolved_motion(cx) {
+            Some((settings, preference)) => (Some(settings), preference),
+            None => (None, dockspace::MotionPreference::Unknown),
+        };
+        self.core.effective_motion_enabled(settings, preference)
+    }
+
     /// Customizes newly opened durable pop-outs.
     pub fn set_pop_out_window_customizer(&mut self, customizer: impl PopOutWindowCustomizer) {
         self.customizer = Some(Rc::new(customizer));
@@ -581,7 +642,15 @@ impl DockWorkspace {
         layout: DockLayout,
         cx: &mut Context<Self>,
     ) -> Result<(), DockError> {
-        self.core.reset_layout(layout)?;
+        let slots: Vec<_> = self.windows.existing().collect();
+        let ((), plan) = self.session.run_workspace_transition(
+            &mut self.core,
+            &mut self.close,
+            &slots,
+            None,
+            |core| core.reset_layout(layout),
+        )?;
+        self.apply_rebind(plan, cx);
         self.flush_effects(cx);
         Ok(())
     }
@@ -624,9 +693,15 @@ impl DockWorkspace {
         is_known: impl FnMut(&dockspace::ExternalKey) -> bool,
         cx: &mut Context<Self>,
     ) -> Result<dockspace::RestoreReport, DockError> {
-        let report = self
-            .core
-            .load_document_with_policy(document, keys, policy, is_known)?;
+        let slots: Vec<_> = self.windows.existing().collect();
+        let (report, plan) = self.session.run_workspace_transition(
+            &mut self.core,
+            &mut self.close,
+            &slots,
+            None,
+            |core| core.load_document_with_policy(document, keys, policy, is_known),
+        )?;
+        self.apply_rebind(plan, cx);
         self.flush_effects(cx);
         Ok(report)
     }
@@ -1109,15 +1184,12 @@ impl DockWorkspace {
     ) -> Option<SurfaceLayout> {
         #[cfg(feature = "motion")]
         let motion = self
-            .motion
+            .resolved_motion(cx)
+            .filter(|&(settings, preference)| settings.is_motion_enabled(preference))
             .map(|(settings, preference)| dockspace::MotionFrame {
                 now: self.now(cx),
                 settings,
-                preference: if cx.reduce_motion() {
-                    dockspace::MotionPreference::Reduced
-                } else {
-                    preference
-                },
+                preference,
             });
         let metrics = Metrics {
             chrome: &self.style.metrics,
@@ -1451,17 +1523,17 @@ mod revision_tests {
             let node = ws.core.item_location(item).unwrap().node;
             ws.sync_scroll(node, 42., Some((item.into(), 0)));
             ws.focus_node(MAIN_SURFACE, node, cx);
-            let session = ws.session.generation();
+            let session = ws.session.session().generation();
             ws.replace_dockspace(core(), cx).unwrap();
             assert_eq!(ws.core.item_location(item).unwrap().node, node);
             assert!(ws.scroll.is_empty());
             assert!(ws.focused_nodes.is_empty());
-            assert_eq!(ws.session.generation(), session + 1);
+            assert_eq!(ws.session.session().generation(), session + 1);
             ws.edit(cx, |core| core.reset_layout(layout.clone()))
                 .unwrap();
-            assert_eq!(ws.session.generation(), session + 2);
+            assert_eq!(ws.session.session().generation(), session + 2);
             ws.flush_effects(cx);
-            assert_eq!(ws.session.generation(), session + 2);
+            assert_eq!(ws.session.session().generation(), session + 2);
         });
     }
 
@@ -1497,6 +1569,98 @@ mod revision_tests {
             assert!(!ws.scroll.contains_key(&stale));
             assert_eq!(ws.focused_node(surface), None);
             assert!(ws.dockspace().main_root(MAIN_SURFACE).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn failed_reset_preserves_session_and_gesture_state(cx: &mut TestAppContext) {
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let core = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+        let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+        workspace.update(cx, |ws, cx| {
+            let session = ws.session.session().generation();
+            let invalid = DockLayout::single(DockNode::tabs([item, item]));
+            assert!(ws.reset_layout(invalid, cx).is_err());
+            assert_eq!(ws.session.session().generation(), session);
+        });
+    }
+
+    #[cfg(feature = "motion")]
+    #[gpui::test]
+    fn effective_motion_enabled_tracks_settings_and_host_reduce_motion(cx: &mut TestAppContext) {
+        use dockspace::{MotionMode, MotionPreference, MotionSettings, Transition};
+
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let core = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+        let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+        workspace.update(cx, |ws, cx| {
+            assert!(ws.effective_motion_enabled(cx));
+
+            ws.set_motion(None, cx);
+            assert!(!ws.effective_motion_enabled(cx));
+
+            ws.set_motion(
+                Some((
+                    MotionSettings {
+                        mode: MotionMode::Off,
+                        ..MotionSettings::default()
+                    },
+                    MotionPreference::Full,
+                )),
+                cx,
+            );
+            assert!(!ws.effective_motion_enabled(cx));
+
+            ws.set_motion(
+                Some((
+                    MotionSettings {
+                        unknown_prefers_reduced_motion: true,
+                        ..MotionSettings::default()
+                    },
+                    MotionPreference::Unknown,
+                )),
+                cx,
+            );
+            assert!(!ws.effective_motion_enabled(cx));
+
+            ws.set_motion(
+                Some((
+                    MotionSettings {
+                        layout: Transition::Instant,
+                        drop_preview: Transition::Instant,
+                        ..MotionSettings::default()
+                    },
+                    MotionPreference::Full,
+                )),
+                cx,
+            );
+            assert!(ws.effective_motion_enabled(cx));
+
+            cx.set_reduce_motion(true);
+            assert!(!ws.effective_motion_enabled(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn gesture_coordinator_tracks_external_drag_and_cancels_cleanly(cx: &mut TestAppContext) {
+        let item = ItemId::const_new::<1>();
+        let layout = DockLayout::single(DockNode::central_tabs([item]));
+        let core = Dockspace::from_layout(layout.clone(), DockPolicy::default()).unwrap();
+        let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+        workspace.update(cx, |ws, cx| {
+            assert!(!ws.has_active_gesture());
+            ws.gestures.begin_external_drag(&mut ws.core);
+            assert!(ws.has_active_gesture());
+
+            ws.clear_external_drag(cx);
+            assert!(!ws.has_active_gesture());
+
+            ws.gestures.begin_external_drag(&mut ws.core);
+            assert!(ws.has_active_gesture());
+            ws.reset_layout(layout, cx).unwrap();
+            assert!(!ws.has_active_gesture());
         });
     }
 }
