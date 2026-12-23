@@ -19,6 +19,7 @@ struct Input {
     padding: u8,
     offset: f64,
     rtl: bool,
+    pinned_prefix: u8,
     tabs: Vec<(u16, bool, bool, bool)>,
 }
 
@@ -44,6 +45,7 @@ fuzz_target!(|input: Input| {
         LayoutDirection::Ltr
     };
     let specs: Vec<_> = input.tabs.into_iter().take(40).collect();
+    let pinned_prefix = usize::from(input.pinned_prefix).min(specs.len());
     let mut selected_assigned = false;
     let members: Vec<_> = specs
         .iter()
@@ -58,6 +60,7 @@ fuzz_target!(|input: Input| {
                 layout_title: None,
                 visible: *visible,
                 selected,
+                pinned: index < pinned_prefix,
             }
         })
         .collect();
@@ -95,6 +98,9 @@ fuzz_target!(|input: Input| {
         assert_eq!(members[tab.ordinal].key, tab.key);
         assert_inside(tab.visible_bounds, strip.viewport);
         assert_inside(tab.text_bounds(), tab.visible_bounds);
+        if tab.pinned {
+            assert!(tab.close_bounds().is_none());
+        }
         if let Some(close) = tab.close_bounds() {
             assert_inside(close, tab.visible_bounds);
             assert_eq!(
