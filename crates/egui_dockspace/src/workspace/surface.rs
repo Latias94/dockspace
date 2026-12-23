@@ -4,7 +4,7 @@ use super::EguiDockWorkspace;
 use super::focus::{FocusTarget, allows_workspace_interaction};
 use super::gestures::{Gesture, PointerSample, any_pointer_press};
 use super::paint::{logical_bounds, to_local_point};
-use super::tab_bar::{TabBar, drawer_for_tabs, tab_hit_test, tab_viewport_clip};
+use super::tab_bar::{TabBar, drawer_for_tabs, tab_header_clip};
 #[cfg(feature = "native-multiview")]
 use crate::multiview::NativeViewportHandles;
 use crate::pane::PaneViewer;
@@ -16,7 +16,7 @@ use dockspace::{
     ItemId, LayoutConfig, LayoutMetrics, LogicalPoint, NodeId, PaneSizing, SurfaceHitOwner,
     SurfaceId, SurfaceLayout,
 };
-use dockspace_chrome::{HeaderActionId, TabStripHit};
+use dockspace_chrome::TabStripHit;
 use egui::{
     Context, CornerRadius, LayerId, PointerButton, Pos2, Rect, Sense, Ui, Vec2, ViewportId,
 };
@@ -38,11 +38,11 @@ fn same_tab_geometries(before: &SurfaceLayout, after: &SurfaceLayout) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct SurfaceMount {
     pub(super) viewport: Option<ViewportId>,
+    version: u64,
     pub(super) rect: Rect,
     pub(super) clip: Rect,
     pub(super) layer: LayerId,
     pub(super) allows_interaction: bool,
-    #[cfg(feature = "native-multiview")]
     pub(super) pixels_per_point: f32,
     #[cfg(feature = "native-multiview")]
     pub(super) native_pixels_per_point: Option<f32>,
@@ -118,10 +118,18 @@ impl EguiDockWorkspace {
         let presented_press = any_press
             .and_then(|pos| self.presented_press(surface, pos, avail, ui, metrics_changed));
         self.prepare_metrics(surface, &style);
+        // During a live drag the static targeting frame validates the previous geometry
+        // before consuming its strips. The final paint solve records the new overlay.
+        let reuse = matches!(self.gesture, Gesture::Drag { surface: id, .. } if id == surface)
+            && self.pending_cross_viewport_drop.is_none()
+            && interactive
+            && self.surface_mounts.get(&surface).is_some_and(|m| {
+                m.version == self.dockspace.version() && m.rect == avail && m.viewport == viewport
+            });
         self.remember_surface_mount(surface, viewport, ui);
         if self
             .tab_press
-            .as_ref()
+            .captured()
             .is_some_and(|press| press.target.surface == surface)
             && (!interactive
                 || ctx.input(|input| {
@@ -130,10 +138,11 @@ impl EguiDockWorkspace {
                         || input.pointer.button_pressed(PointerButton::Primary)
                 }))
         {
-            self.tab_press = None;
+            self.tab_press.cancel();
         }
         if self
             .middle_tab_press
+            .captured()
             .is_some_and(|press| press.surface == surface)
             && ctx.input(|input| {
                 !input.focused
@@ -143,7 +152,7 @@ impl EguiDockWorkspace {
                         && !input.pointer.button_clicked(PointerButton::Middle))
             })
         {
-            self.middle_tab_press = None;
+            self.middle_tab_press.cancel();
         }
         if !interactive {
             if self
@@ -179,7 +188,14 @@ impl EguiDockWorkspace {
         }
 
         let now = Duration::from_secs_f64(ctx.input(|i| i.time.max(0.0)));
-        let Some(mut solved) = self.solve_layout(surface, avail, now, &style, viewer) else {
+        let cached = self
+            .last_layouts
+            .get(&surface)
+            .filter(|layout| reuse && layout.direction == self.direction)
+            .cloned();
+        let Some(mut solved) =
+            cached.or_else(|| self.solve_layout(surface, avail, now, &style, viewer))
+        else {
             if incoming.is_some() {
                 self.cancel_active_gestures();
             }
@@ -230,9 +246,10 @@ impl EguiDockWorkspace {
                 self.drain_core_outputs();
                 ctx.request_repaint();
             }
-            if let Some(deadline) = self.dockspace.next_timer_deadline() {
-                ctx.request_repaint_after(deadline.saturating_sub(now));
-            }
+        }
+        let demand = dockspace_host::timing::FrameDemand::from_frame(&self.dockspace, &solved);
+        if let Some(deadline) = demand.next_deadline {
+            ctx.request_repaint_after(deadline.saturating_sub(now));
         }
         if finished_drop || lifted || observing_gesture {
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
@@ -359,9 +376,13 @@ impl EguiDockWorkspace {
         if interactive {
             self.finish_tab_click(&solved, &ctx, viewer);
         }
-        if !ctx.input(|input| input.pointer.primary_down()) {
-            self.tab_press
-                .take_if(|press| press.target.surface == surface);
+        if !ctx.input(|input| input.pointer.primary_down())
+            && self
+                .tab_press
+                .captured()
+                .is_some_and(|p| p.target.surface == surface)
+        {
+            self.tab_press.cancel();
         }
         self.render_overflow_menu(surface, avail, &solved, popup_wheel_y, ui, &style, viewer);
         self.render_context_menu(surface, &solved, popup_wheel_y, ui, &style, viewer);
@@ -428,14 +449,28 @@ impl EguiDockWorkspace {
         if interactive && let Some(overlay) = &solved.overlay {
             self.render_overlay(&solved, avail, overlay, ui, &style);
         }
+        // The source pass has completed without mounting the leased pane, including
+        // when the source tree is clipped or the dragged floating layer is omitted.
+        if let Gesture::Drag {
+            surface: source, ..
+        } = self.gesture
+            && source == surface
+            && let Some(item) = self.preview.omit_source()
+        {
+            self.preview.source_unmounted(item);
+        }
         match self.gesture {
             Gesture::Drag { .. } => self.render_drag_feedback(&solved, avail, ui, &style),
             Gesture::Resize { cursor, .. } => ctx.set_cursor_icon(cursor),
             _ => {}
         }
-        if !ctx.input(|input| input.pointer.button_down(PointerButton::Middle)) {
-            self.middle_tab_press
-                .take_if(|press| press.surface == surface);
+        if !ctx.input(|input| input.pointer.button_down(PointerButton::Middle))
+            && self
+                .middle_tab_press
+                .captured()
+                .is_some_and(|p| p.surface == surface)
+        {
+            self.middle_tab_press.cancel();
         }
         if self
             .divider_hovers
@@ -498,11 +533,11 @@ impl EguiDockWorkspace {
             surface,
             SurfaceMount {
                 viewport,
+                version: self.dockspace.version(),
                 rect,
                 clip: rect.intersect(ui.clip_rect()),
                 layer: ui.layer_id(),
                 allows_interaction: allows_workspace_interaction(ui),
-                #[cfg(feature = "native-multiview")]
                 pixels_per_point: ui.ctx().pixels_per_point(),
                 #[cfg(feature = "native-multiview")]
                 native_pixels_per_point: ui
@@ -524,7 +559,7 @@ impl EguiDockWorkspace {
         now: Duration,
         style: &EguiDockStyle,
         viewer: &impl PaneViewer,
-    ) -> Option<SurfaceLayout> {
+    ) -> Option<std::rc::Rc<SurfaceLayout>> {
         let metrics = ViewerMetrics {
             viewer,
             metrics: &style.metrics,
@@ -561,26 +596,28 @@ impl EguiDockWorkspace {
         }
         // The core projects title bars into padded_bounds without changing committed
         // coordinates. A transient host resize must not overwrite the rebase reference.
-        Some(solved)
+        Some(std::rc::Rc::new(solved))
     }
 
-    fn prepare_surface(
+    pub(super) fn prepare_surface(
         &mut self,
-        solved: &SurfaceLayout,
+        solved: &std::rc::Rc<SurfaceLayout>,
         ui: &Ui,
         style: &EguiDockStyle,
         viewer: &mut impl PaneViewer,
     ) -> BTreeMap<NodeId, TabBar> {
-        #[cfg(feature = "motion")]
-        if solved.motion_active {
+        if dockspace_host::timing::FrameDemand::from_frame(&self.dockspace, solved).animate {
             ui.ctx().request_repaint();
         }
         let surface = solved.surface;
         self.sync_elevated_layers(solved, ui);
+        if let Some(mount) = self.surface_mounts.get_mut(&surface) {
+            mount.version = self.dockspace.version();
+        }
         let previous = self.last_layouts.insert(surface, solved.clone());
         let previous_selection: BTreeMap<_, _> = previous
             .iter()
-            .flat_map(SurfaceLayout::all_tabs)
+            .flat_map(|layout| layout.all_tabs())
             .filter_map(|tabs| tabs.selected.map(|key| (tabs.node, key)))
             .collect();
         self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
@@ -709,17 +746,10 @@ impl EguiDockWorkspace {
                 .get(&(surface, tabs.node))
                 .is_some_and(|bounds| bounds.contains(point))
         {
-            let owner_clip = layout.owner_clip(layout.owner_for_root(tabs.root)?)?;
-            let effective_clip = tab_viewport_clip(strip, avail, mount.clip)
-                .and_then(|clip| clip.intersect(owner_clip));
-            let hit = if strip
-                .visible_action_bounds(HeaderActionId::PaneMenu, owner_clip)
-                .is_some_and(|bounds| bounds.contains(point))
-            {
-                Some(TabStripHit::Action(HeaderActionId::PaneMenu))
-            } else {
-                tab_hit_test(strip, point, effective_clip)
-            };
+            let owner_clip = layout.visible_header_bounds(tabs.node)?;
+            let hit = tab_header_clip(strip, avail, mount.clip)
+                .and_then(|clip| clip.intersect(owner_clip))
+                .and_then(|clip| strip.hit_test_clipped(point, clip));
             press.tab_hit = hit.map(|hit| (tabs.node, hit));
         }
         Some(press)
@@ -763,13 +793,11 @@ impl EguiDockWorkspace {
 // The outer half of an island resize grip extends beyond its opaque card.
 fn interaction_owner(layout: &SurfaceLayout, point: LogicalPoint) -> Option<SurfaceHitOwner> {
     let owner = layout.topmost_hit_owner(point);
-    if matches!(owner, Some(SurfaceHitOwner::Main) | None)
-        && let Some(dock) = layout.edge_docks.iter().find(|d| {
-            d.is_island()
-                && d.open
-                && !d.auto_collapsed
-                && d.resize_handle.is_some_and(|r| r.contains(point))
-        })
+    if let Some(dockspace::SurfaceResizeHit::EdgeDock(side)) = layout.resize_target_at(point)
+        && let Some(dock) = layout
+            .edge_docks
+            .iter()
+            .find(|d| d.side == side && d.is_island())
     {
         return Some(dock.owner());
     }

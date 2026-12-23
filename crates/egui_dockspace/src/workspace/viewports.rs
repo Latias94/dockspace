@@ -18,13 +18,20 @@ use crate::multiview::{
 use crate::pane::PaneViewer;
 use dockspace::{
     CloseScope, DockEffect, DockEvent, DragSource, ItemId, PhysicalRect, SurfaceId, SurfaceKind,
-    TabKey, ViewportPlacement, ViewportWindowState,
+    ViewportPlacement,
 };
 use dockspace_chrome::{ContentSlotSpec, HeaderActionId, HeaderActionSlot, SolvedHeader};
+use dockspace_host::{
+    session::{
+        DeliveredWindow, ExistingWindowSlot, ReconcilePlan, SurfaceInstance, WindowSlotState,
+    },
+    windows::{PlacementSync, prune_node_map},
+};
 use egui::{
     Context, CursorIcon, FontId, Id, LayerId, Layout, Order, PointerButton, Rect, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand, ViewportId,
 };
+use std::ops::ControlFlow;
 #[cfg(feature = "native-multiview")]
 use std::time::Duration;
 
@@ -33,31 +40,34 @@ pub(super) struct ProvisionalViewportState {
     pub(super) surface: SurfaceId,
     pub(super) bounds: PhysicalRect,
     pub(super) title: String,
-    pub(super) preview_item: Option<ItemId>,
     pub(super) visible: bool,
     #[cfg(feature = "native-multiview")]
     pub(super) native_configured: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct PendingPopOutPlacement {
-    pub(super) placement: ViewportPlacement,
+#[derive(Default)]
+pub(super) struct PopOutPlacement {
+    sync: PlacementSync,
     restore_requested: bool,
 }
 
 // Windows actually mounted or handed to the host. Queued opens can still be
 // superseded by another reset before the host consumes them.
 pub(super) struct HostedPopOut {
+    instance: SurfaceInstance,
+    viewport: ViewportId,
     mount: Option<SurfaceMount>,
     placement: Option<ViewportPlacement>,
     title: Option<String>,
     title_item: Option<ItemId>,
 }
 
-impl PendingPopOutPlacement {
+impl PopOutPlacement {
     fn new(placement: ViewportPlacement) -> Self {
+        let mut sync = PlacementSync::default();
+        sync.request(placement, false);
         Self {
-            placement,
+            sync,
             restore_requested: false,
         }
     }
@@ -65,10 +75,11 @@ impl PendingPopOutPlacement {
 
 impl EguiDockWorkspace {
     pub(super) fn pop_out_surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
-        self.dockspace
-            .surfaces()
-            .into_iter()
-            .filter(|&sid| self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut))
+        self.dockspace.surfaces_iter().filter(|&sid| {
+            // Immediate viewports need a final pass to deliver their Close commands.
+            self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut)
+                && (!self.closes.retiring_children() || self.hosted_pop_outs.contains_key(&sid))
+        })
     }
 
     pub(super) fn show_pop_out(
@@ -117,8 +128,8 @@ impl EguiDockWorkspace {
         let mut builder =
             pop_out_viewport_builder(&title, initial_placement, host_scale, fallback_bounds);
         if let Some(InitialPopOutPlacement::Saved(placement)) = initial_placement {
-            self.pending_placement_updates
-                .insert(sid, PendingPopOutPlacement::new(placement));
+            self.placement_sync
+                .insert(sid, PopOutPlacement::new(placement));
         }
         if !embed
             && initial_placement.is_some()
@@ -147,7 +158,11 @@ impl EguiDockWorkspace {
                 .collapsible(false)
                 .enabled(ui.is_enabled())
                 .default_pos(position);
-            if let Some(pending) = self.pending_placement_updates.remove(&sid) {
+            if let Some(pending) = self
+                .placement_sync
+                .remove(&sid)
+                .and_then(|p| p.sync.pending())
+            {
                 let (pos, size, maximized) =
                     placement_to_egui_rect(pending.placement, host_scale, fallback_bounds);
                 let (pos, size) = if maximized {
@@ -279,6 +294,9 @@ impl EguiDockWorkspace {
                             state.visible,
                             state.native_configured,
                         );
+                        if !state.native_configured {
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        }
                     }
                     let _ = class;
                     self.render_provisional(&prov, ghost_ui, viewer);
@@ -293,10 +311,10 @@ impl EguiDockWorkspace {
         ui: &mut Ui,
         viewer: &mut impl PaneViewer,
     ) {
+        let preview_item = self.preview.live_item();
         if !prov.visible
-            || prov
-                .preview_item
-                .is_some_and(|item| !self.mark_item_rendered(ui.ctx(), item))
+            || self.preview.omit_source() != preview_item
+            || preview_item.is_some_and(|item| !self.mark_item_rendered(ui.ctx(), item))
         {
             return;
         }
@@ -305,7 +323,7 @@ impl EguiDockWorkspace {
         if rect.width() <= 4.0 || rect.height() <= 4.0 {
             return;
         }
-        let fill = if prov.preview_item.is_some() {
+        let fill = if preview_item.is_some() {
             style.theme.surfaces.pane
         } else {
             style.theme.overlays.floating_preview_fill
@@ -329,7 +347,7 @@ impl EguiDockWorkspace {
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         content.set_clip_rect(inner.intersect(ui.clip_rect()));
-        viewer.provisional_preview_ui(&mut content, &prov.title, prov.preview_item);
+        viewer.provisional_preview_ui(&mut content, &prov.title, preview_item);
     }
 
     fn render_embedded_header(
@@ -421,7 +439,7 @@ impl EguiDockWorkspace {
                 &style,
             )
         {
-            let _ = self.request_close(scope, viewer);
+            let _ = self.request_interactive_close(scope, viewer);
         }
         if interactive && drag.dragged_by(PointerButton::Primary) {
             drag.drag_delta()
@@ -431,7 +449,15 @@ impl EguiDockWorkspace {
     }
 
     fn title_item(&self, surface: SurfaceId) -> Option<ItemId> {
-        self.dockspace.active_items(surface).into_iter().next()
+        self.dockspace.first_active_item(surface)
+    }
+
+    pub(super) fn surface_instance(&self, id: SurfaceId) -> SurfaceInstance {
+        self.hosted_pop_outs
+            .get(&id)
+            .map_or(SurfaceInstance(id, self.host_session.generation()), |h| {
+                h.instance
+            })
     }
 
     pub(super) fn surviving_pop_out(&self, surface: SurfaceId) -> bool {
@@ -439,13 +465,46 @@ impl EguiDockWorkspace {
             && self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut)
     }
 
+    fn new_window_instance(&mut self, surface: SurfaceId) -> SurfaceInstance {
+        self.next_window = self
+            .next_window
+            .checked_add(1)
+            .expect("window generation exhausted");
+        SurfaceInstance(surface, self.next_window)
+    }
+
+    pub(super) fn pop_out_viewports(&self) -> Vec<ViewportId> {
+        // A queued close still refers to a live custom window. A queued open has no handle yet.
+        let preview = if self.host_effects.is_some() {
+            self.hosted_provisional.map(|(_, viewport)| viewport)
+        } else {
+            self.provisional
+                .as_ref()
+                .map(|p| self.viewport_id(p.surface))
+        };
+        self.hosted_pop_outs
+            .values()
+            .map(|window| window.viewport)
+            .chain(preview)
+            .collect()
+    }
+
     pub(super) fn record_hosted_window(&mut self, surface: SurfaceId) {
         match self.dockspace.surface_kind(surface) {
-            Some(SurfaceKind::Provisional) => self.hosted_provisional = Some(surface),
+            Some(SurfaceKind::Provisional) => {
+                let viewport = self.viewport_id(surface);
+                if let Some((_, previous)) = &mut self.hosted_provisional {
+                    *previous = viewport;
+                } else {
+                    self.hosted_provisional = Some((self.new_window_instance(surface), viewport));
+                }
+            }
             Some(SurfaceKind::PopOut) => {
+                let viewport = self.viewport_id(surface);
                 let placement = self.dockspace.surface_viewport_placement(surface);
                 let mount = self.surface_mounts.get(&surface).copied();
                 if let Some(hosted) = self.hosted_pop_outs.get_mut(&surface) {
+                    hosted.viewport = viewport;
                     hosted.mount = mount;
                     if self.host_effects.is_none() {
                         hosted.placement = placement;
@@ -458,9 +517,12 @@ impl EguiDockWorkspace {
                 } else {
                     None
                 };
+                let instance = self.new_window_instance(surface);
                 self.hosted_pop_outs.insert(
                     surface,
                     HostedPopOut {
+                        instance,
+                        viewport,
                         mount,
                         placement,
                         title,
@@ -477,13 +539,19 @@ impl EguiDockWorkspace {
             match *effect {
                 DockEffect::CloseSurface { surface } => {
                     self.hosted_pop_outs.remove(&surface);
-                    self.hosted_provisional.take_if(|sid| *sid == surface);
+                    self.hosted_provisional
+                        .take_if(|(slot, _)| slot.0 == surface);
+                }
+                DockEffect::UpdateSurfacePlacement { surface, placement } => {
+                    if let Some(window) = self.hosted_pop_outs.get_mut(&surface) {
+                        window.placement = Some(placement);
+                    }
+                }
+                DockEffect::UpdateSurfaceTitle { surface, ref title } => {
+                    self.record_window_title(surface, title.as_deref());
                 }
                 DockEffect::OpenSurface { surface, .. }
-                | DockEffect::UpdateSurfacePlacement { surface, .. }
-                | DockEffect::UpdateSurfaceTitle { surface, .. }
                 | DockEffect::CreateProvisionalSurface { surface, .. } => {
-                    self.hosted_pop_outs.remove(&surface);
                     self.record_hosted_window(surface);
                 }
                 _ => {}
@@ -495,102 +563,90 @@ impl EguiDockWorkspace {
         // Reset effects describe the previous core tree, which can differ from
         // the windows the host saw. Rebuild the diff from the durable surfaces.
         self.collect_core_events();
-        let mut focus = self.dockspace.drain_effects();
-        focus.retain(|effect| match *effect {
-            DockEffect::FocusItem { surface, item } => self
-                .dockspace
-                .item_location(item)
-                .is_some_and(|location| location.visible && location.surface == surface),
-            DockEffect::ActivateSurface { surface } => {
-                self.dockspace.surface_kind(surface).is_some()
-            }
-            _ => false,
-        });
-        self.provisional = None;
-        self.pop_out_titles.clear();
-        self.initial_pop_out_placements.clear();
-        let pending = std::mem::take(&mut self.pending_placement_updates);
-        let mut mounts = std::mem::take(&mut self.surface_mounts);
-        let primary_mount = mounts.remove(&self.bound_primary);
-        mounts.retain(|&sid, _| self.surviving_pop_out(sid));
-        self.bound_primary = self.dockspace.primary_surface();
-        if let Some(mount) = primary_mount {
-            mounts.insert(self.bound_primary, mount);
-        }
-        self.surface_mounts = mounts;
-
-        if let Some(effects) = &mut self.host_effects {
-            effects.clear();
-            if let Some(surface) = self.hosted_provisional {
-                effects.push(DockEffect::CloseSurface { surface });
-            }
-            for (&surface, hosted) in &self.hosted_pop_outs {
-                if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
-                    effects.push(DockEffect::CloseSurface { surface });
-                } else if let Some(mount) = hosted.mount {
-                    self.surface_mounts.insert(surface, mount);
-                }
-            }
-        } else {
-            // Immediate viewports retire when omitted from the next show pass.
-            self.hosted_pop_outs.retain(|&surface, _| {
-                self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut)
+        let pending = std::mem::take(&mut self.placement_sync);
+        let ghost = self
+            .hosted_provisional
+            .map(|(instance, _)| ExistingWindowSlot {
+                instance,
+                state: WindowSlotState::Ready,
+                kind: SurfaceKind::Provisional,
+                handle: DeliveredWindow {
+                    mount: None,
+                    title: None,
+                    title_item: None,
+                    placement: None,
+                },
             });
+        let windows = self
+            .hosted_pop_outs
+            .iter()
+            .map(|(&id, window)| ExistingWindowSlot {
+                instance: window.instance,
+                state: WindowSlotState::Ready,
+                kind: SurfaceKind::PopOut,
+                handle: DeliveredWindow {
+                    mount: window.mount,
+                    title: window.title.as_deref(),
+                    title_item: window.title_item,
+                    placement: window.placement.filter(|_| {
+                        self.host_effects.is_some()
+                            || pending.get(&id).is_none_or(|p| p.sync.pending().is_none())
+                    }),
+                },
+            });
+        let mut plan = ReconcilePlan::diff(&self.dockspace, ghost.into_iter().chain(windows));
+        if self.closes.retiring_children() {
+            plan.open.clear();
+            plan.retire.extend(
+                plan.rebind
+                    .drain(..)
+                    .map(|slot| (slot, dockspace_host::session::RetireReason::Shutdown)),
+            );
         }
-
-        self.dockspace.emit_open_pop_out_effects();
-        for effect in self.dockspace.drain_effects() {
-            let DockEffect::OpenSurface {
-                surface,
-                placement,
-                title,
-            } = effect
-            else {
-                continue;
-            };
-            self.set_pop_out_title(surface, title.clone());
-            let Some(previous) = self.hosted_pop_outs.get_mut(&surface) else {
-                self.initial_pop_out_placements.insert(
-                    surface,
-                    placement.map_or(
-                        InitialPopOutPlacement::DefaultSize,
-                        InitialPopOutPlacement::Saved,
-                    ),
-                );
-                if let Some(effects) = &mut self.host_effects {
-                    effects.push(DockEffect::OpenSurface {
-                        surface,
-                        placement,
-                        title,
-                    });
-                }
-                continue;
-            };
-            let title_changed = previous.title != title
-                || (title.is_none()
-                    && previous.title_item
-                        != self.dockspace.active_items(surface).into_iter().next());
-            if let Some(effects) = &mut self.host_effects
-                && title_changed
-            {
-                effects.push(DockEffect::UpdateSurfaceTitle { surface, title });
+        let mut effects = Vec::new();
+        plan.rebuild_effects(&mut self.dockspace, &mut effects);
+        self.provisional = None;
+        self.initial_pop_out_placements.clear();
+        let primary_mount = self.surface_mounts.remove(&self.bound_primary);
+        self.bound_primary = self.dockspace.primary_surface();
+        self.surface_mounts.clear();
+        self.pop_out_titles.clear();
+        for slot in &plan.rebind {
+            let id = slot.instance.0;
+            if let Some(mount) = slot.handle.mount {
+                self.surface_mounts.insert(id, mount);
             }
-            if let Some(placement) = placement {
-                if previous.placement != Some(placement) || pending.contains_key(&surface) {
-                    if let Some(effects) = &mut self.host_effects {
-                        effects.push(DockEffect::UpdateSurfacePlacement { surface, placement });
-                    } else {
-                        self.pending_placement_updates
-                            .insert(surface, PendingPopOutPlacement::new(placement));
-                    }
+            if let Some(title) = slot.handle.title {
+                self.pop_out_titles.insert(id, title.to_owned());
+            }
+        }
+        if let Some(mount) = primary_mount {
+            self.surface_mounts.insert(self.bound_primary, mount);
+        }
+        if let Some(queue) = &mut self.host_effects {
+            queue.clear();
+        } else {
+            self.hosted_provisional = None;
+        }
+        for (&id, hosted) in &mut self.hosted_pop_outs {
+            if self.dockspace.surface_viewport_placement(id).is_none() {
+                hosted.placement = None;
+            }
+        }
+        // Retirements describe old instances. They must never clear a new primary mount.
+        effects.retain(|effect| {
+            if let DockEffect::CloseSurface { surface } = *effect {
+                if let Some(queue) = &mut self.host_effects {
+                    queue.push(effect.clone());
+                } else {
+                    self.hosted_pop_outs.remove(&surface);
                 }
+                false
             } else {
-                // No placement means relinquish the old correction and let the
-                // host report its current frame. There is no move to send.
-                previous.placement = None;
+                true
             }
-        }
-        self.apply_core_effects(focus);
+        });
+        self.apply_core_effects(effects);
     }
 
     fn collect_core_events(&mut self) {
@@ -613,6 +669,11 @@ impl EguiDockWorkspace {
     }
 
     fn apply_core_effects(&mut self, effects: Vec<DockEffect>) {
+        let version = self.dockspace.version();
+        if self.scroll_pruned_at != Some(version) {
+            prune_node_map(&self.dockspace, &mut self.tab_scroll_offsets);
+            self.scroll_pruned_at = Some(version);
+        }
         self.discard_stale_cross_viewport_drop();
         for effect in effects {
             if let Some(effects) = &mut self.host_effects {
@@ -645,8 +706,21 @@ impl EguiDockWorkspace {
                         self.pending_cross_viewport_drop = None;
                         self.dockspace.cancel_drag();
                     }
-                    self.middle_tab_press
-                        .take_if(|press| press.surface == surface);
+                    if self
+                        .middle_tab_press
+                        .captured()
+                        .is_some_and(|p| p.surface == surface)
+                    {
+                        self.middle_tab_press.cancel();
+                    }
+                    if self
+                        .tab_press
+                        .captured()
+                        .or(self.tab_press.last_click())
+                        .is_some_and(|p| p.target.surface == surface)
+                    {
+                        self.tab_press.cancel();
+                    }
                     self.last_layouts.remove(&surface);
                     self.surface_metrics.remove(&surface);
                     if let Some(viewport) = self
@@ -672,13 +746,14 @@ impl EguiDockWorkspace {
                     self.pending_focus_items.remove(&surface);
                     self.pop_out_titles.remove(&surface);
                     self.initial_pop_out_placements.remove(&surface);
-                    self.pending_placement_updates.remove(&surface);
+                    self.placement_sync.remove(&surface);
                     if self
                         .provisional
                         .as_ref()
                         .is_some_and(|p| p.surface == surface)
                     {
                         self.provisional = None;
+                        self.preview.release();
                     }
                 }
                 DockEffect::CreateProvisionalSurface {
@@ -686,6 +761,10 @@ impl EguiDockWorkspace {
                     bounds,
                     title,
                 } => {
+                    self.preview.release();
+                    if let Some(source) = self.dockspace.active_drag_source() {
+                        self.preview.acquire(&self.dockspace, source, None);
+                    }
                     self.provisional = Some(ProvisionalViewportState {
                         surface,
                         bounds,
@@ -693,7 +772,6 @@ impl EguiDockWorkspace {
                             Gesture::Drag { title, .. } => title.clone(),
                             _ => String::new(),
                         }),
-                        preview_item: self.provisional_preview_item(),
                         visible: true,
                         #[cfg(feature = "native-multiview")]
                         native_configured: false,
@@ -709,12 +787,15 @@ impl EguiDockWorkspace {
                 DockEffect::UpdateSurfacePlacement { surface, placement } => {
                     if let Some(initial) = self.initial_pop_out_placements.get_mut(&surface) {
                         *initial = InitialPopOutPlacement::Saved(placement);
-                    } else {
-                        self.pending_placement_updates
-                            .insert(surface, PendingPopOutPlacement::new(placement));
+                    } else if self.host_effects.is_none() {
+                        self.placement_sync
+                            .insert(surface, PopOutPlacement::new(placement));
                     }
                 }
                 DockEffect::UpdateSurfaceTitle { surface, title } => {
+                    if self.host_effects.is_none() {
+                        self.record_window_title(surface, title.as_deref());
+                    }
                     self.set_pop_out_title(surface, title);
                 }
                 DockEffect::SetSurfaceVisible { surface, visible } => {
@@ -722,6 +803,10 @@ impl EguiDockWorkspace {
                         && prov.surface == surface
                     {
                         prov.visible = visible;
+                        self.preview.release();
+                        if visible && let Some(source) = self.dockspace.active_drag_source() {
+                            self.preview.acquire(&self.dockspace, source, None);
+                        }
                     }
                 }
                 DockEffect::SetSurfacePassthrough { .. } => {}
@@ -744,13 +829,12 @@ impl EguiDockWorkspace {
         }
     }
 
-    fn provisional_preview_item(&self) -> Option<ItemId> {
-        let mut visible = self
-            .drag_source_items()
-            .into_iter()
-            .filter(|item| self.dockspace.is_item_open(*item));
-        let first = visible.next()?;
-        visible.next().is_none().then_some(first)
+    fn record_window_title(&mut self, surface: SurfaceId, title: Option<&str>) {
+        let item = self.title_item(surface);
+        if let Some(window) = self.hosted_pop_outs.get_mut(&surface) {
+            window.title = title.map(str::to_owned);
+            window.title_item = item;
+        }
     }
 
     fn set_pop_out_title(&mut self, surface: SurfaceId, title: Option<String>) {
@@ -776,15 +860,18 @@ impl EguiDockWorkspace {
         host_reports_frames: bool,
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) -> bool {
-        let Some(pending) = self.pending_placement_updates.get_mut(&surface) else {
+        let Some(pending) = self.placement_sync.get_mut(&surface) else {
             return false;
         };
-        let placement = pending.placement;
+        let Some(write) = pending.sync.pending() else {
+            return false;
+        };
+        let placement = write.placement;
         #[cfg(feature = "native-multiview")]
         if let Some(handles) = handles {
             match apply_native_viewport_placement(vid, placement, handles) {
                 NativePlacementUpdate::Applied(placement) => {
-                    self.pending_placement_updates.remove(&surface);
+                    pending.sync.acknowledge(write, true);
                     let _ = self.dockspace.record_viewport_placement(surface, placement);
                     return true;
                 }
@@ -835,7 +922,7 @@ impl EguiDockWorkspace {
             ViewportCommand::InnerSize((size - frame_size).max(Vec2::splat(1.0))),
         );
         ctx.send_viewport_cmd_to(vid, ViewportCommand::Maximized(maximized));
-        self.pending_placement_updates.remove(&surface);
+        pending.sync.acknowledge(write, true);
         if host_reports_frames
             && let Some(corrected) =
                 EguiScale::current(ctx).placement(Rect::from_min_size(pos, size), placement.state)
@@ -858,16 +945,20 @@ impl EguiDockWorkspace {
         let ppp = ctx.pixels_per_point();
         let previous = self.dockspace.surface_viewport_placement(surface);
         let egui_placement = || ctx.input(|i| viewport_placement_from_egui(i.viewport(), ppp));
-        let fallback = || {
-            egui_placement().map(|placement| {
-                if placement.state == ViewportWindowState::Maximized {
-                    previous
-                        .unwrap_or(placement)
-                        .with_state(ViewportWindowState::Maximized)
-                } else {
-                    placement
+        let mut fallback = || {
+            let placement = egui_placement()?;
+            let sync = &mut self.placement_sync.entry(surface).or_default().sync;
+            // A native restore may have clamped or rescaled the desired placement.
+            if let Some(previous) = previous
+                && sync.applied().is_none_or(|w| w.placement != previous)
+            {
+                sync.request(previous, false);
+                if let Some(write) = sync.pending() {
+                    sync.acknowledge(write, true);
                 }
-            })
+            }
+            sync.observe(placement, false)
+                .or_else(|| previous.is_none().then_some(placement))
         };
         #[cfg(feature = "native-multiview")]
         let placement = match handles.map_or(NativePlacementResult::Unavailable, |h| {
@@ -903,50 +994,30 @@ impl EguiDockWorkspace {
         if self.dockspace.surface_kind(surface) != Some(SurfaceKind::PopOut) {
             return true;
         }
-        let visible = |item: &ItemId| self.dockspace.is_item_open(*item);
-        let moved = match source {
-            DragSource::Tab {
-                key: TabKey::Item(item),
-                ..
-            } => usize::from(visible(&item)),
-            DragSource::Tab {
-                key: TabKey::Layout(node),
-                ..
-            }
-            | DragSource::Pane(node)
-            | DragSource::Tabs(node) => self
-                .dockspace
-                .items_in_node(node)
-                .iter()
-                .filter(|item| visible(item))
-                .count(),
-            DragSource::Floating(id) => {
-                self.dockspace.floating_root(surface, id).map_or(0, |root| {
-                    self.dockspace
-                        .items_in_root(root)
-                        .iter()
-                        .filter(|item| visible(item))
-                        .count()
-                })
-            }
-            DragSource::Root(root) => self
-                .dockspace
-                .items_in_root(root)
-                .iter()
-                .filter(|item| visible(item))
-                .count(),
-        };
-        self.dockspace
-            .all_items()
-            .into_iter()
-            .filter(|&item| {
-                self.dockspace
-                    .item_location(item)
-                    .is_some_and(|location| location.surface == surface && location.visible)
+
+        let mut moved = 0usize;
+        if self
+            .dockspace
+            .visit_drag_source_items(source, |item| {
+                moved += usize::from(self.dockspace.is_item_open(item));
+                ControlFlow::<()>::Continue(())
             })
-            .take(moved + 1)
-            .count()
-            > moved
+            .is_err()
+        {
+            return false;
+        }
+        let mut remaining = moved;
+        self.dockspace
+            .visit_scope_items(CloseScope::Surface(surface), |item| {
+                if self.dockspace.is_item_open(item) {
+                    if remaining == 0 {
+                        return ControlFlow::Break(());
+                    }
+                    remaining -= 1;
+                }
+                ControlFlow::Continue(())
+            })
+            .is_ok_and(|flow| flow.is_break())
     }
 }
 

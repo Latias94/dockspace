@@ -1,4 +1,4 @@
-//! Third-party terminal UI adapter proving `dockspace` v0.4.0 + `dockspace_chrome`
+//! Third-party terminal UI adapter proving `dockspace` + `dockspace_chrome`
 //! work effortlessly outside GPU UI toolkits with `#![forbid(unsafe_code)]`.
 
 use std::borrow::Cow;
@@ -10,11 +10,20 @@ use dockspace::{
     DockLayout, DockNode, DockPolicy, DockRoot, DockSide, DockSurface, Dockspace, DragModifiers,
     DragSource, DragUpdate, EdgeDockSpec, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
     LogicalPoint, LogicalRect, LogicalSize, MAIN_ROOT, MAIN_SURFACE, NodeId, RootId, SolvedTree,
-    SurfaceHitOwner, SurfaceLayout, TabKey, TabMemberInfo,
+    SurfaceLayout, TabKey, TabMemberInfo, ZoomTarget,
 };
 use dockspace_chrome::{
-    PopupMenuConfig, PopupMenuHit, PopupMenuRequest, SolvedPopupMenu, SolvedTabStrip, TabDropHit,
-    TabMeasurement, TabStripConfig, TabStripHit, TabStripRequest,
+    ChromeSurfaceState, MeasuredTabStrip, OverflowPopup, PopupMenuConfig, PopupMenuRequest,
+    PopupNavigation, SolvedPopupMenu, SolvedTabStrip, SurfaceHit, SurfaceHitKind as Hit,
+    SurfaceHitOptions, TabDropHit, TabMeasurement, TabStripConfig, TabStripHit, TabStripRequest,
+};
+use dockspace_host::{
+    chrome_input::{
+        ChromeEvent, ChromeInputConfig, ChromeInputStateMachine, ChromeIntent,
+        ChromePressTarget as Target, PopupKey,
+    },
+    press::{Button, PointerSample, PressPolicy, SlopMetric},
+    session::{CoreBinding, HostSession, SessionStamp, SurfaceInstance},
 };
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
@@ -25,6 +34,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use std::cell::OnceCell;
 
 /// Logical width allocated per terminal column.
 pub const CELL_WIDTH: f64 = 20.0;
@@ -142,20 +152,22 @@ pub fn logical_point_to_cell(point: LogicalPoint) -> (u16, u16) {
     (col, row)
 }
 
-/// Complete `ratatui` docking application powered by `dockspace` v0.4.0 + `dockspace_chrome`.
+/// Complete `ratatui` docking application powered by `dockspace` + `dockspace_chrome`.
 pub struct RatatuiDockApp {
     dockspace: Dockspace,
     panes: BTreeMap<ItemId, DemoPane>,
-    tab_scrolls: BTreeMap<NodeId, f64>,
+    chrome: ChromeSurfaceState,
+    input: ChromeInputStateMachine,
+    binding: CoreBinding,
+    session: HostSession,
     last_layout: Option<SurfaceLayout>,
-    last_strips: BTreeMap<NodeId, SolvedTabStrip>,
+    last_strips: OnceCell<BTreeMap<NodeId, SolvedTabStrip>>,
     last_dock_area: Rect,
     epoch: Instant,
     redraw_requested: bool,
     modal_open: bool,
-    overflow_popup: Option<(NodeId, SolvedPopupMenu)>,
     status_note: String,
-    armed_tab: Option<(NodeId, TabKey, LogicalPoint)>,
+    focused_splitter: Option<dockspace::SplitterId>,
 }
 
 impl RatatuiDockApp {
@@ -245,19 +257,28 @@ impl RatatuiDockApp {
             terminal_layout_config(),
         )?;
         Ok(Self {
+            binding: CoreBinding::capture(&dockspace),
             dockspace,
             panes,
-            tab_scrolls: BTreeMap::new(),
+            chrome: ChromeSurfaceState::default(),
+            session: HostSession::default(),
+            input: ChromeInputStateMachine::new(ChromeInputConfig {
+                press: PressPolicy {
+                    slop: SlopMetric::Euclidean(CELL_WIDTH),
+                    ..PressPolicy::default()
+                },
+                scroll_step: CELL_WIDTH * 6.0,
+            }),
             last_layout: None,
-            last_strips: BTreeMap::new(),
+            last_strips: OnceCell::new(),
             last_dock_area: Rect::default(),
             epoch: Instant::now(),
             redraw_requested: true,
             modal_open: false,
-            overflow_popup: None,
+            focused_splitter: None,
+
             status_note:
                 "Click/drag tabs & splitters | [b] bottom dock [m] modal [r] reset [q] quit".into(),
-            armed_tab: None,
         })
     }
 
@@ -288,14 +309,25 @@ impl RatatuiDockApp {
     /// Returns the currently open tab-overflow popup menu, if any.
     #[must_use]
     pub fn overflow_popup(&self) -> Option<(NodeId, &SolvedPopupMenu)> {
-        self.overflow_popup
-            .as_ref()
-            .map(|(node, menu)| (*node, menu))
+        self.chrome.popup().map(|p| (p.node, &p.menu))
+    }
+
+    fn sync_session(&mut self) {
+        let binding = CoreBinding::capture(&self.dockspace);
+        if binding != self.binding {
+            self.binding = binding;
+            self.session.advance();
+            self.focused_splitter = None;
+            self.last_layout = None;
+            self.last_strips.take();
+            self.chrome = ChromeSurfaceState::default();
+            self.redraw_requested = true;
+        }
     }
 
     /// Cancels any active drag, resize, or armed-tab gesture cleanly.
     pub fn cancel_active_gestures(&mut self) {
-        self.armed_tab = None;
+        self.dispatch(ChromeEvent::Cancel);
         self.dockspace.cancel_all_gestures();
         self.redraw_requested = true;
         self.drain_sync();
@@ -305,7 +337,8 @@ impl RatatuiDockApp {
     pub fn toggle_modal(&mut self) {
         self.modal_open = !self.modal_open;
         if self.modal_open {
-            self.overflow_popup = None;
+            self.chrome.close_popup();
+            self.focused_splitter = None;
             self.cancel_active_gestures();
         }
         self.redraw_requested = true;
@@ -365,6 +398,7 @@ impl RatatuiDockApp {
 
     /// Solves the current frame's layout and tab strips for `dock_area`.
     pub fn solve(&mut self, dock_area: Rect) -> Result<SurfaceLayout, DockError> {
+        self.sync_session();
         self.last_dock_area = dock_area;
         let bounds = rect_to_logical(dock_area);
         let surface = self.dockspace.primary_surface();
@@ -372,30 +406,34 @@ impl RatatuiDockApp {
             self.dockspace
                 .solve_frame(surface, bounds, LayoutDirection::Ltr, &TerminalMetrics)?;
         let strip_cfg = terminal_tab_strip_config();
-        let mut strips = BTreeMap::new();
+        self.last_strips.take();
+        self.chrome
+            .prune_nodes(|node| self.dockspace.has_tabs(node));
         for tabs in solved.all_tabs() {
             if let Some(header) = tabs.header_bounds {
-                let offset = self.tab_scrolls.get(&tabs.node).copied().unwrap_or(0.0);
-                let strip = TabStripRequest::new(header, &tabs.members)
-                    .direction(solved.direction)
-                    .scroll_offset(offset)
+                let measured: MeasuredTabStrip = TabStripRequest::new(header, &tabs.members)
                     .config(strip_cfg)
-                    .solve(|member| {
+                    .measure(|member| {
                         TabMeasurement::new(
                             label_width(&self.member_title(member)) as f64 * CELL_WIDTH,
                         )
-                        .with_closable(self.tab_can_close(member.key))
+                        .with_closable(self.dockspace.can_close_tab(tabs.node, member.key))
                     });
-                self.tab_scrolls.insert(tabs.node, strip.scroll_offset);
-                strips.insert(tabs.node, strip);
+                self.chrome.set_measured(tabs.node, measured);
+                self.chrome
+                    .reproject(surface, tabs.node, header, solved.direction);
             }
         }
-        self.last_strips = strips;
-
-        self.overflow_popup = self.overflow_popup.take().and_then(|(node, popup)| {
-            self.build_overflow_popup(&solved, node, Some(popup.scroll_offset))
-        });
-
+        if let Some(popup) = self.chrome.popup() {
+            let nav: &PopupNavigation<TabKey> = self.chrome.navigation();
+            if let Some(menu) =
+                self.build_overflow_popup(&solved, popup.node, Some(nav.scroll_offset()))
+            {
+                self.chrome.update_popup(menu.bounds, menu);
+            } else {
+                self.chrome.close_popup();
+            }
+        }
         self.last_layout = Some(solved.clone());
         self.redraw_requested = false;
         self.drain_sync();
@@ -404,17 +442,64 @@ impl RatatuiDockApp {
 
     /// Returns the most recently solved tab strips keyed by `Tabs` container node.
     #[must_use]
-    pub const fn last_strips(&self) -> &BTreeMap<NodeId, SolvedTabStrip> {
-        &self.last_strips
+    pub fn last_strips(&self) -> &BTreeMap<NodeId, SolvedTabStrip> {
+        // Materialize the inspection map only when requested by a caller.
+        self.last_strips.get_or_init(|| {
+            self.last_layout
+                .iter()
+                .flat_map(|l| l.all_tabs())
+                .filter(|t| t.header_bounds.is_some())
+                .filter_map(|t| Some((t.node, self.chrome.strip(t.node)?.clone())))
+                .collect()
+        })
     }
 
     /// Routes terminal input shared by the interactive loop and headless hosts.
     pub fn handle_event(&mut self, event: Event) -> Result<(), DockError> {
+        self.sync_session();
         match event {
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release && self.chrome.popup().is_some() =>
+            {
+                let key = match key.code {
+                    KeyCode::Up => PopupKey::Previous,
+                    KeyCode::Down => PopupKey::Next,
+                    KeyCode::Home => PopupKey::First,
+                    KeyCode::End => PopupKey::Last,
+                    KeyCode::Enter => PopupKey::Accept,
+                    KeyCode::Esc => PopupKey::Escape,
+                    _ => return Ok(()),
+                };
+                self.dispatch(ChromeEvent::Popup(key));
+                self.drain_sync();
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Esc => {
-                    self.overflow_popup = None;
+                    self.chrome.close_popup();
                     self.cancel_active_gestures();
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                    if !self.modal_open && !self.has_active_gesture() =>
+                {
+                    if let Some(id) = self.focused_splitter
+                        && let Some(splitter) = self
+                            .last_layout
+                            .as_ref()
+                            .and_then(|l| l.all_splitters().find(|s| s.id == id))
+                    {
+                        let delta = match (splitter.axis, key.code) {
+                            (Axis::Horizontal, KeyCode::Left) => -CELL_WIDTH,
+                            (Axis::Horizontal, KeyCode::Right) => CELL_WIDTH,
+                            (Axis::Vertical, KeyCode::Up) => -CELL_HEIGHT,
+                            (Axis::Vertical, KeyCode::Down) => CELL_HEIGHT,
+                            _ => return Ok(()),
+                        };
+                        self.dispatch(ChromeEvent::Adjust(
+                            id,
+                            dockspace::SplitterAdjustment::Delta(delta),
+                        ));
+                        self.drain_sync();
+                    }
                 }
                 KeyCode::Char('m' | 'M') => self.toggle_modal(),
                 KeyCode::Char('b' | 'B') => self.toggle_bottom_dock(),
@@ -444,10 +529,22 @@ impl RatatuiDockApp {
                 .modal_rect(dock_area)
                 .is_some_and(|modal| modal.contains(cell));
 
+        self.sync_session();
+        let sample = PointerSample { point: pos, now };
         match event.kind {
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
                 let released = matches!(event.kind, MouseEventKind::Up(_));
-                let available = visible && self.overflow_popup.is_none();
+                let available = visible && self.chrome.popup().is_none();
+                if available && !self.has_active_gesture() {
+                    self.dispatch(ChromeEvent::Move(pos));
+                }
+                if released && !self.has_active_gesture() {
+                    if visible {
+                        self.dispatch(ChromeEvent::Up(Button::Primary, sample));
+                    } else {
+                        self.cancel_active_gestures();
+                    }
+                }
                 if let Err(error) = self.observe_left_pointer(pos, available, event.modifiers, now)
                 {
                     self.cancel_active_gestures();
@@ -455,7 +552,7 @@ impl RatatuiDockApp {
                 }
                 if released && self.has_active_gesture() {
                     if available {
-                        self.armed_tab = None;
+                        self.dispatch(ChromeEvent::Up(Button::Primary, sample));
                         let result = if self.dockspace.is_resizing() {
                             self.dockspace.commit_resize().map(|_| ())
                         } else if self.dockspace.is_dragging() {
@@ -473,23 +570,61 @@ impl RatatuiDockApp {
                     }
                 }
             }
-            MouseEventKind::Moved | MouseEventKind::Up(_) if self.has_active_gesture() => {
-                self.cancel_active_gestures();
-            }
-            // Consume wheel events and new presses while a gesture owns the pointer.
-            _ if !visible || self.has_active_gesture() => {}
-            _ if self.overflow_popup.is_some() => self.handle_popup_mouse(event.kind, pos)?,
-            MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(pos),
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let delta = if event.kind == MouseEventKind::ScrollUp {
-                    -4.0 * CELL_WIDTH
+            MouseEventKind::Moved | MouseEventKind::Up(MouseButton::Right) => {
+                if self.has_active_gesture() {
+                    self.cancel_active_gestures();
                 } else {
-                    4.0 * CELL_WIDTH
+                    self.dispatch(ChromeEvent::Cancel);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Middle) if !visible => {
+                self.dispatch(ChromeEvent::Cancel);
+            }
+            _ if !visible || self.has_active_gesture() => {}
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dispatch(ChromeEvent::Down(Button::Primary, sample, None));
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                self.dispatch(ChromeEvent::Down(Button::Middle, sample, None));
+            }
+            MouseEventKind::Up(MouseButton::Middle) => {
+                self.dispatch(ChromeEvent::Up(Button::Middle, sample));
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let sign = if event.kind == MouseEventKind::ScrollUp {
+                    -1.0
+                } else {
+                    1.0
                 };
-                if let Some((node, strip)) = self.hit_topmost_tab_strip(pos) {
-                    let offset = (strip.scroll_offset + delta).clamp(0.0, strip.max_scroll_offset);
-                    self.tab_scrolls.insert(node, offset);
-                    self.redraw_requested = true;
+                if let Some(layout) = &self.last_layout {
+                    let hit: SurfaceHit<'_> =
+                        self.chrome
+                            .hit_test(layout, pos, SurfaceHitOptions::default());
+                    match hit.kind {
+                        Hit::PopupChrome | Hit::PopupRow(..) | Hit::PopupRowClose(..) => {
+                            if let Some(p) = self.chrome.popup()
+                                && let Some(menu) = self.build_overflow_popup(
+                                    layout,
+                                    p.node,
+                                    Some(p.menu.scroll_offset + sign * CELL_HEIGHT),
+                                )
+                            {
+                                self.chrome.update_popup(menu.bounds, menu);
+                                self.redraw_requested = true;
+                            }
+                        }
+                        Hit::TabStrip(node, _) => {
+                            if let Some(strip) = self.chrome.strip(node) {
+                                self.chrome.set_scroll_offset(
+                                    node,
+                                    (strip.scroll_offset + sign * 4.0 * CELL_WIDTH)
+                                        .clamp(0.0, strip.max_scroll_offset),
+                                );
+                                self.redraw_requested = true;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -499,7 +634,7 @@ impl RatatuiDockApp {
     }
 
     fn has_active_gesture(&self) -> bool {
-        self.armed_tab.is_some() || self.dockspace.is_dragging() || self.dockspace.is_resizing()
+        self.dockspace.is_dragging() || self.dockspace.is_resizing()
     }
 
     fn observe_left_pointer(
@@ -516,23 +651,12 @@ impl RatatuiDockApp {
             }
             return Ok(());
         }
-        if available
-            && let Some((node, key, start)) = self.armed_tab
-            && (pos.x() - start.x()).hypot(pos.y() - start.y()) >= CELL_WIDTH
-        {
-            self.armed_tab = None;
-            let _ = self.dockspace.begin_drag(
-                DragSource::Tab { tabs: node, key },
-                LogicalPoint::ZERO,
-                Some((CELL_WIDTH * 24.0, CELL_HEIGHT * 10.0)),
-            );
-        }
         if self.dockspace.is_dragging() {
             let surface = self.dockspace.primary_surface();
             let mut dock_hit = available;
             let mut tab_slot = None;
-            if available && let Some((node, strip)) = self.hit_topmost_tab_strip(pos) {
-                match strip.drop_slot_at(surface, node, pos) {
+            if available {
+                match self.dispatch(ChromeEvent::Hover(PointerSample { point: pos, now })) {
                     TabDropHit::Gap(slot) => tab_slot = Some(slot),
                     TabDropHit::Blocked => dock_hit = false,
                     TabDropHit::Outside => {}
@@ -543,219 +667,175 @@ impl RatatuiDockApp {
             let mut update = DragUpdate::local(surface, pos, bounds, LayoutDirection::Ltr, now);
             update.over_own_chrome = !dock_hit && bounds.contains(pos);
             update.tab_slot = tab_slot;
-            update.modifiers = DragModifiers {
-                suppress_docking: modifiers.contains(KeyModifiers::SHIFT),
-                preserve_group_as_layout_tab: modifiers.contains(KeyModifiers::ALT),
-            };
+            update.modifiers = DragModifiers::from_keys(
+                modifiers.contains(KeyModifiers::SHIFT),
+                modifiers.contains(KeyModifiers::ALT),
+                false,
+            );
             self.dockspace.update_drag(&update, &TerminalMetrics)?;
             self.redraw_requested = true;
         }
         Ok(())
     }
 
-    fn handle_popup_mouse(
-        &mut self,
-        kind: MouseEventKind,
-        pos: LogicalPoint,
-    ) -> Result<(), DockError> {
-        let Some((node, popup)) = &self.overflow_popup else {
-            return Ok(());
-        };
-        let node = *node;
-        match kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if popup.bounds.contains(pos) {
-                    let Some(PopupMenuHit::RowBody(key)) = popup.hit_test(pos) else {
-                        return Ok(());
-                    };
-                    self.dockspace.select_tab(node, key)?;
-                    if let Some(strip) = self.last_strips.get(&node) {
-                        self.tab_scrolls.insert(node, strip.ensure_tab_visible(key));
-                    }
-                }
-                self.overflow_popup = None;
-                self.redraw_requested = true;
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if popup.bounds.contains(pos) => {
-                let delta = if kind == MouseEventKind::ScrollUp {
-                    -CELL_HEIGHT
-                } else {
-                    CELL_HEIGHT
-                };
-                let offset = popup.scroll_offset + delta;
-                self.overflow_popup = self
-                    .last_layout
-                    .as_ref()
-                    .and_then(|layout| self.build_overflow_popup(layout, node, Some(offset)));
-                self.redraw_requested = true;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_left_down(&mut self, pos: LogicalPoint) {
-        let Some(layout) = self.last_layout.clone() else {
-            return;
+    fn dispatch(&mut self, event: ChromeEvent) -> TabDropHit {
+        use ChromeIntent as I;
+        let Some(layout) = &self.last_layout else {
+            return TabDropHit::Blocked;
         };
         let surface = layout.surface;
-
-        let owner = layout.topmost_hit_owner(pos);
-
-        // Front-to-back contained floating windows occlude lower layers completely.
-        if let Some(SurfaceHitOwner::Floating(id)) = owner
-            && let Some(fl) = layout.contained.iter().find(|fl| fl.id == id)
-        {
-            let _ = self.dockspace.bring_floating_to_front(surface, fl.id);
-            self.redraw_requested = true;
-            if let Some(edge) = fl.resize_edge_at(pos) {
-                let _ = self
-                    .dockspace
-                    .begin_floating_resize(surface, fl.id, edge, pos);
-            } else if fl.title_bounds.contains(pos) {
-                let _ = self.dockspace.begin_floating_move(surface, fl.id, pos);
-            } else if fl.content_bounds.contains(pos) {
-                self.handle_tree_left_down(&layout, &fl.tree, pos);
+        let stamp = SessionStamp {
+            session: self.session,
+            instance: SurfaceInstance(surface, 0),
+        };
+        let options = SurfaceHitOptions::default();
+        let popup = self.chrome.popup().is_some();
+        let pressed = if let ChromeEvent::Down(Button::Primary, p, _) = event {
+            let hit = self.chrome.hit_test(layout, p.point, options);
+            self.focused_splitter = if let Hit::Splitter(id) = hit.kind {
+                Some(id)
+            } else {
+                None
+            };
+            Some(hit.kind)
+        } else {
+            None
+        };
+        // Repeated presses of action buttons are independent clicks.
+        let event = match event {
+            ChromeEvent::Down(Button::Primary, p, None)
+                if !matches!(
+                    pressed,
+                    Some(
+                        Hit::Junction(_)
+                            | Hit::Splitter(_)
+                            | Hit::TabStrip(_, TabStripHit::TabBody(_))
+                    )
+                ) =>
+            {
+                ChromeEvent::Down(Button::Primary, p, Some(1))
             }
-            return;
+            _ => event,
+        };
+        let mut intents = Vec::new();
+        self.input.handle(
+            stamp,
+            &mut self.chrome,
+            layout,
+            options,
+            event,
+            &mut intents,
+        );
+        let mut drop_hit = TabDropHit::Blocked;
+        let mut equalized = false;
+        for intent in intents {
+            self.redraw_requested = true;
+            match intent {
+                I::Raise(id) => {
+                    let _ = self.dockspace.bring_floating_to_front(surface, id);
+                }
+                I::Select(node, key) => {
+                    if self.dockspace.select_tab(node, key).is_ok()
+                        && popup
+                        && let Some(strip) = self.chrome.strip(node)
+                    {
+                        self.chrome
+                            .set_scroll_offset(node, strip.ensure_tab_visible(key));
+                    }
+                }
+                I::Close(node, key) => {
+                    if self.dockspace.can_close_tab(node, key) {
+                        let _ = self.dockspace.request_interactive_close(key.close_scope());
+                    }
+                }
+                I::Zoom(node, _) => {
+                    let _ = self.dockspace.toggle_zoom(surface, ZoomTarget::Node(node));
+                }
+                I::Invoke(Target::Collapsed(side)) => {
+                    let _ = self.dockspace.toggle_edge_dock(surface, side);
+                }
+                I::BeginDrag(Target::Strip(tabs, TabStripHit::TabBody(key)), _) => {
+                    let _ = self.dockspace.begin_drag(
+                        DragSource::Tab { tabs, key },
+                        LogicalPoint::ZERO,
+                        Some((CELL_WIDTH * 24.0, CELL_HEIGHT * 10.0)),
+                    );
+                }
+                I::Adjust(id, by) => {
+                    equalized = true;
+                    let _ = self.dockspace.adjust_splitter(
+                        surface,
+                        id,
+                        by,
+                        layout.bounds,
+                        layout.direction,
+                        &TerminalMetrics,
+                    );
+                }
+                I::EqualizeJunction(j) => {
+                    equalized = true;
+                    let _ = self.dockspace.equalize_junction(
+                        surface,
+                        j.clone(),
+                        layout.bounds,
+                        layout.direction,
+                        &TerminalMetrics,
+                    );
+                }
+                I::OpenPopup(node) => {
+                    if let Some(menu) = self.build_overflow_popup(layout, node, None) {
+                        self.chrome.open_popup(OverflowPopup {
+                            node,
+                            frame: menu.bounds,
+                            menu,
+                        });
+                    }
+                }
+                I::Hover(_, slot) => drop_hit = slot,
+                I::Redraw | I::Invoke(_) | I::BeginDrag(..) | I::BeginJunction(..) => {}
+            }
         }
-
-        // Check island handles and content before any docked handles underneath them.
-        for island in [true, false] {
-            if let Some(dock) = layout.edge_docks.iter().rev().find(|dock| {
-                dock.is_island() == island
-                    && dock.open
-                    && dock
-                        .resize_handle
-                        .is_some_and(|handle| handle.contains(pos))
-            }) {
-                let _ = self.dockspace.begin_edge_dock_resize(
+        // Terminal dividers and frame edges capture immediately on down. Only tabs wait for slop.
+        if !popup
+            && !equalized
+            && let Some(kind) = pressed
+            && let ChromeEvent::Down(Button::Primary, p, _) = event
+        {
+            let pos = p.point;
+            let _ = match kind {
+                Hit::FloatingResize(id, edge) => {
+                    self.dockspace.begin_floating_resize(surface, id, edge, pos)
+                }
+                Hit::FloatingTitle(id) => self.dockspace.begin_floating_move(surface, id, pos),
+                Hit::EdgeDockResize(side) => self.dockspace.begin_edge_dock_resize(
                     surface,
-                    dock.side,
+                    side,
                     pos,
                     layout.bounds,
                     layout.direction,
                     &TerminalMetrics,
-                );
-                self.redraw_requested = true;
-                return;
-            }
-            if let Some(dock) = layout
-                .edge_docks
-                .iter()
-                .find(|dock| dock.is_island() == island && Some(dock.owner()) == owner)
-            {
-                if dock
-                    .collapsed_strip_bounds
-                    .is_some_and(|strip| strip.contains(pos))
-                {
-                    if dock.can_expand() {
-                        let _ = self.dockspace.toggle_edge_dock(surface, dock.side);
-                        self.redraw_requested = true;
-                    }
-                } else if let Some(tree) = &dock.tree {
-                    self.handle_tree_left_down(&layout, tree, pos);
-                }
-                return;
-            }
-        }
-        if owner == Some(SurfaceHitOwner::Main)
-            && let Some(main) = &layout.main
-        {
-            self.handle_tree_left_down(&layout, main, pos);
-        }
-    }
-
-    fn handle_tree_left_down(
-        &mut self,
-        layout: &SurfaceLayout,
-        tree: &SolvedTree,
-        pos: LogicalPoint,
-    ) -> bool {
-        if let Some(junction) = tree.junction_at(pos) {
-            let _ = self.dockspace.begin_junction_resize(
-                layout.surface,
-                junction.id.clone(),
-                pos,
-                layout.bounds,
-                layout.direction,
-                &TerminalMetrics,
-            );
-            self.redraw_requested = true;
-            return true;
-        }
-
-        for tabs in &tree.tabs {
-            let Some(strip) = self.last_strips.get(&tabs.node) else {
-                continue;
+                ),
+                Hit::Junction(j) => self.dockspace.begin_junction_resize(
+                    surface,
+                    j.clone(),
+                    pos,
+                    layout.bounds,
+                    layout.direction,
+                    &TerminalMetrics,
+                ),
+                Hit::Splitter(id) => self.dockspace.begin_splitter_resize(
+                    surface,
+                    id,
+                    pos,
+                    layout.bounds,
+                    layout.direction,
+                    &TerminalMetrics,
+                ),
+                _ => return drop_hit,
             };
-            let Some(hit) = strip.hit_test(pos) else {
-                continue;
-            };
-            match hit {
-                TabStripHit::TabBody(key) => {
-                    let _ = self.dockspace.select_tab(tabs.node, key);
-                    self.armed_tab = Some((tabs.node, key, pos));
-                    self.redraw_requested = true;
-                    return true;
-                }
-                TabStripHit::TabClose(key) => {
-                    if self.tab_can_close(key) {
-                        let _ = self.dockspace.request_close(key.close_scope());
-                    }
-                    self.redraw_requested = true;
-                    return true;
-                }
-                TabStripHit::ScrollBackward => {
-                    let cur = self.tab_scrolls.entry(tabs.node).or_insert(0.0);
-                    *cur = (*cur - CELL_WIDTH * 6.0).max(0.0);
-                    self.redraw_requested = true;
-                    return true;
-                }
-                TabStripHit::ScrollForward => {
-                    let cur = self.tab_scrolls.entry(tabs.node).or_insert(0.0);
-                    *cur = (*cur + CELL_WIDTH * 6.0).min(strip.max_scroll_offset);
-                    self.redraw_requested = true;
-                    return true;
-                }
-                TabStripHit::OverflowMenu => {
-                    self.overflow_popup = self.build_overflow_popup(layout, tabs.node, None);
-                    self.redraw_requested = true;
-                    return true;
-                }
-                TabStripHit::Action(_) | TabStripHit::EmptySpace => return true,
-            }
-        }
-
-        if let Some(sp) = tree.splitter_at(pos) {
-            let _ = self.dockspace.begin_splitter_resize(
-                layout.surface,
-                sp.id,
-                pos,
-                layout.bounds,
-                layout.direction,
-                &TerminalMetrics,
-            );
             self.redraw_requested = true;
-            return true;
         }
-
-        false
-    }
-
-    fn hit_topmost_tab_strip(&self, pos: LogicalPoint) -> Option<(NodeId, &SolvedTabStrip)> {
-        let layout = self.last_layout.as_ref()?;
-        let owner = match self.dockspace.active_drag_source() {
-            Some(source) => layout.hit_owner_excluding(pos, source),
-            None => layout.topmost_hit_owner(pos),
-        }?;
-        layout.owner_tree(owner)?.tabs.iter().find_map(|tab| {
-            let strip = self.last_strips.get(&tab.node)?;
-            strip
-                .header_bounds
-                .contains(pos)
-                .then_some((tab.node, strip))
-        })
+        drop_hit
     }
 
     fn build_overflow_popup(
@@ -763,9 +843,9 @@ impl RatatuiDockApp {
         layout: &SurfaceLayout,
         tabs_node: NodeId,
         scroll_offset: Option<f64>,
-    ) -> Option<(NodeId, SolvedPopupMenu)> {
+    ) -> Option<SolvedPopupMenu> {
         let tabs = layout.tabs(tabs_node)?;
-        let anchor = self.last_strips.get(&tabs_node)?.overflow_menu?;
+        let anchor = self.chrome.strip(tabs_node)?.overflow_menu?;
         let label_columns = tabs
             .visible_members()
             .map(|m| label_width(&self.member_title(m)))
@@ -796,11 +876,7 @@ impl RatatuiDockApp {
                 menu = request.scroll_offset(offset).solve();
             }
         }
-        Some((tabs_node, menu))
-    }
-
-    fn tab_can_close(&self, key: TabKey) -> bool {
-        self.dockspace.can_close_scope(key.close_scope()).is_ok()
+        Some(menu)
     }
 
     fn resolve_pending_close(&mut self, decision: CloseDecision) {
@@ -927,7 +1003,7 @@ impl RatatuiDockApp {
                 );
             }
             if let Some(gap) = overlay.tab_gap
-                && let Some(strip) = self.last_strips.get(&gap.tabs_node)
+                && let Some(strip) = self.chrome.strip(gap.tabs_node)
                 && let Some(viewport) = logical_to_rect(strip.viewport, dock_area)
                 && let Some(marker) = strip.gap_bounds(gap.index, CELL_WIDTH, 0.0)
                 && let Some(rect) = logical_to_rect(marker, viewport)
@@ -973,9 +1049,9 @@ impl RatatuiDockApp {
         }
 
         // 4. Open tab-overflow popup menu.
-        if let Some((node, popup)) = &self.overflow_popup
+        if let Some((node, popup)) = self.overflow_popup()
             && let Some(popup_rect) = logical_to_rect(popup.bounds, dock_area)
-            && let Some(tabs) = layout.tabs(*node)
+            && let Some(tabs) = layout.tabs(node)
         {
             frame.render_widget(Clear, popup_rect);
             if popup_rect.height >= 3 {
@@ -994,7 +1070,7 @@ impl RatatuiDockApp {
                 else {
                     continue;
                 };
-                let style = if row.selected {
+                let style = if self.chrome.navigation().highlighted() == Some(&row.key) {
                     Style::default()
                         .bg(Color::Cyan)
                         .fg(Color::Black)
@@ -1050,7 +1126,7 @@ impl RatatuiDockApp {
 
     fn render_tree(&self, frame: &mut Frame<'_>, clip: Rect, tree: &SolvedTree) {
         for tabs in &tree.tabs {
-            if let Some(strip) = self.last_strips.get(&tabs.node) {
+            if let Some(strip) = self.chrome.strip(tabs.node) {
                 self.render_tab_strip(frame, clip, strip, &tabs.members);
             }
         }

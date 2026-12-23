@@ -56,9 +56,9 @@ impl EguiDockWorkspace {
         point: LogicalPoint,
     ) -> Option<&'layout SolvedFloating> {
         layout
-            .contained
-            .iter()
+            .layers()
             .rev()
+            .filter_map(|layer| layer.floating)
             .find(|frame| !self.is_dragged_float(frame.id) && frame.clip_bounds.contains(point))
     }
 
@@ -188,7 +188,10 @@ impl EguiDockWorkspace {
             });
 
         let source = DragSource::Floating(fl.id);
-        let can_dock_back = self.dockspace.can_drag(source).is_ok();
+        let can_dock_back = self
+            .dockspace
+            .can_dock_floating_back(surface, fl.id)
+            .is_ok();
         let can_pop_out = self.can_pop_out_from(surface, source);
         let can_close = self.can_close_scope(CloseScope::Root(fl.root), viewer);
         let title_target = fl.title_target().and_then(|target| match target {
@@ -284,7 +287,7 @@ impl EguiDockWorkspace {
                 .on_hover_cursor(CursorIcon::Grab);
             if let Some((start_local, cur_local)) = resize_drag_points(&drag_resp, avail) {
                 let alt = ui.ctx().input(|i| i.modifiers.alt);
-                if alt && can_dock_back {
+                if alt && self.dockspace.can_drag(source).is_ok() {
                     let (grab_offset, size) = self.drag_geometry_for_source(
                         surface,
                         DragSource::Floating(fl.id),
@@ -449,7 +452,7 @@ impl EguiDockWorkspace {
                 style,
             )
         {
-            let _ = self.request_close(CloseScope::Root(fl.root), viewer);
+            let _ = self.request_interactive_close(CloseScope::Root(fl.root), viewer);
             return;
         }
 
@@ -584,7 +587,7 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
     ) -> String {
         for layout in self.last_layouts.values() {
-            if let Some(fl) = layout.contained.iter().find(|f| f.id == fid) {
+            if let Some(fl) = layout.floating(fid) {
                 if let Some(t) = fl.title.as_deref().filter(|t| !t.is_empty()) {
                     return t.to_owned();
                 }
