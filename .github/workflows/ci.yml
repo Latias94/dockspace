@@ -7,18 +7,29 @@ on:
   pull_request:
     paths-ignore: ["docs/**", "**/*.md"]
   workflow_call:
+    inputs:
+      include_macos:
+        description: Run consolidated macOS arm64 full-matrix verification
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: Run consolidated macOS arm64 full-matrix verification
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
 
 jobs:
   core-and-chrome:
@@ -28,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -37,6 +48,10 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-core-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Format check
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -95,13 +110,9 @@ jobs:
           cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --locked
 
   gpui-adapter:
-    name: gpui_dockspace (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: gpui_dockspace (windows-latest)
+    runs-on: windows-latest
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -109,6 +120,10 @@ jobs:
           components: clippy
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-gpui-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Verify gpui_dockspace dependency boundary
         shell: bash
         run: |
@@ -133,13 +148,12 @@ jobs:
         run: cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml --locked
 
   gpui-kit-adapter:
-    name: gpui_kit_dockspace (${{ matrix.backend }}, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: gpui_kit_dockspace (${{ matrix.backend }}, windows-latest)
+    runs-on: windows-latest
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
         backend: [gpui-pre, gpui-fast]
     steps:
       - uses: actions/checkout@v7.0.1
@@ -150,6 +164,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/gpui_kit_dockspace -> target
+          shared-key: ci-kit-${{ matrix.backend }}-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Verify gpui-pre dependency boundary (official gpui 0.3)
         if: matrix.backend == 'gpui-pre'
         shell: bash
@@ -178,7 +195,7 @@ jobs:
           --features ${{ matrix.backend }},motion,serde,native-multiview,test-support
           --locked
       - name: Build strict gpui_kit_dockspace docs
-        if: matrix.backend == 'gpui-pre' && matrix.os == 'macos-15'
+        if: matrix.backend == 'gpui-pre'
         env:
           RUSTDOCFLAGS: -D warnings
         run: >-
@@ -206,12 +223,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: integration/ratatui-demo -> target
-      - name: Run ratatui-demo tests & smoke check
+          shared-key: ci-ratatui-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Clippy, test & smoke check ratatui-demo
         run: |
+          cargo clippy --manifest-path integration/ratatui-demo/Cargo.toml --all-targets --locked -- -D warnings
           cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml --locked
           cargo run --manifest-path integration/ratatui-demo/Cargo.toml --locked -- --smoke
 
@@ -222,7 +245,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -230,6 +253,10 @@ jobs:
           components: clippy
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-egui-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Clippy egui_dockspace feature matrix
         run: |
           cargo clippy -p egui_dockspace --all-features --all-targets --locked -- -D warnings
@@ -251,3 +278,41 @@ jobs:
           python3 scripts/apply_eframe_patch.py --force
           cargo clippy --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path="integration/eframe-multiview-demo/.patched-eframe"' -- -D warnings
           rm -rf integration/eframe-multiview-demo/.patched-eframe integration/eframe-multiview-demo/Cargo.lock
+
+  macos-full:
+    name: macOS Full Matrix (macos-latest)
+    if: ${{ inputs.include_macos }}
+    runs-on: macos-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - name: Core, Chrome, Host & OS (AppKit) clippy and tests
+        run: |
+          cargo clippy -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --all-targets --locked -- -D warnings
+          cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --locked
+          cargo nextest run -p dockspace_host --no-default-features --locked
+          cargo nextest run --manifest-path crates/dockspace/tests/allocations/Cargo.toml --locked
+      - name: egui_dockspace clippy and tests
+        run: |
+          cargo clippy -p egui_dockspace --all-features --all-targets --locked -- -D warnings
+          cargo nextest run -p egui_dockspace --all-features --locked
+          cargo nextest run -p egui_dockspace --no-default-features --locked
+      - name: gpui_dockspace and gpui-demo clippy and tests
+        run: |
+          cargo clippy -p gpui_dockspace --all-features --all-targets --locked -- -D warnings
+          cargo nextest run -p gpui_dockspace --all-features --locked
+          cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets --locked -- -D warnings
+          cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml --locked
+      - name: Reclaim disk space before standalone gpui_kit_dockspace builds
+        run: rm -rf target crates/dockspace/tests/allocations/target integration/gpui-demo/target
+      - name: gpui_kit_dockspace (gpui-pre & gpui-fast) clippy and tests
+        run: |
+          cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview,test-support --all-targets --locked -- -D warnings
+          cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview,test-support --locked
+          cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --all-targets --locked -- -D warnings
+          cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --locked
+          cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support --locked
