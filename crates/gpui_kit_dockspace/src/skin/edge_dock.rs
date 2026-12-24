@@ -343,21 +343,17 @@ pub(super) fn render_splitter(
         .items_center()
         .justify_center()
         .test_support()
-        .when(
-            splitter.draw_bounds.width() > 0.0 && splitter.draw_bounds.height() > 0.0,
-            |d| {
-                let draw = splitter.draw_bounds;
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px((draw.x() - splitter.hit_bounds.x()) as f32))
-                        .top(px((draw.y() - splitter.hit_bounds.y()) as f32))
-                        .w(px(draw.width() as f32))
-                        .h(px(draw.height() as f32))
-                        .bg(theme.idle),
-                )
-            },
-        )
+        .when_some(splitter.draw_bounds_in_hit_space(), |d, draw| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(draw.x() as f32))
+                    .top(px(draw.y() as f32))
+                    .w(px(draw.width() as f32))
+                    .h(px(draw.height() as f32))
+                    .bg(theme.idle),
+            )
+        })
         .when(splitter.operable && (hovered || active), |d| {
             let accent = if active { theme.active } else { theme.hover };
             d.child(

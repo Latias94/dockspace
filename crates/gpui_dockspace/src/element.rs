@@ -238,6 +238,7 @@ impl FrameGeometry {
 #[derive(Clone, PartialEq)]
 enum Action {
     Dock(DockAction),
+    SurfaceUnzoomFallback(SurfaceId),
     ToggleZoom(NodeId),
     Scroll(NodeId, f64, f64),
     Menu(MenuKind, LogicalRect),
@@ -313,6 +314,21 @@ impl Action {
                     let _ = ws.edit(cx, |core| core.set_edge_dock_mode(surface, side, mode));
                 }
             },
+            Self::SurfaceUnzoomFallback(surface) => {
+                if let Some(handler) = ws.surface_unzoom_handler.clone() {
+                    let weak = cx.weak_entity();
+                    window.defer(cx, move |window, cx| {
+                        if weak
+                            .upgrade()
+                            .is_some_and(|workspace| session.matches(workspace.read(cx), window))
+                        {
+                            handler(surface, window, cx);
+                        }
+                    });
+                } else {
+                    let _ = ws.edit(cx, |core| core.unzoom(surface));
+                }
+            }
             Self::ToggleZoom(node) => ws.toggle_zoom(stamp.surface, node, cx),
             Self::Scroll(node, delta, limit) => {
                 ws.scroll_tabs(node, delta, limit, cx);
@@ -507,14 +523,14 @@ impl Painter<'_> {
                 ));
             }
         }
-        if layout.needs_surface_unzoom_fallback() {
+        if layout.surface_unzoom_fallback_bounds().is_some() {
             buttons.push((
                 HeaderActionId::Zoom,
                 (
                     DockIcon::Minimize,
                     self.style.labels.unzoom.clone(),
                     true,
-                    Action::Dock(DockAction::Unzoom(self.session.stamp.surface)),
+                    Action::SurfaceUnzoomFallback(self.session.stamp.surface),
                 ),
             ));
         }
@@ -585,6 +601,47 @@ impl Painter<'_> {
         }
         self.overlays(layout);
     }
+}
+
+pub(crate) fn surface_unzoom_fallback_bounds(
+    layout: &SurfaceLayout,
+    tab_bar_height: f32,
+    has_dock_back: bool,
+) -> Option<LogicalRect> {
+    if !layout.needs_surface_unzoom_fallback() {
+        return None;
+    }
+    let height = f64::from(tab_bar_height)
+        .max(24.0)
+        .min(layout.main_bounds.height());
+    if !(layout.main_bounds.width() > 0.0 && height > 0.0) {
+        return None;
+    }
+    let rect = LogicalRect::new(
+        layout.main_bounds.x(),
+        layout.main_bounds.y(),
+        layout.main_bounds.width(),
+        height,
+    )
+    .ok()?;
+    let count = if has_dock_back { 2 } else { 1 };
+    let width = (rect.width() / count as f64).clamp(MIN_TITLE_BUTTON_WIDTH, CONTROL_WIDTH);
+    let mut slots = Vec::with_capacity(count);
+    if has_dock_back {
+        slots.push(dockspace_chrome::HeaderActionSlot::new(
+            HeaderActionId::DockBack,
+            width,
+            1,
+        ));
+    }
+    slots.push(dockspace_chrome::HeaderActionSlot::new(
+        HeaderActionId::Zoom,
+        width,
+        1,
+    ));
+    let solved =
+        dockspace_chrome::SolvedHeader::solve(rect, layout.direction, 0.0, 0.0, &[], &slots);
+    solved.visible_action_bounds(HeaderActionId::Zoom, layout.main_bounds)
 }
 
 fn dirty_dot(style: &DockStyle) -> AnyElement {

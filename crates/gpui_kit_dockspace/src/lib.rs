@@ -43,11 +43,13 @@ pub mod workspace;
 pub use dockspace;
 pub use dockspace_chrome;
 pub use dockspace_chrome::a11y;
+pub use dockspace_host::SurfaceUnzoomFallbackPolicy;
 pub use element::DockspaceElement;
 pub use panel::{DockPanel, DockPanelHandle, DockPanelView};
 pub use skin::*;
 pub use view::DockSurfaceView;
 pub use workspace::{
     ClosePlanHandler, DockWorkspace, ExternalDropHandler, LayoutSolvedHandler,
-    PopOutWindowCustomizer, SurfaceOpenErrorHandler, compute_occlusion_bounds, main_surface,
+    PopOutWindowCustomizer, SurfaceOpenErrorHandler, SurfaceUnzoomHandler,
+    compute_occlusion_bounds, main_surface,
 };

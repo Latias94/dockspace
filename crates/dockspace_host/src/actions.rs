@@ -5,6 +5,22 @@ use dockspace::{
 };
 use std::ops::ControlFlow;
 
+/// Policy controlling whether a host adapter automatically mounts its built-in corner
+/// Restore/Unzoom fallback control when [`SurfaceLayout::needs_surface_unzoom_fallback`] is `true`
+/// (a zoomed surface with no visible tab headers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SurfaceUnzoomFallbackPolicy {
+    /// Mount the adapter's built-in corner Restore/Unzoom control automatically (default) and
+    /// publish its logical bounds on [`SurfaceLayout::surface_unzoom_fallback_bounds`].
+    #[default]
+    Builtin,
+    /// Suppress the adapter's built-in corner Restore/Unzoom control completely and leave
+    /// [`SurfaceLayout::surface_unzoom_fallback_bounds`] as `None`. The host owns its own
+    /// restore/exit-zoom UI and state transitions.
+    HostManaged,
+}
+
 /// An action names its subject without capturing a toolkit callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockAction {

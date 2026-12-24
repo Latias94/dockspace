@@ -653,6 +653,7 @@ impl DockWorkspace {
         {
             schedule_close(instance, record.handle, cx);
         }
+        self.solve_buffers.remove(&surface);
         self.last_layouts.remove(&surface);
         self.surface_geometries.remove(&surface);
         self.measured_tab_bars.remove(&surface);

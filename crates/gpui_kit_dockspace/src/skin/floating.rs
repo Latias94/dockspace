@@ -24,7 +24,7 @@ use crate::workspace::{DockWorkspace, SurfaceInstance};
 use super::tab_bar::{WorkspaceMenuPolicy, tab_plain_title};
 use super::{
     DOCK_BACK_SVG, DockSkinLabels, FloatingChromeContext, PIN_OFF_SVG, PIN_SVG,
-    ProvisionalGhostContext, ResolvedMetrics, ghost_button_variant,
+    ProvisionalGhostContext, ResolvedMetrics, SurfaceUnzoomFallbackContext, ghost_button_variant,
 };
 
 pub(super) fn render_frame(
@@ -539,16 +539,15 @@ impl FloatingActions {
     }
 }
 
-pub(crate) fn render_surface_unzoom_button(
+pub(super) fn render_surface_unzoom_button(
     skin: &ResolvedMetrics,
-    workspace: Entity<DockWorkspace>,
-    instance: SurfaceInstance,
-    surface: SurfaceId,
+    ctx: SurfaceUnzoomFallbackContext,
     cx: &App,
 ) -> AnyElement {
     let theme = skin.theme.floating;
     let fg = theme.title_ink_frontmost;
     let variant = ghost_button_variant(fg, fg, fg.opacity(0.14), cx);
+    let on_restore = ctx.restore_callback();
     div()
         .size_full()
         .when(skin.shadows, Styled::shadow_sm)
@@ -561,19 +560,15 @@ pub(crate) fn render_surface_unzoom_button(
         .border_1()
         .border_color(theme.title_border)
         .child(
-            Button::new(("dockspace-surface-unzoom", surface.get()))
+            Button::new(("dockspace-surface-unzoom", ctx.surface.get()))
                 .custom(variant)
                 .xsmall()
                 .compact()
                 .icon(IconName::Minimize)
-                .tooltip(skin.labels.restore_layout.clone())
+                .tooltip(ctx.label)
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    workspace.update(cx, |ws, cx| {
-                        if ws.matches_window(instance, window) {
-                            let _ = ws.unzoom(surface, cx);
-                        }
-                    });
+                    on_restore(window, cx);
                 }),
         )
         .into_any_element()

@@ -1626,3 +1626,86 @@ fn focus_next_region_after_same_frame_raise_defers_focus_for_occluded_float(
         "focus_prev_region must defer focus via pending_focus even when raise_floating is None"
     );
 }
+
+#[gpui::test]
+fn surface_unzoom_fallback_policy_and_custom_handler(cx: &mut TestAppContext) {
+    use gpui_dockspace::SurfaceUnzoomFallbackPolicy;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let layout = DockLayout::single(DockNode::central_tabs([A, B]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    work.panel(A, "Reader");
+    work.panel(B, "Notes");
+    let probe = ChromeProbe::default();
+    let node = work.tabs(A);
+    let intercepted = Rc::new(RefCell::new(Vec::<SurfaceId>::new()));
+    let intercepted_cb = Rc::clone(&intercepted);
+    let ws_handle = work.ws.clone();
+    work.update(|ws, _, cx| {
+        ws.set_skin(probe.clone(), cx);
+        ws.customize_style(
+            |style| {
+                style.metrics.tab_bar_height = 0.0;
+            },
+            cx,
+        );
+        ws.on_surface_unzoom(move |surface, _, cx| {
+            // Re-entrant read of DockWorkspace must succeed cleanly.
+            assert!(ws_handle.read(cx).dockspace().can_unzoom(surface));
+            intercepted_cb.borrow_mut().push(surface);
+        });
+        ws.edit(cx, |core| core.zoom(MAIN_SURFACE, ZoomTarget::Node(node)))
+            .unwrap();
+    });
+    probe.take();
+    work.frame();
+
+    let layout = work.layout();
+    assert!(layout.needs_surface_unzoom_fallback());
+    let fallback_bounds = layout
+        .surface_unzoom_fallback_bounds()
+        .expect("Builtin policy must publish fallback bounds on SurfaceLayout");
+    let unzoom_at = probe.control(DockIcon::Minimize);
+    assert!(
+        fallback_bounds.contains(
+            dockspace::LogicalPoint::new(f64::from(unzoom_at.x), f64::from(unzoom_at.y)).unwrap()
+        ),
+        "published fallback bounds {fallback_bounds:?} must contain painted control center {unzoom_at:?}"
+    );
+
+    // Clicking with a custom on_surface_unzoom handler invokes the handler without forcing unzoom.
+    work.click(unzoom_at);
+    work.frame();
+    assert_eq!(*intercepted.borrow(), vec![MAIN_SURFACE]);
+    assert_eq!(
+        work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)),
+        Some(ZoomTarget::Node(node))
+    );
+
+    // HostManaged suppresses the built-in fallback control and clears published bounds.
+    work.update(|ws, _, cx| {
+        ws.set_surface_unzoom_fallback_policy(SurfaceUnzoomFallbackPolicy::HostManaged, cx);
+    });
+    probe.take();
+    work.frame();
+    let layout = work.layout();
+    assert!(layout.needs_surface_unzoom_fallback());
+    assert!(layout.surface_unzoom_fallback_bounds().is_none());
+    assert_eq!(
+        work.read(DockWorkspace::surface_unzoom_fallback_policy),
+        SurfaceUnzoomFallbackPolicy::HostManaged
+    );
+
+    // Clearing the handler and restoring Builtin restores default unzoom on click.
+    work.update(|ws, _, cx| {
+        ws.clear_surface_unzoom_handler();
+        ws.set_surface_unzoom_fallback_policy(SurfaceUnzoomFallbackPolicy::Builtin, cx);
+    });
+    probe.take();
+    work.frame();
+    let unzoom_at = probe.control(DockIcon::Minimize);
+    work.click(unzoom_at);
+    work.frame();
+    assert_eq!(work.read(|ws| ws.dockspace().zoomed(MAIN_SURFACE)), None);
+}

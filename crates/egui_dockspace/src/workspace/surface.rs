@@ -17,10 +17,12 @@ use dockspace::{
     SurfaceId, SurfaceLayout,
 };
 use dockspace_chrome::TabStripHit;
+use dockspace_host::SurfaceUnzoomFallbackPolicy;
 use egui::{
     Context, CornerRadius, LayerId, PointerButton, Pos2, Rect, Sense, Ui, Vec2, ViewportId,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 // A raise can reorder floating trees, and viewer sizing can change between solves.
@@ -579,32 +581,60 @@ impl EguiDockWorkspace {
         };
         let bounds = logical_bounds(avail);
         #[cfg(feature = "motion")]
-        let solved = {
-            let motion = self.effective_motion_enabled().then_some(MotionFrame {
-                now,
-                settings: self.motion_settings,
-                preference: self.motion_preference,
-            });
+        let motion = self.effective_motion_enabled().then_some(MotionFrame {
+            now,
+            settings: self.motion_settings,
+            preference: self.motion_preference,
+        });
+        #[cfg(not(feature = "motion"))]
+        let _ = now;
+        let buffers = self.solve_buffers.entry(surface).or_default();
+        if self
+            .last_layouts
+            .get(&surface)
+            .is_some_and(|rc| Rc::strong_count(rc) == 1)
+            && let Some(prev) = self.last_layouts.remove(&surface).and_then(Rc::into_inner)
+        {
+            buffers.recycle_layout(prev);
+        }
+        #[cfg(feature = "motion")]
+        let solve_res = if let Some(frame) = motion {
+            self.dockspace.solve_frame_animated_into(
+                surface,
+                bounds,
+                self.direction,
+                &metrics,
+                frame,
+                buffers,
+            )
+        } else {
             self.dockspace
-                .solve_frame_animated(surface, bounds, self.direction, &metrics, motion)
+                .solve_frame_into(surface, bounds, self.direction, &metrics, buffers)
         };
         #[cfg(not(feature = "motion"))]
-        let solved = {
-            let _ = now;
+        let solve_res =
             self.dockspace
-                .solve_frame(surface, bounds, self.direction, &metrics)
-        };
-        let mut solved = solved.ok()?;
+                .solve_frame_into(surface, bounds, self.direction, &metrics, buffers);
+        solve_res.ok()?;
+        let mut solved = buffers.take_layout()?;
         if solved.zoomed.is_some()
             && solved.all_panes().next().is_none()
             && self.dockspace.unzoom(surface) == Ok(true)
         {
             // A persistent central tab group can outlive the last pane that was zoomed.
-            solved = self
-                .dockspace
-                .solve_frame(surface, bounds, self.direction, &metrics)
+            buffers.recycle_layout(solved);
+            self.dockspace
+                .solve_frame_into(surface, bounds, self.direction, &metrics, buffers)
                 .ok()?;
+            solved = buffers.take_layout()?;
         }
+        let fallback_bounds = match self.surface_unzoom_fallback_policy {
+            SurfaceUnzoomFallbackPolicy::Builtin => {
+                solved.surface_unzoom_fallback_rect(20.0, 20.0, 3.0)
+            }
+            SurfaceUnzoomFallbackPolicy::HostManaged => None,
+        };
+        solved.set_surface_unzoom_fallback_bounds(fallback_bounds);
         // The core projects title bars into padded_bounds without changing committed
         // coordinates. A transient host resize must not overwrite the rebase reference.
         Some(std::rc::Rc::new(solved))
@@ -625,21 +655,21 @@ impl EguiDockWorkspace {
         if let Some(mount) = self.surface_mounts.get_mut(&surface) {
             mount.version = self.dockspace.version();
         }
-        let previous = self.last_layouts.insert(surface, solved.clone());
-        let previous_selection: BTreeMap<_, _> = previous
-            .iter()
-            .flat_map(|layout| layout.all_tabs())
-            .filter_map(|tabs| tabs.selected.map(|key| (tabs.node, key)))
-            .collect();
+        self.last_layouts.insert(surface, solved.clone());
+        let previous_selection = self.last_tab_selections.remove(&surface);
+        let mut next_selection = BTreeMap::new();
         self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
         let mut bars = BTreeMap::new();
         for tabs in solved.all_tabs() {
+            if let Some(selected) = tabs.selected {
+                next_selection.insert(tabs.node, selected);
+            }
             let Some(header) = tabs.header_bounds else {
                 continue;
             };
             if let Some(selected) = tabs.selected
-                && previous.is_some()
-                && previous_selection.get(&tabs.node) != Some(&selected)
+                && let Some(prev_map) = &previous_selection
+                && prev_map.get(&tabs.node) != Some(&selected)
             {
                 // A center drop, dock back, or close may select a different tab without an
                 // explicit selection command. Reveal it before preparing the new tab strip.
@@ -667,6 +697,7 @@ impl EguiDockWorkspace {
                 .insert((surface, tabs.node), bar.strip.clone());
             bars.insert(tabs.node, bar);
         }
+        self.last_tab_selections.insert(surface, next_selection);
         if let Some(menu) = &mut self.overflow_menu
             && menu.surface == surface
         {

@@ -166,6 +166,7 @@ pub struct RatatuiDockApp {
     input: ChromeInputStateMachine,
     binding: CoreBinding,
     session: HostSession,
+    solve_buffers: dockspace::SolveBuffers,
     last_layout: Option<SurfaceLayout>,
     last_strips: OnceCell<BTreeMap<NodeId, SolvedTabStrip>>,
     last_dock_area: Rect,
@@ -277,6 +278,7 @@ impl RatatuiDockApp {
                 scroll_step: CELL_WIDTH * 6.0,
             }),
             last_layout: None,
+            solve_buffers: dockspace::SolveBuffers::default(),
             last_strips: OnceCell::new(),
             last_dock_area: Rect::default(),
             epoch: Instant::now(),
@@ -328,6 +330,7 @@ impl RatatuiDockApp {
             self.session.advance();
             self.focused_splitter = None;
             self.focused_tabs = None;
+            self.solve_buffers = dockspace::SolveBuffers::default();
             self.last_layout = None;
             self.last_strips.take();
             self.chrome = ChromeSurfaceState::default();
@@ -482,9 +485,20 @@ impl RatatuiDockApp {
         self.last_dock_area = dock_area;
         let bounds = rect_to_logical(dock_area);
         let surface = self.dockspace.primary_surface();
-        let solved =
-            self.dockspace
-                .solve_frame(surface, bounds, LayoutDirection::Ltr, &TerminalMetrics)?;
+        if let Some(prev) = self.last_layout.take() {
+            self.solve_buffers.recycle_layout(prev);
+        }
+        let _ = self.dockspace.solve_frame_into(
+            surface,
+            bounds,
+            LayoutDirection::Ltr,
+            &TerminalMetrics,
+            &mut self.solve_buffers,
+        )?;
+        let solved = self
+            .solve_buffers
+            .take_layout()
+            .expect("solve_frame_into populates output on Ok");
         let strip_cfg = terminal_tab_strip_config();
         self.last_strips.take();
         self.chrome

@@ -216,7 +216,7 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
    };
    ```
    - `solve_frame_into` / `solve_frame_animated_into` cache `LayoutMetrics::pane_sizing` and `chrome_insets` across the outermost solve frame, eliminating `RefCell` metric eavesdropping. Read constraints directly from `pane.sizing: PaneSizing` and `pane.overflowed: bool`.
-   - Use `solve_into(..., &mut rt.buffers)` when you only hold `&Dockspace`.
+   - Use `solve_into(..., &mut rt.buffers)` when you only hold `&Dockspace`. Retained hosts that wrap each solved frame in `Rc<SurfaceLayout>` (like `gpui_kit_dockspace`, `gpui_dockspace`, and `egui_dockspace`) can pair `buffers.take_layout()` with `buffers.recycle_layout(prev)` (via `Rc::into_inner`) at the start of the next frame so `SurfaceLayout`'s nested collections and solver scratch stay 100% reused with zero per-frame allocations.
    - Check effective motion anywhere in your chrome using the single canonical rule: `core.effective_motion_enabled(Some(settings), motion_preference)` (or `settings.effective_preference(motion_preference)` / `settings.is_motion_enabled(motion_preference)`).
 2. **Core-minted `StaticDragFrame<'_>` & zero-alloc queries**:
    - During live drags, obtain a `StaticDragFrame` via `Dockspace::prepare_static_drag_frame(...)` so drag preview targeting and drop commit always agree on floating title heights.
@@ -224,7 +224,8 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
 3. **Authoritative zoom & no trapped zoomed surfaces**:
    - **Never hand-roll `CloseScope` / `all_in_scope` traversals for per-panel `zoomable` checks**: naive traversals reject an active zoomable tab because of an inactive sibling or hidden item. Always delegate to `core.can_zoom_with(surface, target, |id| zoomable(id))` (for `zoom`) and `core.can_zoom_tab_with(surface, tabs, key, |id| zoomable(id))` (for `zoom_tab`).
    - Display an inline Unzoom action on every visible tab bar whenever `core.can_unzoom(surface)` is `true` (not only when `zoomed == Some(ZoomTarget::Node(tabs))`, which traps zoomed `Split`/`Grid` targets).
-   - Render a surface-level Restore/Unzoom pill inside `layout.main_bounds` (RTL-aware top-trailing corner, min height `24pt` even if `tab_bar_height == 0.0`, mouse-blocking pill background) whenever `layout.needs_surface_unzoom_fallback()` is `true`.
+   - Render a surface-level Restore/Unzoom pill inside `layout.main_bounds` (RTL-aware top-trailing corner via `layout.surface_unzoom_fallback_rect(width, height, margin)`, min height `24pt` even if `tab_bar_height == 0.0`, mouse-blocking pill background) whenever `layout.needs_surface_unzoom_fallback()` is `true` and `SurfaceUnzoomFallbackPolicy::Builtin` is active, and record its rectangle via `layout.set_surface_unzoom_fallback_bounds(...)` so downstream hosts can exclude it from their own corner toolbars (or switch to `SurfaceUnzoomFallbackPolicy::HostManaged` / `on_surface_unzoom` to take over rendering and state transitions).
+   - When rendering custom splitter skins inside `splitter.hit_bounds` (8–9pt expanded hit target), position the visual hairline using `splitter.draw_bounds_in_hit_space()` (or `SplitterRenderContext::visual_draw_bounds` in `gpui_kit_dockspace::DockChromeSkin::render_splitter_with_context`) instead of painting `.size_full()`.
 4. **Fine-grained revisions (`Dockspace::revision()`) & independent timers (`FrameDemand`)**:
    - `revision.geometry`: topology/selection/zoom/bounds changed (pure `bring_floating_to_front` / `DockEvent::FloatingRaised` does **not** bump `geometry`, keeping background-float first clicks valid).
    - `revision.z_order`: floating stacking order changed.

@@ -39,6 +39,7 @@ use dockspace::{DockDocument, ExternalKey, ItemKeyMap, RestoreReport, UnknownKey
 use dockspace::{MotionPreference, MotionSettings};
 use dockspace_chrome::{ChromeSurfaceState, SolvedTabStrip};
 use dockspace_host::{
+    SurfaceUnzoomFallbackPolicy,
     a11y::A11yTree,
     close::CloseCoordinator,
     focus::FocusCommand,
@@ -102,6 +103,10 @@ pub struct EguiDockWorkspace {
     middle_tab_press: PressTracker<TabClickTarget>,
     divider_hovers: BTreeMap<SurfaceId, DividerHover>,
     last_layouts: BTreeMap<SurfaceId, Rc<SurfaceLayout>>,
+    solve_buffers: BTreeMap<SurfaceId, dockspace::SolveBuffers>,
+    last_tab_selections: BTreeMap<SurfaceId, BTreeMap<NodeId, TabKey>>,
+    surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy,
+    surface_unzoom_handler: Option<Rc<dyn Fn(SurfaceId)>>,
     surface_mounts: BTreeMap<SurfaceId, SurfaceMount>,
     elevated_layers: BTreeMap<SurfaceId, Vec<LayerId>>,
     last_tab_strips: BTreeMap<(SurfaceId, NodeId), SolvedTabStrip>,
@@ -166,6 +171,10 @@ impl EguiDockWorkspace {
             middle_tab_press: press_tracker(),
             divider_hovers: BTreeMap::new(),
             last_layouts: BTreeMap::new(),
+            solve_buffers: BTreeMap::new(),
+            last_tab_selections: BTreeMap::new(),
+            surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy::Builtin,
+            surface_unzoom_handler: None,
             surface_mounts: BTreeMap::new(),
             elevated_layers: BTreeMap::new(),
             last_tab_strips: BTreeMap::new(),
@@ -202,6 +211,39 @@ impl EguiDockWorkspace {
     pub fn with_id_salt(mut self, salt: Id) -> Self {
         self.id_salt = Some(salt);
         self
+    }
+
+    /// Configures how this workspace handles headerless zoomed surfaces
+    /// (`layout.needs_surface_unzoom_fallback()`).
+    #[must_use]
+    pub const fn with_surface_unzoom_fallback_policy(
+        mut self,
+        policy: SurfaceUnzoomFallbackPolicy,
+    ) -> Self {
+        self.surface_unzoom_fallback_policy = policy;
+        self
+    }
+
+    /// Returns the active [`SurfaceUnzoomFallbackPolicy`] for headerless zoomed surfaces.
+    #[must_use]
+    pub const fn surface_unzoom_fallback_policy(&self) -> SurfaceUnzoomFallbackPolicy {
+        self.surface_unzoom_fallback_policy
+    }
+
+    /// Updates the active [`SurfaceUnzoomFallbackPolicy`] for headerless zoomed surfaces.
+    pub fn set_surface_unzoom_fallback_policy(&mut self, policy: SurfaceUnzoomFallbackPolicy) {
+        self.surface_unzoom_fallback_policy = policy;
+    }
+
+    /// Installs a custom click callback invoked instead of calling `dockspace.unzoom(surface)`
+    /// directly when the built-in headerless Restore/Unzoom button is clicked.
+    pub fn on_surface_unzoom(&mut self, handler: impl Fn(SurfaceId) + 'static) {
+        self.surface_unzoom_handler = Some(Rc::new(handler));
+    }
+
+    /// Clears any custom [`Self::on_surface_unzoom`] callback, restoring default unzoom behavior.
+    pub fn clear_surface_unzoom_handler(&mut self) {
+        self.surface_unzoom_handler = None;
     }
 
     /// Identifies this workspace instance independently of its logical layout IDs.
@@ -607,6 +649,8 @@ impl EguiDockWorkspace {
         self.last_context_menu_rect = None;
         self.surface_metrics.clear();
         self.last_layouts.clear();
+        self.solve_buffers.clear();
+        self.last_tab_selections.clear();
         self.last_tab_strips.clear();
         self.chrome_states.clear();
         self.tab_scroll_offsets.clear();

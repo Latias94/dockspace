@@ -127,6 +127,7 @@ pub(crate) struct WindowSlot {
     pub(crate) instance: SurfaceInstanceId,
     pub(crate) handle: Option<AnyWindowHandle>,
     pub(crate) frame: Option<FrameGeometry>,
+    pub(crate) buffers: dockspace::SolveBuffers,
     pub(crate) layout: Option<Rc<SurfaceLayout>>,
     placement: PlacementSync,
     // Public revisions span all windows. PlacementSync revisions are per slot.
@@ -175,6 +176,7 @@ impl WindowSlot {
             ghost,
             handle: None,
             frame: None,
+            buffers: dockspace::SolveBuffers::default(),
             layout: None,
             placement: PlacementSync::default(),
             version: 0,

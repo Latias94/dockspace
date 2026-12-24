@@ -800,6 +800,8 @@ impl EguiDockWorkspace {
                         self.tab_press.cancel();
                     }
                     self.last_layouts.remove(&surface);
+                    self.solve_buffers.remove(&surface);
+                    self.last_tab_selections.remove(&surface);
                     self.surface_metrics.remove(&surface);
                     if let Some(viewport) = self
                         .surface_mounts

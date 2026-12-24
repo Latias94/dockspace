@@ -179,8 +179,12 @@ impl EguiDockWorkspace {
                 !self.gesture.blocks_widgets(),
                 style,
             ) {
-                let _ = self.dockspace.unzoom(surface);
-                self.drain_core_outputs();
+                if let Some(handler) = self.surface_unzoom_handler.clone() {
+                    handler(surface);
+                } else {
+                    let _ = self.dockspace.unzoom(surface);
+                    self.drain_core_outputs();
+                }
                 ui.ctx().request_repaint();
             }
         }
@@ -976,18 +980,7 @@ const fn splitter_cursor(axis: Axis) -> CursorIcon {
 }
 
 fn zoom_restore_rect(solved: &SurfaceLayout, avail: Rect) -> Option<Rect> {
-    if !solved.needs_surface_unzoom_fallback() {
-        return None;
-    }
-    let bounds = to_egui_rect(solved.main_bounds, avail);
-    let size = bounds.size().min_elem().min(26.0);
-    if size <= 0.0 {
-        return None;
-    }
-    let inset = Vec2::splat(size * 0.5);
-    let center = match solved.direction {
-        dockspace::LayoutDirection::Ltr => bounds.right_top() + egui::vec2(-inset.x, inset.y),
-        dockspace::LayoutDirection::Rtl => bounds.left_top() + inset,
-    };
-    Some(Rect::from_center_size(center, Vec2::splat(size.min(20.0))))
+    solved
+        .surface_unzoom_fallback_bounds()
+        .map(|bounds| to_egui_rect(bounds, avail))
 }

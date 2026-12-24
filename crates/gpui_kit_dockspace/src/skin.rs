@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dockspace::{
-    ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragHoverState,
+    Axis, ChromeInsets, ContainerChromeKind, ContainerChromeQuery, DockSide, DragHoverState,
     DragModifiers, DragSource, EdgeDockMode, FloatingChromeQuery, ItemId, LayoutConfig,
-    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay, SolvedSplitter, SolvedTabs,
-    SurfaceId, TabDwellIndicator, TabKey,
+    LayoutDirection, LogicalRect, SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedOverlay,
+    SolvedSplitter, SolvedTabs, SurfaceId, TabDwellIndicator, TabKey,
 };
 use gpui::{
-    AnyElement, App, Bounds, Entity, Hsla, Pixels, Point, ScrollHandle, SharedString, Window, px,
+    AnyElement, App, Bounds, CursorStyle, Entity, Hsla, Pixels, Point, ScrollHandle, SharedString,
+    Window, px,
 };
 use gpui_kit::component::{ActiveTheme as _, Theme, tab::TabVariant};
 
@@ -25,8 +26,6 @@ mod edge_dock;
 mod floating;
 mod overlay;
 mod tab_bar;
-
-pub(crate) use floating::render_surface_unzoom_button;
 
 /// Prepainted geometry of one visible tab item inside a native tab bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,6 +182,92 @@ pub struct OverlayRenderContext<'a> {
     pub estimated_tab_gap_x: Option<Pixels>,
 }
 
+/// Context passed to [`DockChromeSkin::render_splitter_with_context`] for one split/grid divider.
+///
+/// The returned element is mounted into [`Self::hit_bounds`] (the expanded pointer hit target,
+/// typically 8–9px wide) rather than the thinner visual line. Position your visual divider stroke
+/// using [`Self::visual_draw_bounds`] (already expressed relative to `hit_bounds`'s `(0, 0)`
+/// top-left origin) instead of calling `.size_full().bg(...)`, which would fill the entire hit band.
+#[derive(Clone, Copy, Debug)]
+pub struct SplitterRenderContext<'a> {
+    /// Full solved splitter geometry and operability metadata from core.
+    pub splitter: &'a SolvedSplitter,
+    /// Expanded interactive hit rectangle in surface-local logical pixels.
+    pub hit_bounds: Bounds<Pixels>,
+    /// Visual divider rectangle relative to [`Self::hit_bounds`]'s top-left origin (`0, 0`),
+    /// or `None` when `splitter.draw_bounds` has zero width or height.
+    pub visual_draw_bounds: Option<Bounds<Pixels>>,
+    /// Whether the pointer is currently hovering this splitter's hit target.
+    pub hovered: bool,
+    /// Whether this splitter is currently being resized.
+    pub active: bool,
+}
+
+impl SplitterRenderContext<'_> {
+    /// Resize cursor matching [`SolvedSplitter::axis`] when [`SolvedSplitter::operable`] is `true`.
+    #[must_use]
+    pub const fn cursor(&self) -> Option<CursorStyle> {
+        if !self.splitter.operable {
+            return None;
+        }
+        Some(match self.splitter.axis {
+            Axis::Horizontal => CursorStyle::ResizeLeftRight,
+            Axis::Vertical => CursorStyle::ResizeUpDown,
+        })
+    }
+}
+
+/// Pre-wired click callback that invokes the workspace's configured headerless restore action.
+pub type SurfaceUnzoomAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Context passed to [`DockChromeSkin::render_surface_unzoom_fallback`] when a surface is zoomed
+/// with no visible tab headers and [`crate::SurfaceUnzoomFallbackPolicy::Builtin`] is active.
+pub struct SurfaceUnzoomFallbackContext {
+    /// Owning workspace entity.
+    pub workspace: Entity<DockWorkspace>,
+    /// Zoomed surface presenting the fallback Restore/Unzoom control.
+    pub surface: SurfaceId,
+    /// Solved logical rectangle reserved for this control in surface-local coordinates.
+    pub bounds: LogicalRect,
+    /// Effective horizontal layout direction of the surface.
+    pub direction: LayoutDirection,
+    /// Localized restore label/tooltip from the active skin style.
+    pub label: SharedString,
+    on_restore: SurfaceUnzoomAction,
+}
+
+impl SurfaceUnzoomFallbackContext {
+    pub(crate) fn new(
+        workspace: Entity<DockWorkspace>,
+        surface: SurfaceId,
+        bounds: LogicalRect,
+        direction: LayoutDirection,
+        label: SharedString,
+        on_restore: SurfaceUnzoomAction,
+    ) -> Self {
+        Self {
+            workspace,
+            surface,
+            bounds,
+            direction,
+            label,
+            on_restore,
+        }
+    }
+
+    /// Invokes the workspace's configured restore action (custom `on_surface_unzoom` handler
+    /// if installed, otherwise `DockWorkspace::unzoom`).
+    pub fn restore(&self, window: &mut Window, cx: &mut App) {
+        (self.on_restore)(window, cx);
+    }
+
+    /// Clones the pre-wired restore callback for attaching to a custom GPUI button's `.on_click`.
+    #[must_use]
+    pub fn restore_callback(&self) -> SurfaceUnzoomAction {
+        Rc::clone(&self.on_restore)
+    }
+}
+
 /// Context for rendering a provisional tear-off preview.
 pub struct ProvisionalGhostContext<'a> {
     /// Temporary surface allocated to the preview.
@@ -299,6 +384,12 @@ pub trait DockChromeSkin: std::any::Any + 'static {
     }
 
     /// Renders a single split/grid divider line.
+    ///
+    /// Note: the returned element is mounted into `splitter.hit_bounds` (the expanded 8–9px
+    /// pointer target), not `splitter.draw_bounds`. Prefer overriding
+    /// [`Self::render_splitter_with_context`] (which passes `ctx.visual_draw_bounds` already
+    /// offset relative to `hit_bounds`) or use [`SolvedSplitter::draw_bounds_in_hit_space`] so
+    /// you do not accidentally paint the entire hit target with `.size_full().bg(...)`.
     fn render_splitter(
         &self,
         splitter: &SolvedSplitter,
@@ -307,6 +398,37 @@ pub trait DockChromeSkin: std::any::Any + 'static {
         cx: &App,
     ) -> AnyElement {
         edge_dock::render_splitter(&frame_style(self, cx), splitter, hovered, active)
+    }
+
+    /// Renders a single split/grid divider with [`SplitterRenderContext::visual_draw_bounds`]
+    /// already expressed relative to the mounted `hit_bounds` origin.
+    ///
+    /// Defaults to forwarding to [`Self::render_splitter`] for backward compatibility with skins
+    /// that only override `render_splitter`.
+    fn render_splitter_with_context(&self, ctx: SplitterRenderContext<'_>, cx: &App) -> AnyElement {
+        self.render_splitter(ctx.splitter, ctx.hovered, ctx.active, cx)
+    }
+
+    /// Logical `(width, height, margin)` reserved for the built-in corner Restore/Unzoom control
+    /// when a surface is zoomed with no visible tab headers and
+    /// [`crate::SurfaceUnzoomFallbackPolicy::Builtin`] is active.
+    ///
+    /// Defaults to a 24×24px button inset 6px from the top-trailing corner. Override alongside
+    /// [`Self::render_surface_unzoom_fallback`] when rendering a custom localized pill so
+    /// [`dockspace::SurfaceLayout::surface_unzoom_fallback_bounds`] reports its exact footprint.
+    fn surface_unzoom_fallback_metrics(&self, _cx: &App) -> (Pixels, Pixels, Pixels) {
+        (px(24.0), px(24.0), px(6.0))
+    }
+
+    /// Renders the built-in corner Restore/Unzoom fallback control shown on headerless zoomed
+    /// surfaces when [`crate::SurfaceUnzoomFallbackPolicy::Builtin`] is active.
+    fn render_surface_unzoom_fallback(
+        &self,
+        ctx: SurfaceUnzoomFallbackContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        floating::render_surface_unzoom_button(&frame_style(self, cx), ctx, cx)
     }
 
     /// Renders a multi-arm orthogonal splitter junction badge.

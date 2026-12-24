@@ -341,6 +341,7 @@ impl DockWorkspace {
         self.external_drop_allowed = false;
         self.tab_context_menu = None;
         self.live_preview_mount = None;
+        self.solve_buffers.clear();
         self.last_layouts.clear();
         self.measured_tab_bars.clear();
         self.surface_geometries.clear();

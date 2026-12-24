@@ -761,6 +761,7 @@ pub struct SurfaceLayout {
     pub min_required_size: LogicalSize,
     /// Edge docks that were temporarily auto-collapsed this frame because `auto_collapse_below_main_min` was enabled.
     pub auto_collapsed_edge_docks: Vec<DockSide>,
+    pub(crate) surface_unzoom_fallback_bounds: Option<LogicalRect>,
 }
 
 impl SurfaceLayout {
@@ -1271,6 +1272,7 @@ pub(crate) fn solve_surface_into(
             overflowed,
             min_required_size,
             auto_collapsed_edge_docks: Vec::new(),
+            surface_unzoom_fallback_bounds: None,
         });
     }
 
@@ -1415,6 +1417,7 @@ pub(crate) fn solve_surface_into(
         overflowed,
         min_required_size: budget.min_required_size,
         auto_collapsed_edge_docks: collapsed,
+        surface_unzoom_fallback_bounds: None,
     })
 }
 

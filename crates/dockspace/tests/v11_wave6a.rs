@@ -2050,3 +2050,110 @@ fn animated_zoom_ignores_invalid_island_inset_when_no_islands() {
         .unwrap();
     assert_eq!(solved.zoomed, Some(ZoomTarget::Item(A)));
 }
+
+#[test]
+fn solve_buffers_recycle_and_fallback_rect_and_splitter_hit_space() {
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::split(
+                Axis::Horizontal,
+                [(DockNode::pane(A), 1.0), (DockNode::pane(B), 1.0)],
+            )
+            .unwrap(),
+        ),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let bounds = rect(0.0, 0.0, 800.0, 600.0);
+    let mut buffers = SolveBuffers::default();
+
+    // 1. Splitter visual draw bounds in hit-bounds local coordinates.
+    let solved = ds
+        .solve_frame_into(
+            S,
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            &mut buffers,
+        )
+        .unwrap();
+    let splitter = solved.all_splitters().next().expect("split has divider");
+    let rel = splitter
+        .draw_bounds_in_hit_space()
+        .expect("positive draw_bounds");
+    assert!((rel.x() - (splitter.draw_bounds.x() - splitter.hit_bounds.x())).abs() < 1e-6);
+    assert!((rel.y() - (splitter.draw_bounds.y() - splitter.hit_bounds.y())).abs() < 1e-6);
+    assert!((rel.width() - splitter.draw_bounds.width()).abs() < 1e-6);
+    assert!((rel.height() - splitter.draw_bounds.height()).abs() < 1e-6);
+    assert!(
+        solved
+            .surface_unzoom_fallback_rect(24.0, 24.0, 6.0)
+            .is_none()
+    );
+    assert!(solved.surface_unzoom_fallback_bounds().is_none());
+
+    // 2. Take ownership, zoom bare pane A, recycle into SolveBuffers, and verify LTR/RTL/clamped rect.
+    let owned = buffers.take_layout().expect("layout stored");
+    assert!(buffers.layout().is_none());
+    ds.zoom(S, ZoomTarget::Item(A)).unwrap();
+    buffers.recycle_layout(owned);
+    let _ = ds
+        .solve_frame_into(
+            S,
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            &mut buffers,
+        )
+        .unwrap();
+    let mut zoomed_ltr = buffers.take_layout().unwrap();
+    assert!(zoomed_ltr.needs_surface_unzoom_fallback());
+    let ltr_rect = zoomed_ltr
+        .surface_unzoom_fallback_rect(24.0, 24.0, 6.0)
+        .expect("LTR corner rect");
+    assert_eq!(ltr_rect, rect(770.0, 6.0, 24.0, 24.0));
+    assert!(
+        zoomed_ltr
+            .surface_unzoom_fallback_rect(f64::NAN, 24.0, 6.0)
+            .is_none()
+    );
+    assert!(
+        zoomed_ltr
+            .surface_unzoom_fallback_rect(0.0, 24.0, 6.0)
+            .is_none()
+    );
+    zoomed_ltr.set_surface_unzoom_fallback_bounds(Some(ltr_rect));
+    assert_eq!(zoomed_ltr.surface_unzoom_fallback_bounds(), Some(ltr_rect));
+
+    // 3. Recycling into RTL solve clears prior surface_unzoom_fallback_bounds automatically.
+    buffers.recycle_layout(zoomed_ltr);
+    let zoomed_rtl = ds
+        .solve_frame_into(
+            S,
+            bounds,
+            LayoutDirection::Rtl,
+            &DefaultMetrics,
+            &mut buffers,
+        )
+        .unwrap();
+    assert_eq!(zoomed_rtl.surface_unzoom_fallback_bounds(), None);
+    let rtl_rect = zoomed_rtl
+        .surface_unzoom_fallback_rect(96.0, 28.0, 6.0)
+        .expect("RTL pill rect");
+    assert_eq!(rtl_rect, rect(6.0, 6.0, 96.0, 28.0));
+
+    // Narrow surface clamps rect inside main_bounds without overflowing.
+    let tiny = ds
+        .solve_frame_into(
+            S,
+            rect(0.0, 0.0, 16.0, 12.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            &mut buffers,
+        )
+        .unwrap();
+    assert_eq!(
+        tiny.surface_unzoom_fallback_rect(24.0, 24.0, 6.0),
+        Some(rect(0.0, 0.0, 16.0, 12.0))
+    );
+}

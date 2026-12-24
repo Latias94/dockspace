@@ -1,4 +1,5 @@
 use dockspace_host::{
+    SurfaceUnzoomFallbackPolicy,
     actions::TabCloseCandidates,
     close::{
         CloseAuthority, CloseConflictPolicy, CloseCoordinator, ExplicitMainRootClosePolicy,
@@ -42,6 +43,7 @@ pub(crate) type CloseHandler = Rc<dyn Fn(ClosePlan, &mut Window, &mut App)>;
 pub(crate) type ExternalDropHandler =
     Rc<dyn Fn(dockspace::ExternalDropTarget, &mut Window, &mut App)>;
 pub(crate) type WindowErrorHandler = Rc<dyn Fn(SurfaceId, SharedString, &mut App)>;
+pub(crate) type SurfaceUnzoomHandler = Rc<dyn Fn(SurfaceId, &mut Window, &mut App)>;
 pub(crate) type DesktopSampler = Rc<dyn Fn(&Window, &App) -> Option<DesktopDragInput>>;
 
 pub(crate) struct Metrics<'a> {
@@ -116,6 +118,8 @@ pub struct DockWorkspace {
     drag_scroll_task: Option<Task<()>>,
     pub(crate) close_handler: Option<CloseHandler>,
     external_drop_handler: Option<ExternalDropHandler>,
+    surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy,
+    pub(crate) surface_unzoom_handler: Option<SurfaceUnzoomHandler>,
     scroll: BTreeMap<NodeId, TabScroll>,
     started_at: Instant,
     #[cfg(feature = "motion")]
@@ -189,6 +193,8 @@ impl DockWorkspace {
             drag_scroll_task: None,
             close_handler: None,
             external_drop_handler: None,
+            surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy::Builtin,
+            surface_unzoom_handler: None,
             scroll: BTreeMap::new(),
             started_at: cx.background_executor().now(),
             #[cfg(feature = "motion")]
@@ -568,6 +574,39 @@ impl DockWorkspace {
         handler: impl Fn(SurfaceId, SharedString, &mut App) + 'static,
     ) {
         self.on_window_error = Some(Rc::new(handler));
+    }
+
+    /// Returns the active [`SurfaceUnzoomFallbackPolicy`] for headerless zoomed surfaces.
+    #[must_use]
+    pub const fn surface_unzoom_fallback_policy(&self) -> SurfaceUnzoomFallbackPolicy {
+        self.surface_unzoom_fallback_policy
+    }
+
+    /// Controls whether this workspace automatically renders a corner Unzoom pill when a surface
+    /// is zoomed with no visible tab headers (`layout.needs_surface_unzoom_fallback()`).
+    pub fn set_surface_unzoom_fallback_policy(
+        &mut self,
+        policy: SurfaceUnzoomFallbackPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface_unzoom_fallback_policy != policy {
+            self.surface_unzoom_fallback_policy = policy;
+            cx.notify();
+        }
+    }
+
+    /// Installs a custom callback invoked (outside any [`DockWorkspace`] borrow) when the built-in
+    /// headerless Unzoom fallback pill is clicked, replacing the default `core.unzoom(surface)`.
+    pub fn on_surface_unzoom(
+        &mut self,
+        handler: impl Fn(SurfaceId, &mut Window, &mut App) + 'static,
+    ) {
+        self.surface_unzoom_handler = Some(Rc::new(handler));
+    }
+
+    /// Clears any custom [`Self::on_surface_unzoom`] callback, restoring default unzoom behavior.
+    pub fn clear_surface_unzoom_handler(&mut self) {
+        self.surface_unzoom_handler = None;
     }
 
     /// Supplies desktop cursor samples for hosts with their own desktop integration.
@@ -1155,19 +1194,27 @@ impl DockWorkspace {
             f64::from(bounds.size.height),
         )
         .ok()?;
-        let layout = self.solve_layout(stamp.surface, rect, cx)?;
+        let mut layout = self.solve_layout(stamp, rect, cx)?;
+        let fallback_bounds = match self.surface_unzoom_fallback_policy {
+            SurfaceUnzoomFallbackPolicy::Builtin => {
+                let has_dock_back = self.is_pop_out(stamp.surface)
+                    && layout.all_tabs().all(|tabs| tabs.header_bounds.is_none());
+                crate::element::surface_unzoom_fallback_bounds(
+                    &layout,
+                    self.style.metrics.tab_bar_height,
+                    has_dock_back,
+                )
+            }
+            SurfaceUnzoomFallbackPolicy::HostManaged => None,
+        };
+        layout.set_surface_unzoom_fallback_bounds(fallback_bounds);
         self.reconcile_focus(&layout);
         let layout = Rc::new(layout);
         self.windows.get_mut(stamp)?.layout = Some(Rc::clone(&layout));
         Some(layout)
     }
 
-    fn solve_layout(
-        &mut self,
-        surface: SurfaceId,
-        rect: LogicalRect,
-        cx: &App,
-    ) -> Option<SurfaceLayout> {
+    fn solve_layout(&mut self, stamp: Stamp, rect: LogicalRect, cx: &App) -> Option<SurfaceLayout> {
         #[cfg(feature = "motion")]
         let motion = self
             .resolved_motion(cx)
@@ -1182,15 +1229,39 @@ impl DockWorkspace {
             panels: &self.panels,
             cx,
         };
+        let slot = self.windows.get_mut(stamp)?;
+        if let Some(prev) = slot.layout.take().and_then(Rc::into_inner) {
+            slot.buffers.recycle_layout(prev);
+        }
         #[cfg(feature = "motion")]
-        let layout =
-            self.core
-                .solve_frame_animated(surface, rect, self.direction, &metrics, motion);
+        let result = if let Some(frame) = motion {
+            self.core.solve_frame_animated_into(
+                stamp.surface,
+                rect,
+                self.direction,
+                &metrics,
+                frame,
+                &mut slot.buffers,
+            )
+        } else {
+            self.core.solve_frame_into(
+                stamp.surface,
+                rect,
+                self.direction,
+                &metrics,
+                &mut slot.buffers,
+            )
+        };
         #[cfg(not(feature = "motion"))]
-        let layout = self
-            .core
-            .solve_frame(surface, rect, self.direction, &metrics);
-        layout.ok()
+        let result = self.core.solve_frame_into(
+            stamp.surface,
+            rect,
+            self.direction,
+            &metrics,
+            &mut slot.buffers,
+        );
+        result.ok()?;
+        slot.buffers.take_layout()
     }
 
     pub(crate) fn record_frame(

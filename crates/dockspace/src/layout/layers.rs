@@ -1,7 +1,8 @@
 //! Paint order, visible geometry and opaque hit arbitration.
 use super::{
-    DockSide, FloatingId, LogicalPoint, LogicalRect, NodeId, ResizeEdge, RootId, SolvedEdgeDock,
-    SolvedFloating, SolvedJunction, SolvedSplitter, SolvedTree, SurfaceHitOwner, SurfaceLayout,
+    DockSide, FloatingId, LayoutDirection, LogicalPoint, LogicalRect, NodeId, ResizeEdge, RootId,
+    SolvedEdgeDock, SolvedFloating, SolvedJunction, SolvedSplitter, SolvedTree, SurfaceHitOwner,
+    SurfaceLayout,
 };
 /// One borrowed paint layer. Closed strips and empty main areas have no content tree.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +106,63 @@ impl SurfaceLayout {
     #[must_use]
     pub fn needs_surface_unzoom_fallback(&self) -> bool {
         self.zoomed.is_some() && self.all_tabs().all(|tabs| tabs.header_bounds.is_none())
+    }
+
+    /// Canonical top-trailing (RTL-aware) corner rectangle inside [`Self::main_bounds`] for a
+    /// surface-level Restore/Unzoom fallback control, or `None` when
+    /// [`Self::needs_surface_unzoom_fallback`] is `false` or the requested dimensions/main bounds
+    /// are non-positive or non-finite.
+    #[must_use]
+    pub fn surface_unzoom_fallback_rect(
+        &self,
+        width: f64,
+        height: f64,
+        margin: f64,
+    ) -> Option<LogicalRect> {
+        if !self.needs_surface_unzoom_fallback() {
+            return None;
+        }
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return None;
+        }
+        let margin = if margin.is_finite() {
+            margin.max(0.0)
+        } else {
+            0.0
+        };
+        let w = width.min(self.main_bounds.width());
+        let h = height.min(self.main_bounds.height());
+        if !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let x = match self.direction {
+            LayoutDirection::Rtl => {
+                (self.main_bounds.x() + margin).min(self.main_bounds.max().x() - w)
+            }
+            LayoutDirection::Ltr => {
+                (self.main_bounds.max().x() - margin - w).max(self.main_bounds.x())
+            }
+        };
+        let y = (self.main_bounds.y() + margin).min(self.main_bounds.max().y() - h);
+        LogicalRect::new(x, y, w, h).ok()
+    }
+
+    /// Logical bounds occupied by the host/adapter's built-in headerless Unzoom fallback control
+    /// in this frame, if one is mounted (`None` when not zoomed, when a tab bar exposes Unzoom,
+    /// or when the host disabled the built-in fallback control).
+    ///
+    /// Hosts can read this rectangle inside layout callbacks (for example `on_layout_solved`) to
+    /// exclude the built-in fallback control from their own corner overlay toolbars.
+    #[must_use]
+    pub const fn surface_unzoom_fallback_bounds(&self) -> Option<LogicalRect> {
+        self.surface_unzoom_fallback_bounds
+    }
+
+    /// Records the logical bounds reserved by the surface's built-in headerless Unzoom fallback
+    /// control for this solved frame. Non-positive rectangles are normalized to `None`.
+    pub fn set_surface_unzoom_fallback_bounds(&mut self, bounds: Option<LogicalRect>) {
+        self.surface_unzoom_fallback_bounds =
+            bounds.filter(|rect| rect.width() > 0.0 && rect.height() > 0.0);
     }
 
     pub(crate) fn rect_fully_covered_by(
@@ -223,5 +281,26 @@ impl SurfaceLayout {
         layers()
             .find(|l| l.clip_bounds.contains(point))
             .and_then(|l| interior(l, point))
+    }
+}
+
+impl SolvedSplitter {
+    /// Visual divider rectangle expressed relative to [`Self::hit_bounds`]'s top-left origin.
+    ///
+    /// Returns `None` when [`Self::draw_bounds`] has zero width or height. Skins whose splitter
+    /// elements are mounted into `hit_bounds` (the expanded pointer target) can place their
+    /// hairline directly at this relative rectangle instead of filling the full hit target.
+    #[must_use]
+    pub fn draw_bounds_in_hit_space(&self) -> Option<LogicalRect> {
+        if !(self.draw_bounds.width() > 0.0 && self.draw_bounds.height() > 0.0) {
+            return None;
+        }
+        LogicalRect::new(
+            self.draw_bounds.x() - self.hit_bounds.x(),
+            self.draw_bounds.y() - self.hit_bounds.y(),
+            self.draw_bounds.width(),
+            self.draw_bounds.height(),
+        )
+        .ok()
     }
 }

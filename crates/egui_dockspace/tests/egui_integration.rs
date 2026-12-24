@@ -8835,3 +8835,75 @@ fn hidden_non_zoomable_item_does_not_block_zooming_visible_items_in_split_float_
         "visible non-zoomable item inside floating split must omit Zoom from floating menu"
     );
 }
+
+#[test]
+fn surface_unzoom_fallback_policy_bounds_and_custom_handler() {
+    use egui_dockspace::SurfaceUnzoomFallbackPolicy;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let item = ItemId::const_new::<1>();
+    let layout = DockLayout::single(DockNode::pane(item));
+    let mut ws = EguiDockWorkspace::new(layout, DockPolicy::default()).unwrap();
+    let mut viewer = TestViewer::new(&[(item, "Reader")]);
+    let mut h = HeadlessHarness::new(800.0, 600.0);
+    ws.dockspace_mut()
+        .zoom(MAIN_SURFACE, ZoomTarget::Item(item))
+        .unwrap();
+
+    // 1. Default Builtin policy exposes exact corner bounds and invokes custom on_surface_unzoom.
+    let intercepted = Rc::new(RefCell::new(Vec::<SurfaceId>::new()));
+    let intercepted_cb = Rc::clone(&intercepted);
+    ws.on_surface_unzoom(move |surface| {
+        intercepted_cb.borrow_mut().push(surface);
+    });
+    h.step_idle(&mut ws, &mut viewer);
+    let fallback = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .surface_unzoom_fallback_bounds()
+        .expect("Builtin policy exposes fallback bounds");
+    assert_eq!(
+        fallback,
+        LogicalRect::new(800.0 - 3.0 - 20.0, 3.0, 20.0, 20.0).unwrap()
+    );
+
+    h.click(&mut ws, &mut viewer, rect_center(fallback));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(*intercepted.borrow(), vec![MAIN_SURFACE]);
+    assert_eq!(
+        ws.dockspace().zoomed(MAIN_SURFACE),
+        Some(ZoomTarget::Item(item)),
+        "custom handler must intercept fallback click without forcing internal unzoom"
+    );
+
+    // 2. HostManaged suppresses fallback bounds and rendering while needs_surface_unzoom_fallback stays true.
+    ws.set_surface_unzoom_fallback_policy(SurfaceUnzoomFallbackPolicy::HostManaged);
+    assert_eq!(
+        ws.surface_unzoom_fallback_policy(),
+        SurfaceUnzoomFallbackPolicy::HostManaged
+    );
+    h.step_idle(&mut ws, &mut viewer);
+    let layout = ws.last_layout(MAIN_SURFACE).unwrap();
+    assert!(layout.needs_surface_unzoom_fallback());
+    assert!(layout.surface_unzoom_fallback_bounds().is_none());
+
+    // 3. Clearing handler and restoring Builtin restores default unzoom on click.
+    ws.clear_surface_unzoom_handler();
+    ws.set_surface_unzoom_fallback_policy(SurfaceUnzoomFallbackPolicy::Builtin);
+    h.step_idle(&mut ws, &mut viewer);
+    let fallback = ws
+        .last_layout(MAIN_SURFACE)
+        .unwrap()
+        .surface_unzoom_fallback_bounds()
+        .unwrap();
+    h.click(&mut ws, &mut viewer, rect_center(fallback));
+    h.step_idle(&mut ws, &mut viewer);
+    assert_eq!(ws.dockspace().zoomed(MAIN_SURFACE), None);
+    assert!(
+        ws.last_layout(MAIN_SURFACE)
+            .unwrap()
+            .surface_unzoom_fallback_bounds()
+            .is_none()
+    );
+}

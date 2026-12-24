@@ -20,6 +20,7 @@ mod view;
 mod workspace;
 
 pub use dockspace;
+pub use dockspace_host::SurfaceUnzoomFallbackPolicy;
 pub use dockspace_host::a11y;
 pub use dockspace_host::close::PopOutCloseBehavior;
 pub use gpui;

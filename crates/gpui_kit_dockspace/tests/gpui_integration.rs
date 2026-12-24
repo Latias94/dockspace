@@ -10610,4 +10610,219 @@ mod wave6 {
             });
         }
     }
+
+    #[gpui_kit::test]
+    fn unzoom_fallback_policy_custom_handler_skin_and_splitter_context(cx: &mut TestAppContext) {
+        use gpui_kit::TestSupportExt as _;
+        use gpui_kit_dockspace::{
+            DockChromeSkin, SplitterRenderContext, SurfaceUnzoomFallbackContext,
+            SurfaceUnzoomFallbackPolicy,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct ReaderFeedbackSkin {
+            recorded_draw: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+            recorded_hit: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+            custom_fallback_seen: Rc<RefCell<Option<LogicalRect>>>,
+        }
+
+        impl DockChromeSkin for ReaderFeedbackSkin {
+            fn tab_bar_height(&self, _cx: &App) -> gpui::Pixels {
+                px(0.0)
+            }
+
+            fn surface_unzoom_fallback_metrics(
+                &self,
+                _cx: &App,
+            ) -> (gpui::Pixels, gpui::Pixels, gpui::Pixels) {
+                (px(88.0), px(28.0), px(8.0))
+            }
+
+            fn render_surface_unzoom_fallback(
+                &self,
+                ctx: SurfaceUnzoomFallbackContext,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) -> gpui::AnyElement {
+                *self.custom_fallback_seen.borrow_mut() = Some(ctx.bounds);
+                let on_restore = ctx.restore_callback();
+                gpui::div()
+                    .id(("reader-custom-unzoom", ctx.surface.get()))
+                    .size_full()
+                    .occlude()
+                    .test_support()
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_restore(window, cx);
+                    })
+                    .into_any_element()
+            }
+
+            fn render_splitter_with_context(
+                &self,
+                ctx: SplitterRenderContext<'_>,
+                _cx: &App,
+            ) -> gpui::AnyElement {
+                assert_eq!(ctx.cursor(), Some(gpui::CursorStyle::ResizeLeftRight));
+                *self.recorded_hit.borrow_mut() = Some(ctx.hit_bounds);
+                *self.recorded_draw.borrow_mut() = ctx.visual_draw_bounds;
+                gpui::div().size_full().into_any_element()
+            }
+        }
+
+        let [a, b] = [521, 522].map(|n| ItemId::try_new(n).unwrap());
+        let recorded_draw: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>> =
+            Rc::new(RefCell::new(None));
+        let recorded_hit: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>> =
+            Rc::new(RefCell::new(None));
+        let custom_fallback_seen: Rc<RefCell<Option<LogicalRect>>> = Rc::new(RefCell::new(None));
+        let layout_solved_fallback: Rc<RefCell<Option<LogicalRect>>> = Rc::new(RefCell::new(None));
+
+        let workspace = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let layout = DockLayout::single(
+                DockNode::split(
+                    dockspace::Axis::Horizontal,
+                    [
+                        (DockNode::central_tabs([a]), 1.0),
+                        (DockNode::tabs([b]), 1.0),
+                    ],
+                )
+                .unwrap(),
+            );
+            let ws = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            let pa = cx.new(|cx| DemoPanel::new("Reader", "reader", cx));
+            let pb = cx.new(|cx| DemoPanel::new("Notes", "notes", cx));
+            let fallback_out = Rc::clone(&layout_solved_fallback);
+            ws.update(cx, |ws, cx| {
+                #[cfg(feature = "motion")]
+                ws.set_motion_preference(dockspace::MotionPreference::Reduced, cx);
+                ws.set_skin(
+                    ReaderFeedbackSkin {
+                        recorded_draw: Rc::clone(&recorded_draw),
+                        recorded_hit: Rc::clone(&recorded_hit),
+                        custom_fallback_seen: Rc::clone(&custom_fallback_seen),
+                    },
+                    cx,
+                );
+                ws.on_layout_solved(move |_, layout, _| {
+                    *fallback_out.borrow_mut() = layout.surface_unzoom_fallback_bounds();
+                });
+                ws.register_panel(a, pa, cx);
+                ws.register_panel(b, pb, cx);
+            });
+            ws
+        });
+
+        let host = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DockSurfaceView::new(workspace.clone(), MAIN_SURFACE, cx));
+            Root::new(view, window, cx)
+        });
+        let mut ui = VisualTestContext::from_window(host.into(), cx);
+        ui.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+        redraw(&mut ui);
+
+        // 1. Custom render_splitter_with_context receives visual_draw_bounds offset inside hit_bounds.
+        let hit = recorded_hit.borrow().expect("splitter hit_bounds recorded");
+        let draw = recorded_draw
+            .borrow()
+            .expect("splitter visual_draw_bounds recorded");
+        assert!(hit.size.width > draw.size.width);
+        assert!(draw.origin.x > px(0.0));
+        assert!(draw.origin.x + draw.size.width <= hit.size.width + px(0.5));
+        assert!(layout_solved_fallback.borrow().is_none());
+
+        // 2. Zoom with hidden tab bar -> Builtin policy exposes exact 88x28 @ 8px corner rect
+        //    in BOTH on_layout_solved and ws.surface_unzoom_fallback_bounds(), and invokes
+        //    custom on_surface_unzoom handler outside the DockWorkspace borrow!
+        let intercepted = Rc::new(RefCell::new(Vec::<SurfaceId>::new()));
+        let intercepted_cb = Rc::clone(&intercepted);
+        let ws_in_cb = workspace.clone();
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_surface_unzoom(move |surface, _, cx| {
+                    // Verify re-entrant workspace read/update inside handler never panics.
+                    assert!(ws_in_cb.read(cx).dockspace().can_unzoom(surface));
+                    intercepted_cb.borrow_mut().push(surface);
+                });
+                ws.zoom(MAIN_SURFACE, ZoomTarget::Item(a), cx).unwrap();
+            });
+        });
+        redraw(&mut ui);
+
+        let expected_logical = LogicalRect::new(1000.0 - 8.0 - 88.0, 8.0, 88.0, 28.0).unwrap();
+        assert_eq!(*layout_solved_fallback.borrow(), Some(expected_logical));
+        assert_eq!(*custom_fallback_seen.borrow(), Some(expected_logical));
+        let ws_bounds = ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(
+                ws.last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .needs_surface_unzoom_fallback()
+            );
+            ws.surface_unzoom_fallback_bounds(MAIN_SURFACE).unwrap()
+        });
+        assert_eq!(ws_bounds.size, gpui::size(px(88.0), px(28.0)));
+
+        let custom_btn = control_bounds(&mut ui, ("reader-custom-unzoom", MAIN_SURFACE.get()));
+        ui.simulate_click(custom_btn.center(), Modifiers::none());
+        redraw(&mut ui);
+        assert_eq!(*intercepted.borrow(), vec![MAIN_SURFACE]);
+        // Custom handler chose not to call unzoom -> workspace stays zoomed under host control.
+        ui.update(|_, cx| {
+            assert!(workspace.read(cx).dockspace().can_unzoom(MAIN_SURFACE));
+        });
+
+        // 3. Switch to HostManaged -> fallback control disappears and exposed bounds become None,
+        //    while layout.needs_surface_unzoom_fallback() remains true for the host's own UI.
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_surface_unzoom_fallback_policy(SurfaceUnzoomFallbackPolicy::HostManaged, cx);
+            });
+        });
+        redraw(&mut ui);
+
+        assert!(layout_solved_fallback.borrow().is_none());
+        ui.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.surface_unzoom_fallback_policy(),
+                SurfaceUnzoomFallbackPolicy::HostManaged
+            );
+            assert!(
+                ws.last_layout(MAIN_SURFACE)
+                    .unwrap()
+                    .needs_surface_unzoom_fallback()
+            );
+            assert!(ws.surface_unzoom_fallback_bounds(MAIN_SURFACE).is_none());
+            assert!(
+                test_support::find(
+                    window,
+                    &[],
+                    &("reader-custom-unzoom", MAIN_SURFACE.get()).into()
+                )
+                .is_none(),
+                "HostManaged must suppress the built-in fallback control"
+            );
+        });
+
+        // 4. Switch back to Builtin + clear custom handler -> clicking restores normal layout
+        //    and subsequent frames recycle SolveBuffers cleanly.
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.clear_surface_unzoom_handler();
+                ws.set_surface_unzoom_fallback_policy(SurfaceUnzoomFallbackPolicy::Builtin, cx);
+            });
+        });
+        redraw(&mut ui);
+        let custom_btn = control_bounds(&mut ui, ("reader-custom-unzoom", MAIN_SURFACE.get()));
+        ui.simulate_click(custom_btn.center(), Modifiers::none());
+        redraw(&mut ui);
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(!ws.dockspace().can_unzoom(MAIN_SURFACE));
+            assert!(ws.surface_unzoom_fallback_bounds(MAIN_SURFACE).is_none());
+        });
+    }
 }

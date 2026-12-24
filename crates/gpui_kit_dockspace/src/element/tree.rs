@@ -382,7 +382,16 @@ pub(super) fn build_tree_layers(
         let target = ActiveResizeTarget::Splitter(sp.id);
         let hovered = chrome.resize_hover.as_ref() == Some(&target);
         let active = chrome.active_resize.as_ref() == Some(&target);
-        let el = skin.render_splitter(sp, hovered, active, cx);
+        let splitter_ctx = crate::skin::SplitterRenderContext {
+            splitter: sp,
+            hit_bounds: logical_to_bounds(sp.hit_bounds, Point::default()),
+            visual_draw_bounds: sp
+                .draw_bounds_in_hit_space()
+                .map(|rect| logical_to_bounds(rect, Point::default())),
+            hovered,
+            active,
+        };
+        let el = skin.render_splitter_with_context(splitter_ctx, cx);
         layers.mount(
             el,
             logical_to_bounds(sp.hit_bounds, origin),

@@ -590,36 +590,45 @@ impl Element for DockspaceElement {
                 }
             }
 
-            if layout.needs_surface_unzoom_fallback()
+            if let Some(fallback_rect) = layout.surface_unzoom_fallback_bounds()
                 && let Some(instance) = instance
             {
                 let main_bounds = logical_to_bounds(layout.main_bounds, origin);
-                let extent = px(24.0)
-                    .min(main_bounds.size.width)
-                    .min(main_bounds.size.height);
-                if extent > px(0.0) {
-                    let margin = px(6.0);
-                    let x = if chrome.direction == LayoutDirection::Rtl {
-                        (main_bounds.left() + margin).min(main_bounds.right() - extent)
-                    } else {
-                        (main_bounds.right() - margin - extent).max(main_bounds.left())
-                    };
-                    let y = (main_bounds.top() + margin).min(main_bounds.bottom() - extent);
-                    let restore = crate::skin::render_surface_unzoom_button(
-                        &chrome.style,
-                        self.workspace.clone(),
-                        instance,
-                        self.surface,
-                        cx,
-                    );
-                    layers.mount(
-                        restore,
-                        Bounds::new(gpui::point(x, y), size(extent, extent)),
-                        main_bounds,
-                        window,
-                        cx,
-                    );
-                }
+                let ws_for_restore = self.workspace.clone();
+                let surface_id = self.surface;
+                let on_restore: crate::skin::SurfaceUnzoomAction = Rc::new(move |window, cx| {
+                    let action = ws_for_restore.read_with(cx, |ws, _| {
+                        ws.matches_window(instance, window)
+                            .then(|| ws.surface_unzoom_handler())
+                    });
+                    if let Some(handler) = action {
+                        if let Some(callback) = handler {
+                            callback(surface_id, window, cx);
+                        } else {
+                            ws_for_restore.update(cx, |ws, cx| {
+                                if ws.matches_window(instance, window) {
+                                    let _ = ws.unzoom(surface_id, cx);
+                                }
+                            });
+                        }
+                    }
+                });
+                let fallback_ctx = crate::skin::SurfaceUnzoomFallbackContext::new(
+                    self.workspace.clone(),
+                    self.surface,
+                    fallback_rect,
+                    chrome.direction,
+                    chrome.style.labels.restore_layout.clone(),
+                    on_restore,
+                );
+                let restore = skin.render_surface_unzoom_fallback(fallback_ctx, window, cx);
+                layers.mount(
+                    restore,
+                    logical_to_bounds(fallback_rect, origin),
+                    main_bounds,
+                    window,
+                    cx,
+                );
             }
 
             if let Some(context) = context {

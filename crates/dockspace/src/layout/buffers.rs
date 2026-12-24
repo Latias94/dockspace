@@ -56,6 +56,21 @@ impl SolveBuffers {
         self.output.as_ref()
     }
 
+    /// Takes ownership of the last successfully published frame while keeping scratch buffers warm.
+    ///
+    /// Adapters that wrap each frame in `Rc<SurfaceLayout>` (or similar shared handles) can pair
+    /// this with [`Self::recycle_layout`] at the start of the next frame (`Rc::into_inner`) to
+    /// reuse all nested layout collections across frames with zero heap allocations.
+    pub fn take_layout(&mut self) -> Option<SurfaceLayout> {
+        self.output.take()
+    }
+
+    /// Recycles an owned [`SurfaceLayout`] back into the reusable output slot so the next
+    /// `solve*_into` call reuses its internal collection capacities.
+    pub fn recycle_layout(&mut self, layout: SurfaceLayout) {
+        self.output = Some(layout);
+    }
+
     /// Takes ownership of the last successfully published frame.
     pub fn into_layout(self) -> Option<SurfaceLayout> {
         self.output

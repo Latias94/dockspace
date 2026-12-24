@@ -13,8 +13,8 @@ use dockspace::{
     ActiveResizeTarget, ChromeInsets, ClosePlan, ContainerChromeQuery, DockError, DockEvent,
     DockLayout, DockPolicy, Dockspace, DragModifiers, DragStatus, ExternalDropTarget,
     FloatingChromeQuery, FloatingId, ItemId, LayoutConfig, LayoutDirection, LayoutMetrics,
-    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SurfaceHitOwner, SurfaceId, SurfaceKind,
-    SurfaceLayout, TabDropSlot, TabKey, WorkspaceInstanceId,
+    LogicalRect, MAIN_SURFACE, NodeId, PaneSizing, SolveBuffers, SurfaceHitOwner, SurfaceId,
+    SurfaceKind, SurfaceLayout, TabDropSlot, TabKey, WorkspaceInstanceId,
 };
 #[cfg(feature = "motion")]
 use dockspace::{MotionFrame, MotionMode, MotionPreference, MotionSettings};
@@ -25,6 +25,7 @@ use gpui::{
 
 use crate::panel::DockPanelHandle;
 use crate::skin::{DockChromeSkin, GpuiKitDockSkin};
+use dockspace_host::SurfaceUnzoomFallbackPolicy;
 use dockspace_host::close::{
     CloseConflictPolicy, CloseCoordinator, ExplicitMainRootClosePolicy, PopOutCloseBehavior,
 };
@@ -133,6 +134,12 @@ pub type LayoutSolvedHandler = Rc<dyn Fn(SurfaceId, &SurfaceLayout, Bounds<Pixel
 /// Callback invoked when a pop-out fails to open or its tear-off preview fails.
 pub type SurfaceOpenErrorHandler = Rc<dyn Fn(SurfaceId, String, &mut App)>;
 
+/// Callback invoked when the user activates the built-in headerless Restore/Unzoom fallback control.
+///
+/// Always invoked outside any [`DockWorkspace`] entity borrow so hosts can synchronize their own
+/// maximize/zen/narrow-window state machines and optionally call `DockWorkspace::unzoom`.
+pub type SurfaceUnzoomHandler = Rc<dyn Fn(SurfaceId, &mut Window, &mut App)>;
+
 #[cfg(any(test, feature = "test-support", feature = "native-multiview"))]
 type DesktopDragSampler = Box<dyn FnMut() -> Option<DesktopDragInput>>;
 
@@ -163,6 +170,7 @@ pub struct DockWorkspace {
     close: CloseCoordinator,
     gestures: GestureCoordinator,
     live_preview_mount: Option<LivePreviewMount>,
+    solve_buffers: BTreeMap<SurfaceId, SolveBuffers>,
     last_layouts: BTreeMap<SurfaceId, Rc<SurfaceLayout>>,
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
@@ -190,6 +198,8 @@ pub struct DockWorkspace {
     layout_solved_handler: Option<LayoutSolvedHandler>,
     pop_out_window_customizer: PopOutWindowCustomizer,
     surface_open_error_handler: Option<SurfaceOpenErrorHandler>,
+    surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy,
+    surface_unzoom_handler: Option<SurfaceUnzoomHandler>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -292,6 +302,7 @@ impl DockWorkspace {
                 ),
                 gestures: GestureCoordinator::default(),
                 live_preview_mount: None,
+                solve_buffers: BTreeMap::new(),
                 last_layouts: BTreeMap::new(),
                 surface_geometries: BTreeMap::new(),
                 measured_tab_bars: BTreeMap::new(),
@@ -319,6 +330,8 @@ impl DockWorkspace {
                 layout_solved_handler: None,
                 pop_out_window_customizer: PopOutWindowCustomizer::default(),
                 surface_open_error_handler: None,
+                surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy::Builtin,
+                surface_unzoom_handler: None,
                 _subscriptions: vec![window_closed_sub, keystroke_sub],
             }
         });
@@ -472,6 +485,63 @@ impl DockWorkspace {
         handler: impl Fn(SurfaceId, String, &mut App) + 'static,
     ) {
         self.surface_open_error_handler = Some(Rc::new(handler));
+    }
+
+    /// Returns the active [`SurfaceUnzoomFallbackPolicy`] controlling the automatic corner
+    /// Restore/Unzoom button shown when a surface is zoomed without any visible tab headers.
+    #[must_use]
+    pub const fn surface_unzoom_fallback_policy(&self) -> SurfaceUnzoomFallbackPolicy {
+        self.surface_unzoom_fallback_policy
+    }
+
+    /// Sets how this workspace handles headerless zoomed surfaces
+    /// (`layout.needs_surface_unzoom_fallback()`).
+    ///
+    /// Use [`SurfaceUnzoomFallbackPolicy::HostManaged`] when the host renders its own exit-zoom
+    /// or top-right toolbar affordance and does not want the adapter to mount a built-in button.
+    pub fn set_surface_unzoom_fallback_policy(
+        &mut self,
+        policy: SurfaceUnzoomFallbackPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface_unzoom_fallback_policy != policy {
+            self.surface_unzoom_fallback_policy = policy;
+            self.sync_and_notify(cx);
+        }
+    }
+
+    /// Installs a custom click handler invoked instead of calling `DockWorkspace::unzoom` directly
+    /// when the built-in headerless Restore/Unzoom fallback control is activated.
+    ///
+    /// Always invoked outside any [`DockWorkspace`] entity borrow so the callback can drive the
+    /// host's own maximize/narrow-window state machine and call `ws.unzoom(surface, cx)` safely.
+    pub fn on_surface_unzoom(
+        &mut self,
+        handler: impl Fn(SurfaceId, &mut Window, &mut App) + 'static,
+    ) {
+        self.surface_unzoom_handler = Some(Rc::new(handler));
+    }
+
+    /// Removes any custom [`Self::on_surface_unzoom`] handler, restoring the default `unzoom` action.
+    pub fn clear_surface_unzoom_handler(&mut self) {
+        self.surface_unzoom_handler = None;
+    }
+
+    pub(crate) fn surface_unzoom_handler(&self) -> Option<SurfaceUnzoomHandler> {
+        self.surface_unzoom_handler.clone()
+    }
+
+    /// Window-coordinate bounds currently reserved by the built-in headerless Restore/Unzoom
+    /// fallback control on `surface`, if one is mounted this frame.
+    ///
+    /// Hosts can subtract or avoid this rectangle when positioning their own corner overlays.
+    #[must_use]
+    pub fn surface_unzoom_fallback_bounds(&self, surface: SurfaceId) -> Option<Bounds<Pixels>> {
+        let rect = self
+            .last_layout(surface)?
+            .surface_unzoom_fallback_bounds()?;
+        let origin = self.surface_origin(surface)?;
+        Some(crate::multiview_bridge::logical_to_bounds(rect, origin))
     }
 
     /// Supplies desktop drag input for a host that provides its own desktop coordinates.
@@ -659,6 +729,18 @@ impl DockWorkspace {
             clip_unreachable_guides(&mut overlay, &solved, self.dockspace.active_drag_source());
             solved.overlay = Some(overlay);
         }
+        let fallback_bounds = match self.surface_unzoom_fallback_policy {
+            SurfaceUnzoomFallbackPolicy::Builtin => {
+                let (width, height, margin) = self.skin.surface_unzoom_fallback_metrics(cx);
+                solved.surface_unzoom_fallback_rect(
+                    f64::from(width),
+                    f64::from(height),
+                    f64::from(margin),
+                )
+            }
+            SurfaceUnzoomFallbackPolicy::HostManaged => None,
+        };
+        solved.set_surface_unzoom_fallback_bounds(fallback_bounds);
 
         let solved = Rc::new(solved);
         self.last_layouts.insert(surface, Rc::clone(&solved));
@@ -668,6 +750,9 @@ impl DockWorkspace {
         if self.tab_scroll_handles.len() > 64 {
             dockspace_host::windows::prune_node_map(&self.dockspace, &mut self.tab_scroll_handles);
             dockspace_host::windows::prune_node_map(&self.dockspace, &mut self.rtl_initial_reveal);
+        }
+        if self.solve_buffers.len() > 8 {
+            dockspace_host::windows::prune_surface_map(&self.dockspace, &mut self.solve_buffers);
         }
         if let Some(handler) = &self.layout_solved_handler {
             handler(surface, &solved, element_bounds);
@@ -691,12 +776,6 @@ impl DockWorkspace {
         bounds: LogicalRect,
         cx: &App,
     ) -> Result<SurfaceLayout, DockError> {
-        let metrics = WorkspaceMetrics {
-            panels: &self.panels,
-            skin: &self.skin,
-            cx,
-            detached: self.live_preview_mount.as_ref(),
-        };
         #[cfg(feature = "motion")]
         let motion = {
             let preference = self.effective_motion_preference(cx);
@@ -708,18 +787,36 @@ impl DockWorkspace {
                     preference,
                 })
         };
+        let buffers = self.solve_buffers.entry(surface).or_default();
+        if let Some(prev) = self.last_layouts.remove(&surface).and_then(Rc::into_inner) {
+            buffers.recycle_layout(prev);
+        }
+        let metrics = WorkspaceMetrics {
+            panels: &self.panels,
+            skin: &self.skin,
+            cx,
+            detached: self.live_preview_mount.as_ref(),
+        };
         #[cfg(feature = "motion")]
-        let mut solved = self.dockspace.solve_frame_animated(
-            surface,
-            bounds,
-            self.direction,
-            &metrics,
-            motion,
-        )?;
+        if let Some(frame) = motion {
+            self.dockspace.solve_frame_animated_into(
+                surface,
+                bounds,
+                self.direction,
+                &metrics,
+                frame,
+                buffers,
+            )?;
+        } else {
+            self.dockspace
+                .solve_frame_into(surface, bounds, self.direction, &metrics, buffers)?;
+        }
         #[cfg(not(feature = "motion"))]
-        let mut solved = self
-            .dockspace
-            .solve_frame(surface, bounds, self.direction, &metrics)?;
+        self.dockspace
+            .solve_frame_into(surface, bounds, self.direction, &metrics, buffers)?;
+        let mut solved = buffers
+            .take_layout()
+            .expect("solve_frame*_into populates output buffer on Ok");
         if let Some(overlay) = &mut solved.overlay {
             #[cfg(feature = "motion")]
             if self.motion_settings.mode == MotionMode::Off {

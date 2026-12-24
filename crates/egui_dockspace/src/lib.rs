@@ -63,6 +63,7 @@ pub mod workspace;
 pub use dockspace;
 pub use dockspace_chrome;
 pub use dockspace_host;
+pub use dockspace_host::SurfaceUnzoomFallbackPolicy;
 pub use egui;
 
 #[cfg(all(

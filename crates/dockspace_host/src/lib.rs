@@ -4,6 +4,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod actions;
+pub use actions::SurfaceUnzoomFallbackPolicy;
 #[cfg(feature = "chrome")]
 #[cfg_attr(docsrs, doc(cfg(feature = "chrome")))]
 pub use dockspace_chrome::a11y;
@@ -26,7 +27,7 @@ pub mod windows;
 
 /// Curated re-exports of the primary host-coordination types for ergonomic onboarding.
 pub mod prelude {
-    pub use crate::actions::{DockAction, TabCloseCandidates};
+    pub use crate::actions::{DockAction, SurfaceUnzoomFallbackPolicy, TabCloseCandidates};
     #[cfg(feature = "chrome")]
     #[cfg_attr(docsrs, doc(cfg(feature = "chrome")))]
     pub use crate::chrome_input::{
