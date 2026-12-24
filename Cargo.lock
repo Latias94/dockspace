@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "proptest",
  "serde",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace_chrome"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "dockspace",
  "proptest",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace_host"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace_os"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "dockspace",
  "objc2 0.6.5",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "egui_dockspace"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_dockspace"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "dockspace",
  "dockspace_chrome",

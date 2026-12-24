@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-24
+
+Backward-compatible lockstep patch release across all seven crates (`dockspace`, `dockspace_chrome`, `dockspace_host`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`) focused on per-frame `SolveBuffers` reuse across every official adapter, host-controlled headerless zoom fallback policies and overlay exclusion bounds, and foolproof custom splitter skinning.
+
+### Added
+
+- **Core buffer recycling, unzoom fallback geometry & splitter hit-space helper (`dockspace`)**:
+  - Added `SolveBuffers::{take_layout, recycle_layout}` so adapters wrapping each solved frame in `Rc<SurfaceLayout>` can recycle prior frames (`Rc::into_inner`) across `solve_frame_into` / `solve_frame_animated_into` with 0 heap allocations in steady state (verified by the 13th isolated zero-allocation gate test in `crates/dockspace/tests/allocations`).
+  - Added `SurfaceLayout::{surface_unzoom_fallback_rect, surface_unzoom_fallback_bounds, set_surface_unzoom_fallback_bounds}` to compute canonical RTL-aware corner fallback rectangles and expose each adapter's reserved fallback bounds directly on `SurfaceLayout` (automatically reset to `None` when recycled across frames).
+  - Added `SolvedSplitter::draw_bounds_in_hit_space()` returning the visual divider rectangle expressed relative to `hit_bounds`'s top-left origin.
+- **Shared headerless zoom fallback policy (`dockspace_host`, re-exported by `gpui_kit_dockspace`, `gpui_dockspace`, and `egui_dockspace`)**:
+  - Added `SurfaceUnzoomFallbackPolicy::{Builtin, HostManaged}` (`Default = Builtin`, optional `serde`, exported from `dockspace_host`, `dockspace_host::actions`, `dockspace_host::prelude`, and all three desktop adapters).
+- **Host-controlled zoom fallback & custom splitter skin context (`gpui_kit_dockspace`, `gpui_dockspace`, `egui_dockspace`)**:
+  - Added `surface_unzoom_fallback_policy`, `set_surface_unzoom_fallback_policy`, `on_surface_unzoom` (invoked outside workspace borrows so hosts can drive their own maximize/narrow-window state machines), and `clear_surface_unzoom_handler` across `gpui_kit_dockspace`, `gpui_dockspace`, and `egui_dockspace` (plus `with_surface_unzoom_fallback_policy` on `EguiDockWorkspace`).
+  - Populated `SurfaceLayout::surface_unzoom_fallback_bounds()` during layout solve (before `on_layout_solved` fires) in all three desktop adapters when `Builtin` is active, and cleared it to `None` under `HostManaged` (while keeping `needs_surface_unzoom_fallback() == true` for host-managed UIs).
+  - Added `gpui_kit_dockspace::DockWorkspace::surface_unzoom_fallback_bounds(surface)`, `SurfaceUnzoomFallbackContext`, `SurfaceUnzoomAction`, and `DockChromeSkin::{surface_unzoom_fallback_metrics, render_surface_unzoom_fallback}` for localized/custom fallback rendering and footprint reporting.
+  - Added `gpui_kit_dockspace::SplitterRenderContext` (exposing first-class `visual_draw_bounds` offset relative to `hit_bounds` plus `cursor()`) and `DockChromeSkin::render_splitter_with_context` (default-forwarding to `render_splitter` for 100% backward compatibility).
+
+### Changed & Fixed
+
+- **Per-frame `SolveBuffers` reuse across all four adapters (`gpui_kit_dockspace`, `gpui_dockspace`, `egui_dockspace`, `ratatui-demo`)**:
+  - Switched `gpui_kit_dockspace`, `gpui_dockspace`, `egui_dockspace`, and `integration/ratatui-demo` from allocating `solve_frame` / `solve_frame_animated` calls to per-surface `SolveBuffers` reuse with `Rc::into_inner` layout recycling and automatic pruning on surface close or session reset.
+- **Documentation (`docs/HOST_INTEGRATION_GUIDE.md`)**:
+  - Documented `SolveBuffers::{take_layout, recycle_layout}`, `SurfaceUnzoomFallbackPolicy`, `SurfaceLayout::surface_unzoom_fallback_bounds`, and `SolvedSplitter::draw_bounds_in_hit_space` / `SplitterRenderContext::visual_draw_bounds`.
+
 ## [0.11.0] - 2026-12-23
 
 Major lockstep **Host Coordination (`dockspace_host`), Zero-Allocation Solving, Tab Pinning, Chrome Surface Arbitration & Tactile UI Craft** release across all seven crates (`dockspace`, `dockspace_chrome`, `dockspace_host`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`).
@@ -538,7 +563,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/Latias94/dockspace/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Latias94/dockspace/compare/f3367f80...v0.11.0
 [0.10.0]: https://github.com/Latias94/dockspace/compare/v0.9.0...f3367f80
 [0.9.0]: https://github.com/Latias94/dockspace/compare/v0.8.0...v0.9.0
