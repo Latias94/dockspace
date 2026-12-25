@@ -148,13 +148,14 @@ impl EguiDockWorkspace {
             .middle_tab_press
             .captured()
             .is_some_and(|press| press.surface == surface)
-            && ctx.input(|input| {
-                !input.focused
-                    || input.viewport().focused == Some(false)
-                    || input.pointer.button_pressed(PointerButton::Middle)
-                    || (!input.pointer.button_down(PointerButton::Middle)
-                        && !input.pointer.button_clicked(PointerButton::Middle))
-            })
+            && (!interactive
+                || ctx.input(|input| {
+                    !input.focused
+                        || input.viewport().focused == Some(false)
+                        || input.pointer.button_pressed(PointerButton::Middle)
+                        || (!input.pointer.button_down(PointerButton::Middle)
+                            && !input.pointer.button_clicked(PointerButton::Middle))
+                }))
         {
             self.middle_tab_press.cancel();
         }
@@ -599,6 +600,20 @@ impl EguiDockWorkspace {
         self.last_tab_selections.remove(&surface);
         self.chrome_states.remove(&surface);
         self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
+        if self
+            .tab_press
+            .captured()
+            .is_some_and(|press| press.target.surface == surface)
+        {
+            self.tab_press.cancel();
+        }
+        if self
+            .middle_tab_press
+            .captured()
+            .is_some_and(|press| press.surface == surface)
+        {
+            self.middle_tab_press.cancel();
+        }
     }
 
     fn store_last_layout(&mut self, surface: SurfaceId, layout: Rc<SurfaceLayout>) {

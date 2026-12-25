@@ -669,13 +669,14 @@ impl A11yTree {
                 && let Some(chrome) = chrome
             {
                 for &(action_id, bounds) in chrome.edge_dock_actions(dock.root) {
-                    let action_occluded = bounds.intersect(layout.bounds).is_none_or(|vis| {
+                    let visible = bounds.intersect(layout.bounds);
+                    let action_occluded = visible.is_none_or(|vis| {
                         layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
                     });
                     let mut action_node = A11yNode::new(
                         A11yIdentity::HeaderAction(A11yActionOwner::EdgeDock(dock.side), action_id),
                         A11yRole::Button,
-                        bounds,
+                        visible.unwrap_or(bounds),
                         A11yLabelHint::HeaderAction(action_id),
                     );
                     action_node.state.focusable = !action_occluded;
@@ -728,8 +729,9 @@ impl A11yTree {
                 if let Some(chrome) = chrome {
                     let mut title_children = ChildAppender::new(title_idx);
                     for &(action_id, bounds) in chrome.floating_actions(frame.id) {
+                        let visible = bounds.intersect(title_bounds);
                         let action_occluded = title_occluded
-                            || bounds.intersect(title_bounds).is_none_or(|vis| {
+                            || visible.is_none_or(|vis| {
                                 layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
                             });
                         let mut action_node = A11yNode::new(
@@ -738,7 +740,7 @@ impl A11yTree {
                                 action_id,
                             ),
                             A11yRole::Button,
-                            bounds,
+                            visible.unwrap_or(bounds),
                             A11yLabelHint::HeaderAction(action_id),
                         );
                         action_node.state.focusable = !action_occluded;
@@ -870,11 +872,10 @@ impl A11yTree {
                     }
                 }
 
-                // The strip retains model order in either direction. Only consume a solved
-                // tab when its member is reached, keeping offscreen identities in the arena.
-                let mut solved = strip.into_iter().flat_map(|s| &s.tabs).peekable();
+                // Project model order in either direction and match each visible member against
+                // the strip without head-of-line stalling when the strip is stale or reordered.
                 for (idx, member) in tabs.visible_members().enumerate() {
-                    let tab = solved.next_if(|tab| tab.key == member.key);
+                    let tab = strip.and_then(|s| s.tabs.iter().find(|tab| tab.key == member.key));
                     let (bounds, occluded) = match tab {
                         Some(tab) => project_bounds(tab.visible_bounds),
                         None if strip.is_some() => (visible_header, true),

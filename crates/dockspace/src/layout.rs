@@ -1009,10 +1009,9 @@ fn solve_frame_contents(
     // Park every side before filling any slot. A newly inserted side cannot
     // consume another drawer's tree, even when all drawers temporarily vanish.
     let solved_edge_docks = &mut frame.edge_docks;
-    scratch.hidden_drawers.reserve(solved_edge_docks.len());
     for dock in solved_edge_docks.drain(..) {
         if let Some(old) = dock.tree {
-            scratch.hidden_drawers.push((dock.side, old));
+            scratch.park_hidden_drawer(dock.side, old);
         }
     }
     for placement in budget.placements.iter() {

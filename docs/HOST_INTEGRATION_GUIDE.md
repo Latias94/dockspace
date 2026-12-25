@@ -68,7 +68,7 @@ Follow this exact per-frame order to guarantee **zero-frame resize lag**, **back
    └─ chrome.clear_actions() -> measure/reproject strips -> register floating/edge actions
    └─ chrome.prune_nodes(|n| core.has_tabs(n))  (preserves scroll offsets of hidden/zoomed containers!)
 5. Paint Back-to-Front & Clip Strictly
-   └─ main -> docked edge_docks -> island edge_docks -> contained floats (Z-order) -> fallback unzoom pill -> overlay/popup
+   └─ docked edge_docks -> main (+ fallback unzoom pill) -> island edge_docks -> contained floats (Z-order) -> overlay/popup
 6. Schedule Next Wakeup
    └─ FrameDemand::from_frame(&core, layout).merge(hover_reveal).merge(auto_scroll) -> FrameTimer
 ```

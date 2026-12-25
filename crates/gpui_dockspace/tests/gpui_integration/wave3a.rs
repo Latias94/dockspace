@@ -577,3 +577,74 @@ fn island_mode_button_wins_over_pop_out_dock_back(cx: &mut TestAppContext) {
     frame(&mut pop);
     assert!(work.read(|ws| !ws.last_layout(POP_OUT).unwrap().edge_docks[0].is_island()));
 }
+
+#[gpui::test]
+fn resize_only_clears_pending_so_user_resizes_never_snap_back(cx: &mut TestAppContext) {
+    let pop_surface = DockSurface::new(
+        POP_OUT,
+        DockRoot::new(RootId::const_new::<20>(), DockNode::tabs([B, C])),
+    )
+    .with_viewport_placement(placement(40., 400.));
+    let layout = DockLayout::new([main_surface(DockNode::central_tabs([A])), pop_surface]).unwrap();
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let pop_handle = get_handle(&mut work, POP_OUT);
+    let mut pop = VisualTestContext::from_window(pop_handle, cx);
+    frame(&mut pop);
+    let requested = placement(180., 520.);
+    work.update(|ws, _, cx| {
+        let mut next = ws.dockspace().to_layout();
+        next.surfaces
+            .iter_mut()
+            .find(|s| s.id == POP_OUT)
+            .unwrap()
+            .viewport_placement = Some(requested);
+        ws.reset_layout(next, cx).unwrap();
+    });
+    cx.run_until_parked();
+    frame(&mut pop);
+    // Unchanged-origin geometry notification keeps the saved requested origin.
+    assert_eq!(
+        work.read(|ws| ws.dockspace().surface_viewport_placement(POP_OUT)),
+        Some(requested)
+    );
+    // Manual user resize followed by an unrelated tab switch must NOT snap back to 520px.
+    pop.simulate_resize(gpui::size(px(660.), px(420.)));
+    cx.run_until_parked();
+    work.update(|ws, _, cx| {
+        let tabs = ws.dockspace().item_location(C).unwrap().node;
+        ws.edit(cx, |core| {
+            core.select_tab(tabs, C.into()).unwrap();
+        });
+    });
+    cx.run_until_parked();
+    pop.update(|window, _| {
+        assert_eq!(window.viewport_size(), gpui::size(px(660.), px(420.)));
+    });
+}
+
+#[gpui::test]
+fn open_context_menu_invalidates_on_item_generation_bump(cx: &mut TestAppContext) {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B]));
+    let mut work = Fixture::new(cx, layout, DockPolicy::default());
+    let tab_center = work.read(|ws| {
+        let tabs = ws.dockspace().item_location(A).unwrap().node;
+        let rect = ws.tab_bounds(MAIN_SURFACE, A.into()).unwrap();
+        let _ = tabs;
+        rect.center()
+    });
+    work.ui
+        .simulate_mouse_down(tab_center, MouseButton::Right, Modifiers::none());
+    work.ui
+        .simulate_mouse_up(tab_center, MouseButton::Right, Modifiers::none());
+    frame(&mut work.ui);
+    work.update(|ws, _, cx| {
+        ws.edit(cx, |core| {
+            assert!(core.renew_item_instance(A));
+        });
+    });
+    frame(&mut work.ui);
+    // Enter should not execute Close against the renewed instance because the stale menu cleared.
+    work.ui.simulate_keystrokes("enter");
+    frame(&mut work.ui);
+    assert!(work.read(|ws| ws.dockspace().is_item_open(A)));
+}

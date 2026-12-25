@@ -19,6 +19,7 @@ use gpui::{
 use super::{Action, FrameGeometry, Painter, bounds_at, tab_title};
 use crate::multiview_bridge::{Stamp, WindowSession};
 use crate::skin::edge_icon;
+use crate::workspace::PanelIdentity;
 use crate::{DockIcon, DockSkinLabels, DockWorkspace, PanelMenuItem};
 
 const ROW_HEIGHT: f64 = 28.0;
@@ -55,30 +56,51 @@ pub(crate) struct Menu {
     navigation: dockspace_chrome::PopupNavigation<Command>,
     kind: MenuKind,
     anchor: LogicalRect,
+    panels: Vec<PanelIdentity>,
     focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
 }
 
 impl Menu {
     pub(crate) fn covers(&self, ws: &DockWorkspace, item: ItemId) -> bool {
-        match self.kind {
-            MenuKind::Tabs(node) | MenuKind::Actions(node, _) | MenuKind::Context(node, _) => {
-                ws.contains_item(node, item)
+        self.panels.iter().any(|panel| panel.item == item)
+            || match self.kind {
+                MenuKind::Tabs(node) => ws.contains_item(node, item),
+                MenuKind::Actions(node, key) | MenuKind::Context(node, key) => {
+                    key.item() == Some(item) || ws.contains_item(node, item)
+                }
+                MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => ws
+                    .core
+                    .floating_root(self.session.stamp.surface, id)
+                    .is_some_and(|root| ws.core.items_in_root(root).contains(&item)),
             }
-            MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => ws
-                .core
-                .floating_root(self.session.stamp.surface, id)
-                .is_some_and(|root| ws.core.items_in_root(root).contains(&item)),
-        }
+    }
+
+    pub(crate) fn is_live(&self, ws: &DockWorkspace) -> bool {
+        self.panels
+            .iter()
+            .all(|panel| ws.panel_identity(panel.item) == Some(*panel))
     }
 
     pub(super) fn open(
+        ws: &DockWorkspace,
         session: WindowSession,
         kind: MenuKind,
         anchor: LogicalRect,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        let panels = match kind {
+            MenuKind::Tabs(_) => Vec::new(),
+            MenuKind::Context(_, key) | MenuKind::Actions(_, key) => {
+                ws.close_members(key.close_scope()).unwrap_or_default()
+            }
+            MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => ws
+                .core
+                .floating_root(session.stamp.surface, id)
+                .and_then(|root| ws.close_members(CloseScope::Root(root)))
+                .unwrap_or_default(),
+        };
         let previous_focus = window.focused(cx);
         let focus = cx.focus_handle().tab_stop(false);
         focus.focus(window, cx);
@@ -86,6 +108,7 @@ impl Menu {
             session,
             kind,
             anchor,
+            panels,
             navigation: {
                 let mut nav = dockspace_chrome::PopupNavigation::default();
                 nav.open(None);
@@ -301,6 +324,7 @@ impl Menu {
             self.session.matches(ws, window)
                 && menu.focus == self.focus
                 && menu.is_focused(window)
+                && menu.is_live(ws)
                 && ws
                     .frame(self.session.stamp)
                     .is_some_and(|frame| menu.anchor(frame).is_some())

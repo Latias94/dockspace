@@ -213,7 +213,7 @@ impl ChromeInputStateMachine {
             ChromeEvent::Cancel => return,
             ChromeEvent::Popup(key) => {
                 self.press.cancel();
-                Self::navigate(state, key, out);
+                Self::navigate(state, layout, key, out);
                 return;
             }
             ChromeEvent::Adjust(id, by) => {
@@ -374,7 +374,8 @@ impl ChromeInputStateMachine {
                     let selected = state
                         .popup()
                         .and_then(|p| p.menu.row(k))
-                        .is_some_and(|row| row.selected);
+                        .is_some_and(|row| row.selected)
+                        || layout.tabs(n).is_some_and(|t| t.selected == Some(k));
                     Self::select_row(state, n, k, selected, out);
                 }
                 Target::Strip(n, Strip::OverflowMenu) => out.push(I::OpenPopup(n)),
@@ -423,7 +424,12 @@ impl ChromeInputStateMachine {
         }
     }
 
-    fn navigate(state: &mut ChromeSurfaceState, key: PopupKey, out: &mut Vec<ChromeIntent<'_>>) {
+    fn navigate(
+        state: &mut ChromeSurfaceState,
+        layout: &SurfaceLayout,
+        key: PopupKey,
+        out: &mut Vec<ChromeIntent<'_>>,
+    ) {
         let Some(popup) = state.popup() else {
             return;
         };
@@ -444,7 +450,11 @@ impl ChromeInputStateMachine {
             PopupKey::Last => last,
             PopupKey::Accept => {
                 if let Some(i) = current {
-                    Self::select_row(state, popup.node, rows[i].key, rows[i].selected, out);
+                    let selected = rows[i].selected
+                        || layout
+                            .tabs(popup.node)
+                            .is_some_and(|t| t.selected == Some(rows[i].key));
+                    Self::select_row(state, popup.node, rows[i].key, selected, out);
                 }
                 return;
             }

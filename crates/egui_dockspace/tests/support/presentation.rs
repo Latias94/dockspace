@@ -482,3 +482,53 @@ fn tiny_restore_is_clamped_and_sizing_changes_during_drag_refresh_geometry() {
         Some(layout.main_bounds)
     );
 }
+
+#[test]
+fn middle_tab_press_cancels_on_modal_occlusion_and_tiny_frame() {
+    let (mut ws, mut viewer, mut h) = fixture();
+    let node = main_tree(&ws).tabs[0].node;
+    let a = tab_body_center(&ws, MAIN_SURFACE, node, A.into());
+    // Press middle button on A, then open a modal (simulated via non-interactive frame) and return.
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(a),
+            Event::PointerButton {
+                pos: a,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+        0.02,
+    );
+    // Shrink frame < 1px while middle button is held, then recover and release on A.
+    let saved = h.screen;
+    h.screen.max = Pos2::new(0.5, 0.5);
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![Event::PointerMoved(Pos2::new(300.0, 300.0))],
+        Modifiers::NONE,
+        0.02,
+    );
+    h.screen = saved;
+    h.step(
+        &mut ws,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(a),
+            Event::PointerButton {
+                pos: a,
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+        0.02,
+    );
+    assert!(ws.dockspace().is_item_open(A));
+}

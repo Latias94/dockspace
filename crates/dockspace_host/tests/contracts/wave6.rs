@@ -2323,3 +2323,225 @@ fn tear_off_activation_obeys_the_final_window_plan() {
     plan.rebuild_effects(&mut core, &mut queue);
     assert!(!queue.contains(&activate));
 }
+
+#[test]
+fn focus_navigator_rejects_closed_drawer_after_live_unzoom() {
+    let dock = EdgeDockSpec::new(
+        DockSide::Left,
+        DockRoot::new(
+            RootId::const_new::<20>(),
+            DockNode::tabs([item(2), item(3)]),
+        ),
+        220.,
+    )
+    .with_open(false);
+    let layout = DockLayout::new([DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::central_tabs([item(1)])),
+    )
+    .with_edge_dock(dock)])
+    .unwrap();
+    let mut core = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+    let dock_tabs = core.item_location(item(2)).unwrap().node;
+    core.zoom(MAIN_SURFACE, ZoomTarget::Node(dock_tabs))
+        .unwrap();
+    let zoomed_layout = crate::solve(&core);
+    core.unzoom(MAIN_SURFACE).unwrap();
+
+    let nav = FocusNavigator {
+        core: &core,
+        layout: &zoomed_layout,
+    };
+    assert_eq!(nav.target(Some(dock_tabs)), None);
+    assert_eq!(
+        nav.resolve(Some(dock_tabs), FocusCommand::CloseFocused),
+        None
+    );
+    assert_eq!(
+        nav.resolve(Some(dock_tabs), FocusCommand::FocusNextTab),
+        None
+    );
+}
+
+#[test]
+fn gesture_coordinator_retires_external_drag_after_cancel_all_gestures() {
+    use dockspace_host::gesture::{GestureCoordinator, GesturePhase};
+    let mut core = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([item(1), item(2)])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let mut gestures = GestureCoordinator::default();
+    gestures.begin_external_drag(&mut core);
+    assert_eq!(gestures.phase(&core), GesturePhase::ExternalDrag);
+    core.cancel_all_gestures();
+    assert_eq!(gestures.phase(&core), GesturePhase::Idle);
+    assert!(!gestures.has_active_gesture(&core));
+}
+
+#[test]
+fn build_menu_rejects_tabs_moved_to_another_surface() {
+    let mut core = Dockspace::from_layout(
+        DockLayout::single(
+            DockNode::equal_split(
+                Axis::Horizontal,
+                [DockNode::central_tabs([item(1)]), DockNode::tabs([item(2)])],
+            )
+            .unwrap(),
+        ),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let moved_tabs = core.item_location(item(2)).unwrap().node;
+    let stale = crate::solve(&core);
+    core.pop_out(
+        DragSource::Tab {
+            tabs: moved_tabs,
+            key: key(2),
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    let opts = MenuOptions::default();
+    let policy = DefaultMenuHostPolicy;
+    assert_eq!(
+        build_menu(
+            &core,
+            &stale,
+            MenuTarget::TabList { tabs: moved_tabs },
+            opts,
+            &policy
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        build_menu(
+            &core,
+            &stale,
+            MenuTarget::TabContext {
+                tabs: moved_tabs,
+                key: key(2),
+            },
+            opts,
+            &policy
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        build_menu(
+            &core,
+            &stale,
+            MenuTarget::PanelActions {
+                node: moved_tabs,
+                key: key(2),
+            },
+            opts,
+            &policy
+        ),
+        Vec::new()
+    );
+}
+
+#[cfg(feature = "chrome")]
+#[test]
+fn chrome_input_emits_redraw_when_stale_popup_selects_already_active_layout_tab() {
+    use dockspace_chrome::{
+        ChromeSurfaceState, OverflowPopup, PopupMenuRequest, PopupRowMeasurement, SurfaceHitOptions,
+    };
+    use dockspace_host::chrome_input::{
+        ChromeEvent, ChromeInputConfig, ChromeInputStateMachine, ChromeIntent, PopupKey,
+    };
+    use dockspace_host::press::{Button, PointerSample};
+    use dockspace_host::session::{HostSession, SessionStamp, SurfaceInstance};
+
+    let mut core = Dockspace::from_layout(
+        DockLayout::single(DockNode::central_tabs([item(1), item(2)])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let tabs = core.item_location(item(1)).unwrap().node;
+    let initial = crate::solve(&core);
+    let solved_tabs = initial.tabs(tabs).unwrap();
+    let make_popup = || {
+        let menu = PopupMenuRequest::new(
+            solved_tabs.header_bounds.unwrap(),
+            initial.bounds,
+            &solved_tabs.members,
+        )
+        .direction(LayoutDirection::Ltr)
+        .solve_with(|_| PopupRowMeasurement {
+            closable: true,
+            trailing_extent: 18.,
+            ..PopupRowMeasurement::default()
+        });
+        OverflowPopup {
+            node: tabs,
+            frame: menu.bounds,
+            menu,
+        }
+    };
+    let mut state = ChromeSurfaceState::default();
+    state.open_popup(make_popup());
+    // Change selection in core & layout without calling state.update_popup.
+    core.select_tab(tabs, key(2)).unwrap();
+    let updated = crate::solve(&core);
+    let stamp = SessionStamp {
+        session: HostSession::default(),
+        instance: SurfaceInstance(MAIN_SURFACE, 1),
+    };
+    let mut input = ChromeInputStateMachine::new(ChromeInputConfig::default());
+    let mut out = Vec::new();
+    input.handle(
+        stamp,
+        &mut state,
+        &updated,
+        SurfaceHitOptions::default(),
+        ChromeEvent::Popup(PopupKey::Next),
+        &mut out,
+    );
+    out.clear();
+    input.handle(
+        stamp,
+        &mut state,
+        &updated,
+        SurfaceHitOptions::default(),
+        ChromeEvent::Popup(PopupKey::Accept),
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![ChromeIntent::Select(tabs, key(2)), ChromeIntent::Redraw]
+    );
+
+    // Also test pointer click on row 2 when popup is stale relative to layout.
+    let popup2 = make_popup();
+    let row2_center = popup2.menu.row(key(2)).unwrap().bounds.center();
+    state.open_popup(popup2);
+    out.clear();
+    let p = PointerSample {
+        point: row2_center,
+        now: std::time::Duration::from_millis(10),
+    };
+    input.handle(
+        stamp,
+        &mut state,
+        &updated,
+        SurfaceHitOptions::default(),
+        ChromeEvent::Down(Button::Primary, p, Some(1)),
+        &mut out,
+    );
+    out.clear();
+    input.handle(
+        stamp,
+        &mut state,
+        &updated,
+        SurfaceHitOptions::default(),
+        ChromeEvent::Up(Button::Primary, p),
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![ChromeIntent::Select(tabs, key(2)), ChromeIntent::Redraw]
+    );
+}

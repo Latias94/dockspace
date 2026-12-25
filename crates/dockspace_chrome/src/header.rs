@@ -383,15 +383,34 @@ impl SolvedSurfaceFallback {
             1.0
         };
         let width = (button_width * count).min(main.width());
-        let x = match layout.direction {
-            LayoutDirection::Ltr => main.max().x() - width,
-            LayoutDirection::Rtl => main.x(),
+        let max_y = (main.y() + height).min(main.max().y());
+        let rect = match layout.direction {
+            LayoutDirection::Ltr => {
+                let x = (main.max().x() - width).max(main.x());
+                LogicalRect::from_min_max(
+                    LogicalPoint::new(x, main.y()).ok()?,
+                    LogicalPoint::new(main.max().x(), max_y).ok()?,
+                )
+                .ok()?
+            }
+            LayoutDirection::Rtl => {
+                let max_x = (main.x() + width).min(main.max().x());
+                LogicalRect::from_min_max(
+                    LogicalPoint::new(main.x(), main.y()).ok()?,
+                    LogicalPoint::new(max_x, max_y).ok()?,
+                )
+                .ok()?
+            }
         };
-        let rect = LogicalRect::new(x, main.y(), width, height).ok()?;
         let min_width = nonnegative_finite(min_button_width)
             .min(button_width)
             .min(rect.width());
-        let slot_width = (rect.width() / count).clamp(min_width, button_width);
+        let two_fit = has_dock_back && has_unzoom && min_width * 2.0 <= main.width();
+        let slot_width = if two_fit {
+            (rect.width() / 2.0).min(button_width)
+        } else {
+            (rect.width() / count).clamp(min_width, button_width)
+        };
         let width_for = |enabled| if enabled { slot_width } else { 0.0 };
         let slots = [
             HeaderActionSlot::new(HeaderActionId::DockBack, width_for(has_dock_back), 1),

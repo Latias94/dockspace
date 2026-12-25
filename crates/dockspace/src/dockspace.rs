@@ -88,12 +88,17 @@ pub(crate) type TxGate = Arc<AtomicU8>;
 pub(crate) const STAGED: u8 = 0;
 pub(crate) const COMMITTED: u8 = 1;
 pub(crate) const ABORTED: u8 = 2;
+pub(crate) const DISPLACED: u8 = 3;
 
 struct TxCommitGuard(TxGate);
 
 impl TxCommitGuard {
     fn commit(self) {
         self.0.store(COMMITTED, Ordering::Release);
+    }
+
+    fn displace(self) {
+        self.0.store(DISPLACED, Ordering::Release);
     }
 }
 
@@ -231,7 +236,7 @@ impl Dockspace {
     fn has_aborted_tx_gate(&self) -> bool {
         self.tx_gates
             .iter()
-            .any(|gate| gate.load(Ordering::Acquire) == ABORTED)
+            .any(|gate| matches!(gate.load(Ordering::Acquire), ABORTED | DISPLACED))
     }
 
     // A stage can escape via mem::replace. Retire its inherited close session lazily,
@@ -252,8 +257,9 @@ impl Dockspace {
 
     /// Returns the monotonic generation of internal drag and resize gestures.
     ///
-    /// Starts at zero and advances on each successful gesture start and layout reset or
-    /// replacement. A gesture that ends between two observations still advances the count.
+    /// Starts at zero and advances on each successful gesture start, [`Self::cancel_all_gestures`]
+    /// (including structural tree commits), and layout reset or replacement. A gesture that ends
+    /// between two observations still advances the count.
     #[must_use]
     pub const fn gesture_generation(&self) -> u64 {
         self.gesture_generation
@@ -408,7 +414,8 @@ impl Dockspace {
         let guard = TxCommitGuard(Arc::new(AtomicU8::new(STAGED)));
         staged.tx_gates.push(Arc::clone(&guard.0));
         let value = f(&mut staged)?;
-        // A replacement workspace owns its own session. Abort the displaced stage's gate.
+        // A replacement workspace owns its own session. Mark the displaced stage's gate so
+        // escaped stages detach their close session while LayoutHistory retains committed records.
         if staged.instance_id == self.instance_id
             && staged
                 .tx_gates
@@ -418,6 +425,7 @@ impl Dockspace {
             staged.tx_gates.pop();
             guard.commit();
         } else {
+            guard.displace();
             staged.gesture_generation = staged
                 .gesture_generation
                 .max(self.gesture_generation)
@@ -681,6 +689,7 @@ impl Dockspace {
         self.cancel_drag();
         self.cancel_resize();
         self.external_drag = None;
+        self.bump_gesture_generation();
     }
 
     /// Pure read-only static layout solve for `surface` (zero mutation, zero motion interpolation).

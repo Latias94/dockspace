@@ -300,7 +300,7 @@ pub(super) fn reconcile_window(
             if let Some((_, placement, minimized, update_bounds)) = placement {
                 application =
                     apply_window_placement(window, placement, minimized, update_bounds, cx);
-                if placement.is_none() {
+                if placement.is_none() || application == BoundsApplication::ResizeOnly {
                     cleared_bounds = viewport_placement(window, None).placement;
                 }
             }

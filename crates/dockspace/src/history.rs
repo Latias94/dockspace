@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, atomic::Ordering};
 
-use crate::dockspace::{ABORTED, COMMITTED, Dockspace, STAGED, TxGate, gates_live};
+use crate::dockspace::{ABORTED, COMMITTED, DISPLACED, Dockspace, STAGED, TxGate, gates_live};
 use crate::error::DockError;
 use crate::ids::WorkspaceInstanceId;
 use crate::model::DockLayout;
@@ -265,7 +265,7 @@ impl LayoutHistory {
                 self.checkpoints.truncate(index);
                 continue;
             }
-            if state == COMMITTED {
+            if state == COMMITTED || state == DISPLACED {
                 self.checkpoints.remove(index);
             } else {
                 index += 1;

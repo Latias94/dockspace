@@ -351,7 +351,7 @@ impl Action {
                     .is_some_and(|menu| menu.matches(stamp, kind));
                 ws.dismiss_menu(window, cx);
                 if !was_open {
-                    ws.menu = Some(Menu::open(session, kind, anchor, window, cx));
+                    ws.menu = Some(Menu::open(ws, session, kind, anchor, window, cx));
                 }
             }
         }

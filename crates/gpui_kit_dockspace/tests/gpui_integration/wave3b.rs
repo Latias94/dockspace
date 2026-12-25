@@ -544,3 +544,96 @@ fn floating_title_occludes_headerless_dock_back(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn held_mouse_down_on_restore_cannot_unzoom_switched_zoom_target(cx: &mut TestAppContext) {
+    let layout = DockLayout::single(DockNode::central_tabs([A, B]));
+    let (ws, mut ui) = mount(cx, layout);
+    ui.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.zoom(MAIN_SURFACE, ZoomTarget::Item(A), cx).unwrap();
+        });
+    });
+    redraw(&mut ui);
+    let restore =
+        control_bounds(&mut ui, ("dockspace-surface-unzoom", MAIN_SURFACE.get())).center();
+    ui.simulate_mouse_down(restore, MouseButton::Left, Modifiers::none());
+    ui.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.zoom(MAIN_SURFACE, ZoomTarget::Item(B), cx).unwrap();
+        });
+    });
+    redraw(&mut ui);
+    ui.simulate_mouse_up(restore, MouseButton::Left, Modifiers::none());
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        assert_eq!(
+            ws.read(cx).dockspace().zoomed(MAIN_SURFACE),
+            Some(ZoomTarget::Item(B))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn defer_request_close_from_closing_pop_out_window_does_not_close_docked_back_item(
+    cx: &mut TestAppContext,
+) {
+    let (ws, mut main) = mount(cx, pop_out_layout(A, B, POP));
+    let pop = main.update(|_, cx| ws.read(cx).surface_window_handle(POP).unwrap());
+    let mut pop_ui = VisualTestContext::from_window(pop, cx);
+    redraw(&mut pop_ui);
+    pop_ui.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.defer_request_close(CloseScope::Item(B), window, cx);
+            ws.dock_surface_back_to_primary(POP, cx).unwrap();
+        });
+    });
+    cx.run_until_parked();
+    main.update(|_, cx| {
+        let loc = ws.read(cx).dockspace().item_location(B).unwrap();
+        assert_eq!(loc.surface, MAIN_SURFACE);
+    });
+}
+
+#[gpui_kit::test]
+fn resize_only_user_resize_does_not_snap_back_on_focus_effect(cx: &mut TestAppContext) {
+    let mut layout = pop_out_layout(A, B, POP);
+    layout.surfaces[1].main = Some(DockRoot::new(
+        RootId::const_new::<20>(),
+        DockNode::tabs([B, ItemId::const_new::<88>()]),
+    ));
+    let (ws, mut main) = mount(cx, layout);
+    let pop = main.update(|_, cx| ws.read(cx).surface_window_handle(POP).unwrap());
+    let mut ui = VisualTestContext::from_window(pop, cx);
+    redraw(&mut ui);
+    let requested = dockspace::ViewportPlacement::logical(
+        dockspace::PhysicalRect::new(150., 60., 520., 310.).unwrap(),
+        1.0,
+    )
+    .unwrap();
+    main.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            let mut next = ws.dockspace().to_layout();
+            next.surfaces
+                .iter_mut()
+                .find(|s| s.id == POP)
+                .unwrap()
+                .viewport_placement = Some(requested);
+            ws.reset_layout(next, cx).unwrap();
+        });
+    });
+    cx.run_until_parked();
+    redraw(&mut ui);
+    // Simulate a manual user resize, then trigger an unrelated FocusItem effect on POP.
+    ui.simulate_resize(gpui::size(px(680.), px(430.)));
+    cx.run_until_parked();
+    main.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.activate_item(ItemId::const_new::<88>(), cx).unwrap();
+        });
+    });
+    cx.run_until_parked();
+    ui.update(|window, _| {
+        assert_eq!(window.viewport_size(), gpui::size(px(680.), px(430.)));
+    });
+}

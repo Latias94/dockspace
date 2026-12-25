@@ -33,6 +33,7 @@ fn grid() -> DockNode {
 #[test]
 fn generations_cover_every_takeover_and_successful_reset() {
     let mut ds = workspace(grid());
+    assert_eq!(ds.gesture_generation(), 0);
     let first = ds.item_generation(A).unwrap();
     assert!(ds.renew_item_instance(A));
     assert_ne!(ds.item_generation(A), Some(first));
@@ -44,14 +45,21 @@ fn generations_cover_every_takeover_and_successful_reset() {
     let layout = solved(&ds);
     let tree = layout.main.unwrap();
     let p = work().center();
-    assert_eq!(ds.gesture_generation(), 0);
+    let mut g = ds.gesture_generation();
+    assert!(g > 0);
+    let mut expect_bump = |ds: &Dockspace| -> u64 {
+        let next = ds.gesture_generation();
+        assert!(next > g, "expected gesture_generation > {g}, got {next}");
+        g = next;
+        next
+    };
     ds.begin_drag(DragSource::Pane(node(&ds, A)), p, None)
         .unwrap();
     ds.cancel_drag();
-    assert_eq!(ds.gesture_generation(), 1);
+    expect_bump(&ds);
     ds.begin_splitter_resize(S, tree.splitters[0].id, p, work(), LTR, &DefaultMetrics)
         .unwrap();
-    assert_eq!(ds.gesture_generation(), 2);
+    expect_bump(&ds);
     ds.begin_junction_resize(
         S,
         tree.junctions[0].id.clone(),
@@ -61,29 +69,29 @@ fn generations_cover_every_takeover_and_successful_reset() {
         &DefaultMetrics,
     )
     .unwrap();
-    assert_eq!(ds.gesture_generation(), 3);
+    expect_bump(&ds);
     ds.begin_edge_dock_resize(S, DockSide::Left, p, work(), LTR, &DefaultMetrics)
         .unwrap();
-    assert_eq!(ds.gesture_generation(), 4);
+    expect_bump(&ds);
     ds.begin_floating_move(S, id, p).unwrap();
-    assert_eq!(ds.gesture_generation(), 5);
+    expect_bump(&ds);
     ds.begin_floating_resize(S, id, ResizeEdge::Right, p)
         .unwrap();
     ds.cancel_resize();
-    assert_eq!(ds.gesture_generation(), 6);
+    let before_reset = expect_bump(&ds);
     assert!(
         ds.reset_layout(DockLayout::single(DockNode::tabs([A, A])))
             .is_err()
     );
-    assert_eq!(ds.gesture_generation(), 6);
+    assert_eq!(ds.gesture_generation(), before_reset);
     ds.reset_layout(ds.to_layout()).unwrap();
-    assert_eq!(ds.gesture_generation(), 7);
+    expect_bump(&ds);
     ds.try_transaction(|stage| {
         *stage = workspace(DockNode::pane(A));
         Ok(())
     })
     .unwrap();
-    assert_eq!(ds.gesture_generation(), 8);
+    expect_bump(&ds);
 }
 
 #[test]
@@ -785,4 +793,169 @@ fn bulk_prepend_keeps_floating_titles_and_geometry_with_their_ids() {
             .unwrap(),
         &solved(&ds)
     );
+}
+
+#[test]
+fn edge_dock_clamped_size_does_not_panic_on_invalid_bounds() {
+    let inverted = drawer(DockNode::pane(A)).with_limits(300.0, Some(100.0));
+    assert_eq!(inverted.clamped_size(), 100.0);
+
+    let mut nan_min = drawer(DockNode::pane(A));
+    nan_min.min_size = f64::NAN;
+    assert_eq!(nan_min.clamped_size(), nan_min.size);
+
+    let mut nan_max = drawer(DockNode::pane(A));
+    nan_max.max_size = Some(f64::NAN);
+    assert_eq!(nan_max.clamped_size(), nan_max.size);
+
+    let mut nan_size = drawer(DockNode::pane(A));
+    nan_size.size = f64::NAN;
+    assert!(nan_size.clamped_size().is_nan());
+}
+
+#[test]
+fn layout_history_retains_committed_replacement_workspace_transaction() {
+    let mut ds = workspace(DockNode::tabs([A, B]));
+    let replacement = DockLayout::single(DockNode::tabs([C, D]));
+    let mut history = LayoutHistory::with_initial(8, &ds);
+
+    ds.try_transaction(|stage| {
+        let _ = history.record(stage);
+        *stage = Dockspace::from_layout(replacement.clone(), DockPolicy::default())?;
+        assert!(history.record(stage));
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(ds.to_layout(), replacement);
+    assert_eq!(history.current(), Some(&replacement));
+    assert!(history.can_undo());
+    assert!(history.apply_undo(&mut ds).unwrap());
+    assert_eq!(ds.to_layout(), DockLayout::single(DockNode::tabs([A, B])));
+}
+
+#[test]
+fn set_tab_pinned_revalidates_zoom_and_cancels_inactive_resize_on_placeholder_fallback() {
+    let mut layout = DockLayout::single(DockNode::tabs([A, B, C]).with_selected(0));
+    layout.placeholder_hidden_items.insert(A);
+    let mut policy = DockPolicy::default();
+    policy
+        .item_rules
+        .insert(C, ItemPolicyRule::default().with_zoomable(false));
+    let mut ds = Dockspace::from_layout(layout, policy).unwrap();
+    let tabs = node(&ds, B);
+    assert_eq!(ds.selected_tab(tabs), Some(B.into()));
+    ds.zoom(S, ZoomTarget::Node(tabs)).unwrap();
+
+    ds.pin_tab(tabs, C.into()).unwrap();
+    assert_eq!(ds.selected_tab(tabs), Some(C.into()));
+    assert_eq!(ds.zoomed(S), None);
+
+    // Also verify pinning over an active nested layout tab cancels its splitter resize.
+    let split =
+        DockNode::equal_split(Axis::Horizontal, [DockNode::pane(B), DockNode::pane(D)]).unwrap();
+    let mut layout = DockLayout::single(
+        DockNode::composed_tabs([A.into(), split.named_tab("nested"), C.into()]).with_selected(0),
+    );
+    layout.placeholder_hidden_items.insert(A);
+    let mut ds = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
+    let tabs = node(&ds, C);
+    let layout_solved = solved(&ds);
+    let splitter = layout_solved.all_splitters().next().unwrap();
+    ds.begin_splitter_resize(
+        S,
+        splitter.id,
+        splitter.hit_bounds.center(),
+        work(),
+        LTR,
+        &DefaultMetrics,
+    )
+    .unwrap();
+    assert!(ds.is_resizing());
+    ds.pin_tab(tabs, C.into()).unwrap();
+    assert!(!ds.is_resizing());
+}
+
+#[test]
+fn dropping_non_zoomable_item_into_zoomed_closed_zero_strip_drawer_opens_drawer() {
+    let mut policy = DockPolicy::default();
+    policy
+        .item_rules
+        .insert(A, ItemPolicyRule::default().with_zoomable(false));
+    let dock = drawer(DockNode::tabs([B]))
+        .with_open(false)
+        .with_collapsed_strip(0.0);
+    let dock_root = dock.root.id;
+    let layout =
+        DockLayout::new([
+            DockSurface::new(S, DockRoot::new(MAIN_ROOT, DockNode::tabs([A, C])))
+                .with_edge_dock(dock),
+        ])
+        .unwrap();
+    let mut ds = Dockspace::from_layout(layout, policy).unwrap();
+    let main_tabs = node(&ds, A);
+    let dock_tabs = node(&ds, B);
+    ds.zoom(S, ZoomTarget::Node(dock_tabs)).unwrap();
+
+    ds.begin_drag(
+        DragSource::Tab {
+            tabs: main_tabs,
+            key: A.into(),
+        },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    let status = ds
+        .update_drag(&sample(work().center()), &DefaultMetrics)
+        .unwrap();
+    assert!(matches!(
+        status.target,
+        Some(DragTarget::Node {
+            zone: DropZone::Center,
+            ..
+        })
+    ));
+    assert_eq!(ds.commit_drag().unwrap(), DragCommitOutcome::Docked);
+    assert_eq!(ds.zoomed(S), None);
+    assert!(ds.is_edge_dock_open(S, DockSide::Left));
+    assert!(solved(&ds).pane(A).is_some());
+
+    // Symmetric check for dock_source_at_root_edge under ZoomTarget::Root(dock_root).
+    let mut policy = DockPolicy::default();
+    policy
+        .item_rules
+        .insert(A, ItemPolicyRule::default().with_zoomable(false));
+    let dock = drawer(DockNode::tabs([B]))
+        .with_open(false)
+        .with_collapsed_strip(0.0);
+    let layout =
+        DockLayout::new([
+            DockSurface::new(S, DockRoot::new(MAIN_ROOT, DockNode::tabs([A, C])))
+                .with_edge_dock(dock),
+        ])
+        .unwrap();
+    let mut ds = Dockspace::from_layout(layout, policy).unwrap();
+    let main_tabs = node(&ds, A);
+    ds.zoom(S, ZoomTarget::Root(dock_root)).unwrap();
+    ds.dock_source_at_root_edge(
+        DragSource::Tab {
+            tabs: main_tabs,
+            key: A.into(),
+        },
+        dock_root,
+        DockSide::Right,
+    )
+    .unwrap();
+    assert_eq!(ds.zoomed(S), None);
+    assert!(ds.is_edge_dock_open(S, DockSide::Left));
+    assert!(solved(&ds).pane(A).is_some());
+}
+
+#[test]
+fn cancel_all_gestures_advances_gesture_generation() {
+    let mut ds = workspace(DockNode::tabs([A, B]));
+    let before = ds.gesture_generation();
+    ds.cancel_all_gestures();
+    assert!(ds.gesture_generation() > before);
 }

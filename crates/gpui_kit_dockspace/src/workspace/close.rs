@@ -187,6 +187,7 @@ impl DockWorkspace {
     ) {
         let weak = cx.weak_entity();
         let session = self.current_session();
+        let origin = self.instance_for_window(window.window_handle().window_id());
         let Some(items) = self.close_bindings(scope) else {
             return;
         };
@@ -194,6 +195,7 @@ impl DockWorkspace {
             let _ = weak.update(cx, |ws, cx| {
                 if ws.core_is_current()
                     && ws.current_session() == session
+                    && origin.is_none_or(|instance| ws.matches_window(instance, window))
                     && ws.close_bindings(scope).as_ref() == Some(&items)
                 {
                     let _ = ws.request_close(scope, window, cx);

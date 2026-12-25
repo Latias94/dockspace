@@ -6716,40 +6716,22 @@ fn placement_after_first_frame_wins_over_submitted_window_options(cx: &mut TestA
         assert_eq!(window.viewport_size(), gpui_kit::size(px(700.0), px(440.0)));
     })
     .unwrap();
-    // The resize succeeded but GPUI did not move the origin. A scale notification
-    // must not overwrite the still-pending request with the old window position.
+    // After a ResizeOnly application, immediate unchanged-origin notifications keep the saved
+    // origin while genuine subsequent DPI changes flow without needing a matching-origin reset.
     cx.simulate_window_scale_factor_change(pop, 1.5);
     cx.run_until_parked();
-    let origin = pop
-        .update(cx, |_, window, _| {
-            window.window_bounds().get_bounds().origin
-        })
-        .unwrap();
     cx.update(|cx| {
-        workspace.update(cx, |ws, cx| {
-            assert_eq!(
-                ws.dockspace().surface_viewport_placement(surface),
-                Some(updated)
-            );
-            // Once a matching-origin placement succeeds, actual DPI changes must flow again.
-            let mut layout = ws.dockspace().to_layout();
-            layout
-                .surfaces
-                .iter_mut()
-                .find(|s| s.id == surface)
-                .unwrap()
-                .viewport_placement = Some(
-                ViewportPlacement::logical(
-                    PhysicalRect::new(f64::from(origin.x), f64::from(origin.y), 700., 440.)
-                        .unwrap(),
-                    1.5,
-                )
-                .unwrap(),
-            );
-            ws.reset_layout(layout, cx).unwrap();
-        });
+        let placement = workspace
+            .read(cx)
+            .dockspace()
+            .surface_viewport_placement(surface)
+            .unwrap();
+        assert_eq!(
+            placement.coordinate_space,
+            dockspace::ViewportCoordinateSpace::Logical
+        );
+        assert!((placement.scale_factor - 1.5).abs() < f64::EPSILON);
     });
-    cx.run_until_parked();
     cx.simulate_window_scale_factor_change(pop, 2.0);
     cx.run_until_parked();
     cx.update(|cx| {

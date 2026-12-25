@@ -261,19 +261,14 @@ pub(super) fn build_solved_edge_dock(
             scratch,
             &mut old,
         ) {
-            scratch.hidden_drawers.push((dock.side, old));
+            scratch.park_hidden_drawer(dock.side, old);
             return Err(error);
         }
         Some(old)
     } else {
         // The static target is closed, but animation may still paint its tree this frame.
         if let Some(previous) = previous {
-            let slots = &mut scratch.hidden_drawers;
-            if let Some((_, slot)) = slots.iter_mut().find(|(side, _)| *side == dock.side) {
-                *slot = previous;
-            } else {
-                slots.push((dock.side, previous));
-            }
+            scratch.park_hidden_drawer(dock.side, previous);
         }
         None
     };

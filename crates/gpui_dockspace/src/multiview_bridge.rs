@@ -134,6 +134,7 @@ pub(crate) struct WindowSlot {
     // Public revisions span all windows. PlacementSync revisions are per slot.
     version: u64,
     pub(crate) applied_version: Option<u64>,
+    resized_version: Option<u64>,
     pub(crate) ghost: Option<Ghost>,
     state: WindowSlotState,
     pub(crate) title: SharedString,
@@ -174,7 +175,21 @@ impl WindowSlot {
         {
             self.placement.acknowledge(write, true);
             self.applied_version = Some(desired.version);
+            self.resized_version = None;
         }
+    }
+
+    fn note_resize_only(&mut self, desired: DesiredPlacement) {
+        if self.version == desired.version && self.placement.pending().is_some() {
+            self.resized_version = Some(desired.version);
+        }
+    }
+
+    fn placement_to_apply(&self) -> Option<DesiredPlacement> {
+        self.placement
+            .pending()
+            .filter(|_| self.resized_version != Some(self.version))
+            .and_then(|_| self.desired())
     }
 
     fn new(instance: SurfaceInstanceId, title: SharedString, ghost: Option<Ghost>) -> Self {
@@ -190,6 +205,7 @@ impl WindowSlot {
             placement: PlacementSync::default(),
             version: 0,
             applied_version: None,
+            resized_version: None,
             state: WindowSlotState::Opening,
             closed_observer: None,
             applied_title: None,

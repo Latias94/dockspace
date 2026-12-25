@@ -84,7 +84,7 @@ impl FocusNavigator<'_> {
             Some(n) => self.core.resolve_focus_target(l, n),
             None => self.core.first_focusable(l),
         }?;
-        if zoom.is_some() && zoom != l.zoomed {
+        if zoom != l.zoomed {
             let active = if l.tabs(node).is_some() {
                 self.core.focusable_tabs_nodes(l.surface).contains(&node)
             } else {
@@ -144,7 +144,6 @@ impl FocusNavigator<'_> {
                 let node = self.core.cyclable_tabs_node(l, target)?;
                 // Cycling may promote the target to an enclosing group outside the zoom.
                 if target != node
-                    && zoom.is_some()
                     && zoom != l.zoomed
                     && !self.core.focusable_tabs_nodes(l.surface).contains(&node)
                 {

@@ -291,6 +291,9 @@ pub fn build_menu(
             let Some(solved_tabs) = layout.tabs(tabs) else {
                 return sections;
             };
+            if core.node_location(tabs).is_none_or(|(s, _)| s != surface) {
+                return sections;
+            }
             let rows: Vec<_> = solved_tabs
                 .visible_members()
                 .map(|member| {
@@ -416,6 +419,9 @@ pub fn build_menu(
             let is_panel_actions = matches!(target, MenuTarget::PanelActions { .. });
             let solved_tabs = layout.tabs(node);
             let source = if let Some(tabs) = solved_tabs {
+                if core.node_location(node).is_none_or(|(s, _)| s != surface) {
+                    return sections;
+                }
                 let present = tabs.members.iter().any(|member| {
                     member.key == key
                         && member.visible

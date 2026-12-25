@@ -267,9 +267,14 @@ impl Dockspace {
         if !self.tree.set_tab_pinned(tabs, key, pinned)? {
             return Ok(());
         }
+        self.cancel_inactive_tree_resize(surface);
+        let zoom_cleared = self
+            .zoomed(surface)
+            .is_some_and(|target| !self.zoom_target_permitted(surface, target))
+            && self.clear_zoom(surface);
         self.close.discard_stale(&self.tree, &self.policy);
         self.discard_drop_target(surface);
-        let changes = if visible {
+        let changes = if visible || zoom_cleared {
             RevisionChanges::GEOMETRY | RevisionChanges::DURABLE
         } else {
             RevisionChanges::DURABLE
@@ -462,10 +467,10 @@ impl Dockspace {
             .surfaces
             .values()
             .find(|surface| {
-                surface
-                    .zoomed
-                    .is_some_and(|target| target != ZoomTarget::Root(target_root))
-                    && WorkspaceTree::surface_roots(surface).any(|root| root == target_root)
+                surface.zoomed.is_some_and(|target| {
+                    target != ZoomTarget::Root(target_root)
+                        || !self.zoom_target_permitted_in(&staged, surface.id, target)
+                }) && WorkspaceTree::surface_roots(surface).any(|root| root == target_root)
             })
             .map(|surface| surface.id);
         let changes = if let Some(surface) = exit_zoom {
@@ -1117,16 +1122,24 @@ impl Dockspace {
     }
 
     pub(super) fn zoom_target_permitted(&self, surface: SurfaceId, target: ZoomTarget) -> bool {
+        self.zoom_target_permitted_in(&self.tree, surface, target)
+    }
+
+    pub(super) fn zoom_target_permitted_in(
+        &self,
+        tree: &WorkspaceTree,
+        surface: SurfaceId,
+        target: ZoomTarget,
+    ) -> bool {
         // Disabling new zoom gestures does not revoke an existing zoom.
-        self.tree.zoom_target_is_valid(surface, target)
+        tree.zoom_target_is_valid(surface, target)
             && match target {
                 ZoomTarget::Item(item) => self.policy.item_zoomable(item),
-                ZoomTarget::Node(node) => self.policy.node_zoomable(&self.tree, node),
-                ZoomTarget::Root(root) => self
-                    .tree
+                ZoomTarget::Node(node) => self.policy.node_zoomable(tree, node),
+                ZoomTarget::Root(root) => tree
                     .roots
                     .get(&root)
-                    .is_some_and(|r| self.policy.node_zoomable(&self.tree, r.node)),
+                    .is_some_and(|r| self.policy.node_zoomable(tree, r.node)),
             }
     }
 

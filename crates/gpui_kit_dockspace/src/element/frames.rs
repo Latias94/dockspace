@@ -307,9 +307,22 @@ pub(super) fn mount_corner(
             chrome.style.labels.restore_layout.clone(),
             on_restore,
         );
-        let restore = chrome
-            .skin
-            .render_surface_unzoom_fallback(context, window, cx);
+        let restore = gpui::InteractiveElement::id(div(), zoom_target_id(target))
+            .size_full()
+            .child(
+                chrome
+                    .skin
+                    .render_surface_unzoom_fallback(context, window, cx),
+            )
+            .into_any_element();
         layers.mount(restore, logical_to_bounds(rect, origin), main, window, cx);
+    }
+}
+
+const fn zoom_target_id(target: dockspace::ZoomTarget) -> (&'static str, u64) {
+    match target {
+        dockspace::ZoomTarget::Item(id) => ("dockspace-zoom-item", id.get()),
+        dockspace::ZoomTarget::Node(id) => ("dockspace-zoom-node", id.get()),
+        dockspace::ZoomTarget::Root(id) => ("dockspace-zoom-root", id.get()),
     }
 }

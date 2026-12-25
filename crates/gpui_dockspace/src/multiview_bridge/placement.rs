@@ -48,7 +48,7 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
         slot.apply_queued = false;
         Some(WindowUpdate {
             handle: slot.handle?,
-            placement: slot.placement.pending().and_then(|_| slot.desired()),
+            placement: slot.placement_to_apply(),
             title: (slot.applied_title.as_ref() != Some(&slot.title)).then(|| slot.title.clone()),
             ghost: slot.ghost.as_ref().map(|ghost| GhostUpdate {
                 target: ghost
@@ -61,7 +61,7 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
             activate: std::mem::take(&mut slot.activate),
             simulated_desktop,
             #[cfg(feature = "native-multiview")]
-            monitors: if slot.ghost.is_none() && slot.placement.pending().is_some() {
+            monitors: if slot.ghost.is_none() && slot.placement_to_apply().is_some() {
                 ws.windows.sampler.monitors.get_or_refresh()
             } else {
                 Vec::new()
@@ -73,22 +73,24 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
     let target = update
         .placement
         .map(|desire| window_bounds(desire.placement, cx));
-    let application = update.handle.update(cx, |_, window, cx| {
-        if let Some(title) = &update.title {
-            window.set_window_title(title);
-        }
-        let application = apply_bounds(window, &mut update, target);
-        if update.activate {
-            window.activate_window();
-        }
-        if update.placement.is_some() || update.ghost.is_some() {
-            // The platform can synchronously deliver a resize while GPUI holds this window.
-            // Re-read the backend's updated client size and DPI before the next frame.
-            window.bounds_changed(cx);
-        }
-        application
-    });
-    let application = application.unwrap_or(BoundsApplication::Failed);
+    let application = update
+        .handle
+        .update(cx, |_, window, cx| {
+            if let Some(title) = &update.title {
+                window.set_window_title(title);
+            }
+            let application = apply_bounds(window, &mut update, target);
+            if update.activate {
+                window.activate_window();
+            }
+            if update.placement.is_some() || update.ghost.is_some() {
+                // The platform can synchronously deliver a resize while GPUI holds this window.
+                // Re-read the backend's updated client size and DPI before the next frame.
+                window.bounds_changed(cx);
+            }
+            application
+        })
+        .unwrap_or(BoundsApplication::Failed);
     if !session.current(workspace.read(cx)) {
         return;
     }
@@ -120,10 +122,12 @@ pub(super) fn apply_window(weak: &WeakEntity<DockWorkspace>, session: WindowSess
     }
     workspace.update(cx, |ws, cx| {
         if let Some(slot) = ws.windows.get_mut(stamp) {
-            if application == BoundsApplication::Applied
-                && let Some(placement) = update.placement
-            {
-                slot.acknowledge(placement);
+            if let Some(placement) = update.placement {
+                match application {
+                    BoundsApplication::Applied => slot.acknowledge(placement),
+                    BoundsApplication::ResizeOnly => slot.note_resize_only(placement),
+                    BoundsApplication::Failed => {}
+                }
             }
             if let Some(title) = update.title {
                 slot.applied_title = Some(title);

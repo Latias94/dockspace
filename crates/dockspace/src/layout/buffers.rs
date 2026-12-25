@@ -164,6 +164,18 @@ impl SolverScratch {
         let slot = usize::from(frame.zoomed.is_some());
         self.parked[slot] = Some(frame);
     }
+
+    pub(crate) fn park_hidden_drawer(&mut self, side: super::DockSide, tree: SolvedTree) {
+        if let Some((_, slot)) = self
+            .hidden_drawers
+            .iter_mut()
+            .find(|(existing, _)| *existing == side)
+        {
+            *slot = tree;
+        } else {
+            self.hidden_drawers.push((side, tree));
+        }
+    }
 }
 
 #[derive(Default)]

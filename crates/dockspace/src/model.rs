@@ -454,10 +454,21 @@ impl EdgeDockSpec {
     }
 
     pub(crate) const fn clamp_extent(size: f64, min: f64, max: Option<f64>) -> f64 {
-        match max {
-            Some(limit) => size.clamp(min, limit),
-            None => size.max(min),
+        if !size.is_finite() {
+            return size;
         }
+        let mut clamped = if min.is_finite() && size < min {
+            min
+        } else {
+            size
+        };
+        if let Some(limit) = max
+            && limit.is_finite()
+            && clamped > limit
+        {
+            clamped = limit;
+        }
+        clamped
     }
 }
 

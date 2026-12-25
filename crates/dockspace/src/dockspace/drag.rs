@@ -906,10 +906,10 @@ impl Dockspace {
         let staged = self.stage_source_move_into_node(source, node, zone, index, merge_tabs)?;
         let exit_zoom = match self.zoomed(surface) {
             Some(ZoomTarget::Item(_)) => true,
+            Some(target) if !self.zoom_target_permitted_in(&staged, surface, target) => true,
             Some(ZoomTarget::Node(target)) => {
                 target == node
                     && (zone != DropZone::Center
-                        || !staged.zoom_target_is_valid(surface, ZoomTarget::Node(target))
                         || matches!(self.tree.nodes[&target].kind, NodeKind::Pane { .. }))
             }
             _ => false,

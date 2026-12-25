@@ -151,6 +151,18 @@ impl SurfaceWindowState {
         if self.placement.desired() == write {
             self.last_applied_placement = write.map(|w| w.placement);
         }
+        if application == BoundsApplication::ResizeOnly {
+            if write.is_some() && self.placement.pending() == write {
+                if self.presentation_override == Some(minimized) {
+                    self.presentation_override = None;
+                }
+                self.placement.clear_for_unplaced_surface(unplaced_baseline);
+            } else if write.is_none() && self.presentation_override == Some(minimized) {
+                self.presentation_override = None;
+                self.placement.clear_for_unplaced_surface(unplaced_baseline);
+            }
+            return;
+        }
         if application != BoundsApplication::Applied {
             return;
         }
@@ -782,12 +794,28 @@ mod placement_tests {
                     ViewportPlacement::physical(PhysicalRect::new(0., 0., 540., 300.).unwrap());
                 slot.request_placement(saved, false);
                 let write = slot.placement.pending().unwrap();
-                for partial in [BoundsApplication::Failed, BoundsApplication::ResizeOnly] {
-                    slot.record_application(partial, Some(write), false, None);
-                    assert_eq!(slot.placement.pending(), Some(write));
-                    assert_eq!(slot.placement.observe(observed, false), None);
-                    assert_eq!(slot.placement.applied(), None);
-                }
+                slot.record_application(BoundsApplication::Failed, Some(write), false, None);
+                assert_eq!(slot.placement.pending(), Some(write));
+                assert_eq!(slot.placement.observe(observed, false), None);
+                assert_eq!(slot.placement.applied(), None);
+
+                // ResizeOnly clears the pending write so unrelated effects do not snap back user
+                // resizes, while suppressing the immediate unchanged-origin observation until the
+                // user actually resizes or moves to another DPI.
+                slot.record_application(
+                    BoundsApplication::ResizeOnly,
+                    Some(write),
+                    false,
+                    Some(observed),
+                );
+                assert_eq!(slot.placement.pending(), None);
+                assert_eq!(slot.placement.observe(observed, false), None);
+                let resized =
+                    ViewportPlacement::physical(PhysicalRect::new(0., 0., 720., 460.).unwrap());
+                assert_eq!(slot.placement.observe(resized, false), Some(resized));
+
+                slot.request_placement(saved, false);
+                let write = slot.placement.pending().unwrap();
                 slot.record_application(BoundsApplication::Applied, Some(write), false, None);
                 assert_eq!(slot.placement.pending(), None);
                 assert_eq!(slot.placement.applied(), Some(write));

@@ -465,3 +465,96 @@ fn floating_splitters_are_clipped_to_content_and_empty_landmarks_are_occluded() 
         }
     }
 }
+
+#[test]
+fn surface_fallback_keeps_dock_back_in_ltr_at_1ulp_fractional_width() {
+    let core = model();
+    let bounds = rect(0., 0., 1280., 720.);
+    for dir in [Ltr, Rtl] {
+        let layout = core
+            .solve(MAIN_SURFACE, bounds, dir, &DefaultMetrics)
+            .unwrap();
+        let solved = SolvedSurfaceFallback::solve(&layout, 24., 20.4, 22.0, true, true).unwrap();
+        assert!(solved.unzoom_bounds.is_some(), "unzoom missing for {dir:?}");
+        assert!(
+            solved.dock_back_bounds.is_some(),
+            "dock_back dropped by 1-ULP rounding for {dir:?}"
+        );
+    }
+}
+
+#[test]
+fn a11y_tree_survives_stale_strip_order_and_clips_floating_and_edge_actions() {
+    let core = drawers(true);
+    let mut ds = model();
+    let tabs = ds.item_location(item(1)).unwrap().node;
+    let layout = solve(&ds, Ltr);
+    let solved_tabs = layout.tabs(tabs).unwrap();
+    let mut state = ChromeSurfaceState::default();
+    let strip = SolvedTabStrip::solve(
+        solved_tabs.header_bounds.unwrap(),
+        &solved_tabs.members,
+        0.,
+        Ltr,
+        TabStripConfig::default(),
+        |_| true,
+        |_| 60.,
+    );
+    state.set_strip(MAIN_SURFACE, tabs, strip);
+    // Remove the leading tab in the model/layout while chrome still holds the stale strip.
+    ds.set_item_visibility(item(1), false).unwrap();
+    let next_layout = solve(&ds, Ltr);
+    let tree = project(&ds, &next_layout, &state);
+    for id in [item(2), item(3)] {
+        let node = &tree.nodes[tree.find(Id::Tab(tabs, TabKey::Item(id))).unwrap()];
+        assert!(!node.state.occluded && node.state.focusable);
+        assert!(
+            tree.find(Id::TabCloseButton(tabs, TabKey::Item(id)))
+                .is_some()
+        );
+    }
+
+    // Floating & EdgeDock HeaderAction bounds are clipped to title_bounds / layout.bounds.
+    let dlayout = solve(&core, Ltr);
+    let mut dstate = ChromeSurfaceState::default();
+    let frame = &dlayout.contained[0];
+    let title = frame.visible_title_bounds().unwrap();
+    let straddle_float = rect(title.max().x() - 10., title.y(), 24., title.height());
+    dstate.register_floating_action(
+        frame.id,
+        SolvedHeaderAction {
+            id: HeaderActionId::Close,
+            bounds: straddle_float,
+        },
+    );
+    let dock = &dlayout.edge_docks[0];
+    let straddle_edge = rect(dlayout.bounds.max().x() - 8., 0., 24., 24.);
+    dstate.register_edge_dock_action(
+        dock.root,
+        SolvedHeaderAction {
+            id: HeaderActionId::Pin,
+            bounds: straddle_edge,
+        },
+    );
+    let dtree = project(&core, &dlayout, &dstate);
+    let float_action = &dtree.nodes[dtree
+        .find(Id::HeaderAction(
+            A11yActionOwner::Floating(frame.id),
+            HeaderActionId::Close,
+        ))
+        .unwrap()];
+    assert_eq!(
+        float_action.bounds,
+        straddle_float.intersect(title).unwrap()
+    );
+    let edge_action = &dtree.nodes[dtree
+        .find(Id::HeaderAction(
+            A11yActionOwner::EdgeDock(dock.side),
+            HeaderActionId::Pin,
+        ))
+        .unwrap()];
+    assert_eq!(
+        edge_action.bounds,
+        straddle_edge.intersect(dlayout.bounds).unwrap()
+    );
+}

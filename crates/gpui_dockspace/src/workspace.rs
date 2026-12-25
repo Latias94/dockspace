@@ -81,7 +81,7 @@ impl LayoutMetrics for Metrics<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PanelIdentity {
-    item: ItemId,
+    pub(crate) item: ItemId,
     generation: u64,
     entity: Option<gpui::EntityId>,
 }
@@ -969,7 +969,7 @@ impl DockWorkspace {
         });
     }
 
-    fn close_members(&self, scope: CloseScope) -> Option<Vec<PanelIdentity>> {
+    pub(crate) fn close_members(&self, scope: CloseScope) -> Option<Vec<PanelIdentity>> {
         self.core
             .close_scope_items(scope)
             .ok()?
@@ -1402,7 +1402,9 @@ impl DockWorkspace {
             });
         if self.menu.as_ref().is_some_and(|menu| {
             menu.session.stamp == stamp
-                && (!menu.is_focused(window) || menu.anchor(&frame).is_none())
+                && (!menu.is_focused(window)
+                    || !menu.is_live(self)
+                    || menu.anchor(&frame).is_none())
         }) {
             self.clear_menu(cx);
         }
