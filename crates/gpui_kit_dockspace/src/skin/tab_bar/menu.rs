@@ -67,12 +67,14 @@ impl MenuHostPolicy for WorkspaceMenuPolicy<'_> {
 pub(super) struct TabBinding {
     pub(super) instance: SurfaceInstance,
     pub(super) node: NodeId,
+    pub(super) panel: Option<crate::workspace::PanelBinding>,
 }
 
 impl TabBinding {
     pub(super) fn matches(self, ws: &DockWorkspace, key: TabKey, window: &Window) -> bool {
         let core = ws.dockspace();
         ws.matches_window(self.instance, window)
+            && self.panel == key.item().map(|item| ws.panel_binding(item))
             && core.tabs_members(self.node).is_some_and(|members| {
                 members
                     .iter()
@@ -88,7 +90,7 @@ impl TabBinding {
 pub(super) struct TabActions {
     pub(super) workspace: Entity<DockWorkspace>,
     pub(super) binding: TabBinding,
-    pub(super) labels: DockSkinLabels,
+    pub(super) labels: std::rc::Rc<DockSkinLabels>,
     pub(super) button_variant: ButtonCustomVariant,
 }
 
@@ -107,6 +109,9 @@ impl TabActions {
             self.context_menu(key, menu, window, cx)
         });
         self.workspace.update(cx, |ws, cx| {
+            if !self.binding.matches(ws, key, window) {
+                return;
+            }
             ws.open_tab_context_menu(
                 self.binding.instance.surface(),
                 (self.binding.node, key),
@@ -254,7 +259,7 @@ impl TabActions {
                         .disabled(disabled)
                         .on_click(move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                if ws.matches_window(binding.instance, window)
+                                if binding.matches(ws, key, window)
                                     && ws.dockspace().edge_dock_mode(surface, side)
                                         != Some(target_mode)
                                 {
@@ -280,7 +285,7 @@ impl TabActions {
                         .disabled(disabled)
                         .on_click(move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                if ws.matches_window(binding.instance, window) {
+                                if binding.matches(ws, key, window) {
                                     let _ = ws.toggle_edge_dock(surface, side, window, cx);
                                 }
                             });
@@ -366,7 +371,7 @@ impl TabActions {
                     .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            if ws.matches_window(binding.instance, window) {
+                            if binding.matches(ws, key, window) {
                                 let _ = ws.unzoom(surface, cx);
                             }
                         });
@@ -406,7 +411,7 @@ impl TabActions {
                         .disabled(disabled)
                         .on_click(move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                if ws.matches_window(binding.instance, window) {
+                                if binding.matches(ws, key, window) {
                                     let _ =
                                         ws.dock_floating_back(target_surface, floating, window, cx);
                                 }
@@ -420,7 +425,7 @@ impl TabActions {
                     .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            if ws.matches_window(binding.instance, window) {
+                            if binding.matches(ws, key, window) {
                                 let _ = ws.dock_surface_back_to_primary(surface, cx);
                             }
                         });

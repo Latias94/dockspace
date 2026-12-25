@@ -62,10 +62,6 @@ pub(super) fn render(
     let Some(instance) = ctx.workspace.read(cx).current_surface_instance(surface) else {
         return div().into_any_element();
     };
-    let binding = menu::TabBinding {
-        instance,
-        node: node_id,
-    };
     let mut bar = TabBar::new(instance.menu_id("dockspace-tabbar", node_id.get()))
         .with_variant(metrics.tab_variant)
         .menu(false)
@@ -107,28 +103,41 @@ pub(super) fn render(
         suffix_hover_fg.opacity(0.12),
         cx,
     );
-    let actions = TabActions {
+    let binding_for = |key: TabKey| menu::TabBinding {
+        instance,
+        node: node_id,
+        panel: key
+            .item()
+            .map(|item| ctx.workspace.read(cx).panel_binding(item)),
+    };
+    let bindings: Vec<_> = tab_metas.iter().map(|meta| binding_for(meta.0)).collect();
+    let selected_binding = ctx.tabs.selected.map(binding_for);
+    let labels = std::rc::Rc::new(skin.labels.clone());
+    let actions_for = |binding| TabActions {
         workspace: ctx.workspace.clone(),
         binding,
-        labels: skin.labels.clone(),
+        labels: labels.clone(),
         button_variant: suffix_button_variant,
     };
     // Keep Kit's keyboard and touch entry points. Mouse menus follow the dock tab
     // identity because its native trigger can move away from the opening point.
     if !tab_metas.is_empty() {
-        let actions = actions.clone();
-        let keys: Vec<_> = tab_metas.iter().map(|meta| meta.0).collect();
+        let menus: Vec<_> = tab_metas
+            .iter()
+            .zip(&bindings)
+            .map(|(meta, &binding)| (meta.0, actions_for(binding)))
+            .collect();
         bar = bar.context_menu(move |tab_idx, menu, window, cx| {
-            if let Some(&key) = keys.get(tab_idx) {
-                actions.context_menu(key, menu, window, cx)
+            if let Some((key, actions)) = menus.get(tab_idx) {
+                actions.context_menu(*key, menu, window, cx)
             } else {
                 menu
             }
         });
     }
 
-    for ((model_ordinal, member), (_, plain_title, can_close, panel_handle)) in
-        visible_members.iter().zip(&tab_metas)
+    for (((model_ordinal, member), (_, plain_title, can_close, panel_handle)), &binding) in
+        visible_members.iter().zip(&tab_metas).zip(&bindings)
     {
         let key = member.key;
         let is_pinned = member.pinned;
@@ -313,7 +322,7 @@ pub(super) fn render(
             ctx.tab_slot_recorder
                 .record_tab(key, *model_ordinal, is_selected, tab_content);
 
-        let context_actions = actions.clone();
+        let context_actions = actions_for(binding);
         let tab = Tab::new()
             .selected(is_selected)
             .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
@@ -345,9 +354,11 @@ pub(super) fn render(
                     });
                 })
             })
-            .on_hover(move |hovered, _, cx| {
+            .on_hover(move |hovered, window, cx| {
                 ws_hover.update(cx, |ws, cx| {
-                    ws.set_hovered_tab(node_id, key, *hovered, cx);
+                    if binding.matches(ws, key, window) {
+                        ws.set_hovered_tab(instance, node_id, key, *hovered, cx);
+                    }
                 });
             })
             .child(measured_content)
@@ -404,7 +415,9 @@ pub(super) fn render(
                 .tooltip(skin.labels.list_tabs.clone())
                 .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                     menu = menu.scrollable(true);
-                    for (key, row_uid, title, selected, pinned) in &items_list {
+                    for ((key, row_uid, title, selected, pinned), &binding) in
+                        items_list.iter().zip(&bindings)
+                    {
                         let ws = ws_list.clone();
                         let key = *key;
                         let item = if *pinned {
@@ -551,9 +564,9 @@ pub(super) fn render(
     }
 
     if metrics.show_default_actions_menu
-        && let Some(key) = ctx.tabs.selected
+        && let (Some(key), Some(binding)) = (ctx.tabs.selected, selected_binding)
     {
-        suffix = suffix.child(actions.button(key));
+        suffix = suffix.child(actions_for(binding).button(key));
     }
 
     if (ctx.can_drag_group || ctx.can_zoom_container) && !visible_members.is_empty() {
@@ -577,7 +590,7 @@ pub(super) fn render(
                 .when(can_drag_group, |d| d.cursor(CursorStyle::OpenHand))
                 .test_support()
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    if let Some(key) = selected {
+                    if let (Some(key), Some(binding)) = (selected, selected_binding) {
                         workspace.update(cx, |ws, _| {
                             if binding.matches(ws, key, window) {
                                 ws.press_tab(

@@ -24,8 +24,25 @@ use crate::workspace::DockWorkspace;
 
 mod edge_dock;
 mod floating;
+pub(crate) use floating::corner_button;
 mod overlay;
 mod tab_bar;
+
+pub(crate) fn solve_edge_strip(
+    dock: &SolvedEdgeDock,
+    direction: LayoutDirection,
+) -> Option<dockspace_chrome::SolvedEdgeStrip> {
+    dock.collapsed_strip_bounds.map(|rect| {
+        dockspace_chrome::SolvedEdgeStrip::solve(
+            rect,
+            dock.physical_side,
+            direction,
+            dock.allow_mode_change,
+            24.,
+            0.,
+        )
+    })
+}
 
 /// Prepainted geometry of one visible tab item inside a native tab bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,6 +279,7 @@ impl SurfaceUnzoomFallbackContext {
     }
 
     /// Clones the pre-wired restore callback for attaching to a custom GPUI button's `.on_click`.
+    /// The callback ignores stale windows, replaced zoom targets and layouts with a visible header.
     #[must_use]
     pub fn restore_callback(&self) -> SurfaceUnzoomAction {
         Rc::clone(&self.on_restore)
@@ -772,7 +790,7 @@ pub(crate) fn frame_style(skin: &(impl DockChromeSkin + ?Sized), cx: &App) -> Rc
         .unwrap_or_else(|| Rc::new(ResolvedMetrics::new(skin.resolve_style(cx), cx.theme())))
 }
 
-const DOCK_BACK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5 3 8l3.5 3.5"/><path d="M3.5 8h6.25a3.25 3.25 0 1 1 0 6.5H8"/></svg>"#;
+pub(crate) const DOCK_BACK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5 3 8l3.5 3.5"/><path d="M3.5 8h6.25a3.25 3.25 0 1 1 0 6.5H8"/></svg>"#;
 const FLOAT_WINDOW_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8.75" height="8.25" rx="1.5"/><path d="M5.5 8.25h8.75M3.25 10.75h-.5a1.5 1.5 0 0 1-1.5-1.5V3.75a1.5 1.5 0 0 1 1.5-1.5h7a1.5 1.5 0 0 1 1.5 1.5"/></svg>"#;
 const GUIDE_SPLIT_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><rect x="8.25" y="4" width="4.25" height="8" rx="1" fill="currentColor" stroke="none"/></svg>"#;
 const GUIDE_SPLIT_BOTTOM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><rect x="3.5" y="8.25" width="9" height="3.75" rx="1" fill="currentColor" stroke="none"/></svg>"#;

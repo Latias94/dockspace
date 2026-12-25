@@ -81,11 +81,8 @@ pub(super) fn build_tree_layers(
             let ws = chrome.workspace.read(cx);
             let dockspace = ws.dockspace();
 
-            let can_dock_surface_back = ws.has_live_primary_window()
-                && dockspace.surface_kind(chrome.surface) == Some(SurfaceKind::PopOut)
-                && !matches!(owner, SurfaceHitOwner::Floating(_))
-                && dockspace_host::actions::DockAction::DockPopOutBack(chrome.surface)
-                    .eligible(dockspace, None);
+            let can_dock_surface_back = !matches!(owner, SurfaceHitOwner::Floating(_))
+                && ws.can_dock_surface_back(chrome.surface);
             let edge_mode = dock.filter(|d| d.allow_mode_change).map(|d| {
                 (
                     d.side,

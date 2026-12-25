@@ -154,6 +154,13 @@ const fn to_window_presentation(state: NativeWindowState) -> WindowPresentation 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundsApplication {
+    Applied,
+    ResizeOnly,
+    Failed,
+}
+
 /// Applies restored bounds first, then the desired live presentation.
 pub(crate) fn apply_window_placement(
     window: &mut Window,
@@ -161,7 +168,7 @@ pub(crate) fn apply_window_placement(
     minimized: bool,
     update_bounds: bool,
     cx: &App,
-) {
+) -> BoundsApplication {
     let min_size = size(px(320.0), px(220.0));
     let maximize = placement.is_some_and(|p| p.state == ViewportWindowState::Maximized);
     #[cfg(feature = "native-multiview")]
@@ -216,16 +223,23 @@ pub(crate) fn apply_window_placement(
             true
         };
         if moved && (state == target || dockspace_os::set_window_state(handle, target)) {
-            return;
+            return BoundsApplication::Applied;
         }
     }
+    let mut result = BoundsApplication::Applied;
     let can_change_state = !cx.background_executor().is_test();
     if can_change_state && cfg!(target_os = "macos") && window.is_maximized() && !maximize {
         window.zoom_window();
     }
     if update_bounds && let Some(placement) = placement {
         let (window_bounds, _) = desktop_placement_to_window_bounds(placement, min_size, None, cx);
-        window.resize(window_bounds.get_bounds().size);
+        let target = window_bounds.get_bounds();
+        window.resize(target.size);
+        // GPUI has no portable move API. A resize cannot authorize observation of
+        // the old origin as the new document's restored position.
+        if target.origin != window.window_bounds().get_bounds().origin {
+            result = BoundsApplication::ResizeOnly;
+        }
     }
     if can_change_state {
         if minimized {
@@ -234,6 +248,7 @@ pub(crate) fn apply_window_placement(
             window.zoom_window();
         }
     }
+    result
 }
 
 /// Samples desktop cursor, monitor work areas, and Z-order topmost window via `dockspace_os`,

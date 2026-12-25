@@ -188,7 +188,7 @@ pub struct DockWorkspace {
     surface_geometries: BTreeMap<SurfaceId, (Bounds<Pixels>, f32)>,
     measured_tab_bars: BTreeMap<SurfaceId, Vec<MeasuredTabBar>>,
     focused_nodes: BTreeMap<SurfaceId, SurfaceFocus>,
-    hovered_tab: Option<(NodeId, TabKey)>,
+    hovered_tab: Option<(SurfaceInstance, NodeId, TabKey)>,
     tab_scroll_handles: BTreeMap<NodeId, ScrollHandle>,
     rtl_initial_reveal: BTreeMap<NodeId, TabKey>,
     presses: PressTracker<PressTarget>,
@@ -218,7 +218,22 @@ pub struct DockWorkspace {
 
 impl EventEmitter<DockEvent> for DockWorkspace {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PanelBinding {
+    item: ItemId,
+    generation: Option<u64>,
+    entity: Option<gpui::EntityId>,
+}
+
 impl DockWorkspace {
+    pub(crate) fn panel_binding(&self, item: ItemId) -> PanelBinding {
+        PanelBinding {
+            item,
+            generation: self.dockspace.item_generation(item),
+            entity: self.panels.get(&item).map(|panel| panel.view().entity_id()),
+        }
+    }
+
     /// Creates a new [`DockWorkspace`] entity initialized with `layout` and `policy`.
     ///
     /// If `layout` already contains durable pop-out surfaces (for example after restoring a
@@ -582,7 +597,8 @@ impl DockWorkspace {
         Some(self.instance_for_window(handle.window_id())?.surface())
     }
 
-    /// Returns the most recent programmatic placement applied to the current window instance.
+    /// Returns the most recent programmatic placement sent to the current window instance.
+    /// This diagnostic includes size-only writes. It does not confirm an OS move.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn last_applied_surface_placement(&self, surface: SurfaceId) -> Option<ViewportPlacement> {
@@ -667,10 +683,16 @@ impl DockWorkspace {
         }
     }
 
-    /// Returns the most recently solved [`SurfaceLayout`] for `surface`, if solved.
+    /// Returns the latest solved [`SurfaceLayout`] for `surface` while its session is current
+    /// and the owning window has not started closing.
     #[must_use]
     pub fn last_layout(&self, surface: SurfaceId) -> Option<&SurfaceLayout> {
-        if !self.core_is_current() {
+        if !self.core_is_current()
+            || self
+                .surface_windows
+                .get(&surface)
+                .is_some_and(|s| s.closing)
+        {
             return None;
         }
         self.last_layouts.get(&surface).map(Rc::as_ref)
@@ -693,6 +715,53 @@ impl DockWorkspace {
         self.sync_and_notify(cx);
     }
 
+    pub(crate) fn can_dock_surface_back(&self, surface: SurfaceId) -> bool {
+        self.dockspace.surface_kind(surface) == Some(SurfaceKind::PopOut)
+            && self.has_live_primary_window()
+            && dockspace_host::actions::DockAction::DockPopOutBack(surface)
+                .eligible(&self.dockspace, None)
+    }
+
+    fn solve_corner(
+        &self,
+        layout: &SurfaceLayout,
+        cx: &App,
+    ) -> Option<dockspace_chrome::SolvedSurfaceFallback> {
+        let restore = self.surface_unzoom_fallback_policy == SurfaceUnzoomFallbackPolicy::Builtin
+            && layout.needs_surface_unzoom_fallback();
+        let back = self.can_dock_surface_back(layout.surface)
+            && !layout.has_visible_non_floating_tab_header();
+        if !restore && !back {
+            return None;
+        }
+        let (width, height, margin) = self.skin.surface_unzoom_fallback_metrics(cx);
+        let mut fallback = dockspace_chrome::SolvedSurfaceFallback::solve(
+            layout,
+            height.into(),
+            width.into(),
+            22.,
+            back,
+            restore,
+        )?;
+        // Keep the skin's inset, reducing it before sacrificing either action.
+        let main = layout.main_bounds;
+        let margin = f64::from(margin).max(0.);
+        let dx = margin.min((main.width() - fallback.pill_bounds.width()).max(0.));
+        let dx = if layout.direction == LayoutDirection::Rtl {
+            dx
+        } else {
+            -dx
+        };
+        let dy = margin.min((main.height() - fallback.pill_bounds.height()).max(0.));
+        for rect in [&mut fallback.unzoom_bounds, &mut fallback.dock_back_bounds]
+            .into_iter()
+            .flatten()
+        {
+            *rect = rect.translate(dx, dy).ok()?;
+        }
+        Some(fallback)
+    }
+
     pub(crate) fn solve_for_prepaint(
         &mut self,
         instance: SurfaceInstance,
@@ -700,7 +769,7 @@ impl DockWorkspace {
         focus_scope: Option<&FocusHandle>,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Result<Rc<SurfaceLayout>, DockError> {
+    ) -> Result<(Rc<SurfaceLayout>, Option<LogicalRect>), DockError> {
         let surface = instance.surface();
         let record = self
             .register_from_window(instance, window)
@@ -748,18 +817,9 @@ impl DockWorkspace {
             clip_unreachable_guides(&mut overlay, &solved, self.dockspace.active_drag_source());
             solved.overlay = Some(overlay);
         }
-        let fallback_bounds = match self.surface_unzoom_fallback_policy {
-            SurfaceUnzoomFallbackPolicy::Builtin => {
-                let (width, height, margin) = self.skin.surface_unzoom_fallback_metrics(cx);
-                solved.surface_unzoom_fallback_rect(
-                    f64::from(width),
-                    f64::from(height),
-                    f64::from(margin),
-                )
-            }
-            SurfaceUnzoomFallbackPolicy::HostManaged => None,
-        };
-        solved.set_surface_unzoom_fallback_bounds(fallback_bounds);
+        let fallback = self.solve_corner(&solved, cx);
+        solved.set_surface_unzoom_fallback_bounds(fallback.as_ref().and_then(|f| f.unzoom_bounds));
+        let dock_back = fallback.and_then(|f| f.dock_back_bounds);
 
         let solved = Rc::new(solved);
         self.last_layouts.insert(surface, Rc::clone(&solved));
@@ -776,7 +836,7 @@ impl DockWorkspace {
         if let Some(handler) = &self.layout_solved_handler {
             handler(surface, &solved, element_bounds);
         }
-        Ok(solved)
+        Ok((solved, dock_back))
     }
 
     pub(crate) fn hit_owner_at(
@@ -970,6 +1030,45 @@ mod tests {
     use super::*;
     use dockspace::{ClosePolicy, DockNode, DockSurface, RootId};
     use gpui::TestAppContext;
+
+    #[gpui_kit::test]
+    fn hover_leave_and_occlusion_require_the_original_mount(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let layout = DockLayout::single(
+            DockNode::equal_split(
+                dockspace::Axis::Horizontal,
+                [DockNode::central_tabs([a]), DockNode::tabs([b])],
+            )
+            .unwrap(),
+        );
+        let ws = cx.update(|cx| DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap());
+        let host = cx.add_window(|_, cx| crate::DockSurfaceView::new(ws.clone(), MAIN_SURFACE, cx));
+        cx.run_until_parked();
+        host.update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                let current = ws.current_surface_instance(MAIN_SURFACE).unwrap();
+                let mut other = current;
+                other.stamp.instance.1 += 1;
+                let node = ws.dockspace.item_location(a).unwrap().node;
+                ws.set_hovered_tab(current, node, a.into(), true, cx);
+                assert!(!ws.matches_window(other, window));
+                assert_eq!(ws.hovered_tab(other), None);
+                ws.set_hovered_tab(other, node, a.into(), false, cx);
+                assert_eq!(ws.hovered_tab(current), Some((node, a.into())));
+                ws.set_hovered_tab(current, node, a.into(), false, cx);
+                assert_eq!(ws.hovered_tab(current), None);
+                assert_ne!(ws.occlusion_bounds(MAIN_SURFACE), Vec::new());
+                let slot = ws.surface_windows.get_mut(&MAIN_SURFACE).unwrap();
+                let record = slot.record.take().unwrap();
+                assert!(ws.last_layout(MAIN_SURFACE).is_some());
+                assert_eq!(ws.occlusion_bounds(MAIN_SURFACE), Vec::new());
+                ws.surface_windows.get_mut(&MAIN_SURFACE).unwrap().record = Some(record);
+            });
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn failed_reset_layout_keeps_pending_close_and_session_intact(cx: &mut TestAppContext) {

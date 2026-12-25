@@ -723,7 +723,13 @@ impl<'a> Frame<'a> {
     }
 
     fn title_grip(&self, frame: &SolvedFloating) -> Option<Bounds<Pixels>> {
-        self.observed(&("dockspace-float-drag", frame.id.get()).into())
+        let session = self.ws.host_session();
+        let id = if session == 0 {
+            ("dockspace-float-drag", frame.id.get()).into()
+        } else {
+            SharedString::from(format!("dockspace-float-drag:{session}:{}", frame.id.get())).into()
+        };
+        self.observed(&id)
             .map(|handle| handle.intersect(&self.bounds(frame.clip_bounds)))
     }
 

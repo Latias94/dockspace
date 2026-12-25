@@ -49,6 +49,7 @@ pub(super) struct PressTarget {
     pub(super) instance: SurfaceInstance,
     pub(super) source: DragSource,
     tab: Option<(NodeId, TabKey, TabPressPart)>,
+    panel: Option<super::PanelBinding>,
     down: LogicalPoint,
     double: bool,
 }
@@ -56,7 +57,10 @@ pub(super) struct PressTarget {
 // The location and native click count describe the gesture, not the tab identity.
 impl PartialEq for PressTarget {
     fn eq(&self, other: &Self) -> bool {
-        self.instance == other.instance && self.source == other.source && self.tab == other.tab
+        self.instance == other.instance
+            && self.source == other.source
+            && self.tab == other.tab
+            && self.panel == other.panel
     }
 }
 
@@ -102,6 +106,7 @@ impl DockWorkspace {
             instance,
             source,
             tab: None,
+            panel: None,
             down: sample(start).point,
             double: false,
         };
@@ -173,6 +178,7 @@ impl DockWorkspace {
             instance,
             source: DragSource::Tab { tabs: node, key },
             tab: Some((node, key, TabPressPart::Body)),
+            panel: key.item().map(|item| self.panel_binding(item)),
             down: sample(event.position).point,
             double: false,
         };
@@ -240,6 +246,7 @@ impl DockWorkspace {
                 instance,
                 source,
                 tab: Some((node, key, part)),
+                panel: key.item().map(|item| self.panel_binding(item)),
                 down,
                 double: false,
             },
@@ -247,6 +254,22 @@ impl DockWorkspace {
             drag_title,
             window,
         );
+    }
+
+    pub(super) fn cancel_panel_interactions(&mut self, item: dockspace::ItemId) {
+        let matches = |target: &PressTarget| target.panel.is_some_and(|panel| panel.item == item);
+        if self.presses.captured().is_some_and(matches) {
+            self.presses.cancel();
+            self.clear_gesture_state();
+        } else if self.presses.captured().is_none()
+            && self.presses.last_click().is_some_and(matches)
+        {
+            self.presses.cancel();
+        }
+        self.tab_context_menu
+            .take_if(|menu| menu.key.item() == Some(item));
+        self.hovered_tab
+            .take_if(|(_, _, key)| key.item() == Some(item));
     }
 
     pub(super) fn validate_tab_targets(
@@ -260,7 +283,8 @@ impl DockWorkspace {
             .or_else(|| self.presses.last_click())
             && p.instance == instance
             && let Some((node, key, part)) = p.tab
-            && !self.tab_target_is_live(instance.surface(), node, key, part)
+            && (p.panel != key.item().map(|item| self.panel_binding(item))
+                || !self.tab_target_is_live(instance.surface(), node, key, part))
         {
             self.presses.cancel();
             if self.active_gesture_surface == Some(instance) && !self.has_active_gesture() {
@@ -335,6 +359,7 @@ impl DockWorkspace {
             return;
         };
         if !self.matches_window(instance, window)
+            || press.panel != key.item().map(|item| self.panel_binding(item))
             || !self.tab_target_is_live(surface, node, key, part)
         {
             self.presses.cancel();

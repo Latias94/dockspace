@@ -21,7 +21,7 @@ use gpui::{
 
 use super::DockWorkspace;
 use crate::multiview_bridge::{
-    SurfaceWindowRecord, apply_window_placement, desktop_viewport_placement,
+    BoundsApplication, SurfaceWindowRecord, apply_window_placement, desktop_viewport_placement,
     pop_out_window_options, provisional_window_options, viewport_placement,
 };
 use crate::panel::DockPanelHandle;
@@ -44,6 +44,13 @@ pub(crate) struct SurfaceInstance {
 impl SurfaceInstance {
     pub(crate) const fn surface(self) -> SurfaceId {
         self.stamp.instance.0
+    }
+
+    pub(crate) fn chrome_id(self) -> gpui::ElementId {
+        gpui::ElementId::NamedInteger(
+            format!("dockspace-chrome:{}", self.stamp.instance.1).into(),
+            self.stamp.session.generation(),
+        )
     }
 
     pub(crate) fn menu_id(self, name: &'static str, id: u64) -> gpui::ElementId {
@@ -86,7 +93,7 @@ pub(super) struct SurfaceWindowState {
     kind: SurfaceKind,
     pub(super) record: Option<SurfaceWindowRecord>,
     pending: Option<PendingSurfaceOpen>,
-    closing: bool,
+    pub(super) closing: bool,
     placement: PlacementSync,
     // A restored or newly opened surface without durable bounds can still need a presentation change.
     presentation_override: Option<bool>,
@@ -130,15 +137,22 @@ impl SurfaceWindowState {
         self.placement.pending().is_some() || self.presentation_override.is_some()
     }
 
-    fn acknowledge_placement(
+    fn record_application(
         &mut self,
+        application: BoundsApplication,
         write: Option<PlacementWrite>,
         minimized: bool,
         unplaced_baseline: Option<ViewportPlacement>,
     ) {
+        if application == BoundsApplication::Failed {
+            return;
+        }
         #[cfg(feature = "test-support")]
         if self.placement.desired() == write {
             self.last_applied_placement = write.map(|w| w.placement);
+        }
+        if application != BoundsApplication::Applied {
+            return;
         }
         if let Some(write) = write {
             self.placement.acknowledge(write, true);
@@ -744,5 +758,41 @@ impl DockWorkspace {
             task: None,
         });
         Some(instance)
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use dockspace::{DockLayout, DockNode, DockPolicy, MAIN_SURFACE, PhysicalRect};
+    use gpui::TestAppContext;
+
+    #[gpui_kit::test]
+    fn only_a_full_application_releases_the_observation_gate(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let layout = DockLayout::single(DockNode::central_tabs([ItemId::const_new::<1>()]));
+            let workspace = DockWorkspace::new(layout, DockPolicy::default(), cx).unwrap();
+            workspace.update(cx, |ws, _| {
+                ws.host_surface_instance(MAIN_SURFACE).unwrap();
+                let slot = ws.surface_windows.get_mut(&MAIN_SURFACE).unwrap();
+                let saved =
+                    ViewportPlacement::physical(PhysicalRect::new(180., 120., 540., 300.).unwrap());
+                let observed =
+                    ViewportPlacement::physical(PhysicalRect::new(0., 0., 540., 300.).unwrap());
+                slot.request_placement(saved, false);
+                let write = slot.placement.pending().unwrap();
+                for partial in [BoundsApplication::Failed, BoundsApplication::ResizeOnly] {
+                    slot.record_application(partial, Some(write), false, None);
+                    assert_eq!(slot.placement.pending(), Some(write));
+                    assert_eq!(slot.placement.observe(observed, false), None);
+                    assert_eq!(slot.placement.applied(), None);
+                }
+                slot.record_application(BoundsApplication::Applied, Some(write), false, None);
+                assert_eq!(slot.placement.pending(), None);
+                assert_eq!(slot.placement.applied(), Some(write));
+                assert_eq!(slot.placement.observe(observed, false), Some(observed));
+            });
+        });
     }
 }

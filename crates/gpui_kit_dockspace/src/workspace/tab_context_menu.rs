@@ -11,7 +11,7 @@ use super::{DockWorkspace, SurfaceInstance, TabPressPart};
 pub(super) struct TabContextMenu {
     instance: SurfaceInstance,
     node: NodeId,
-    key: TabKey,
+    pub(super) key: TabKey,
     position: Point<Pixels>,
     view: Entity<PopupMenu>,
     previous_focus: Option<FocusHandle>,

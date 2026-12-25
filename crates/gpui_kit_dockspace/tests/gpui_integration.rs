@@ -32,6 +32,9 @@ use gpui_kit_dockspace::{
 #[path = "gpui_integration/v08.rs"]
 mod v08;
 
+#[path = "gpui_integration/wave3b.rs"]
+mod wave3b;
+
 struct DemoPanel {
     title: SharedString,
     body: SharedString,
@@ -6713,6 +6716,40 @@ fn placement_after_first_frame_wins_over_submitted_window_options(cx: &mut TestA
         assert_eq!(window.viewport_size(), gpui_kit::size(px(700.0), px(440.0)));
     })
     .unwrap();
+    // The resize succeeded but GPUI did not move the origin. A scale notification
+    // must not overwrite the still-pending request with the old window position.
+    cx.simulate_window_scale_factor_change(pop, 1.5);
+    cx.run_until_parked();
+    let origin = pop
+        .update(cx, |_, window, _| {
+            window.window_bounds().get_bounds().origin
+        })
+        .unwrap();
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            assert_eq!(
+                ws.dockspace().surface_viewport_placement(surface),
+                Some(updated)
+            );
+            // Once a matching-origin placement succeeds, actual DPI changes must flow again.
+            let mut layout = ws.dockspace().to_layout();
+            layout
+                .surfaces
+                .iter_mut()
+                .find(|s| s.id == surface)
+                .unwrap()
+                .viewport_placement = Some(
+                ViewportPlacement::logical(
+                    PhysicalRect::new(f64::from(origin.x), f64::from(origin.y), 700., 440.)
+                        .unwrap(),
+                    1.5,
+                )
+                .unwrap(),
+            );
+            ws.reset_layout(layout, cx).unwrap();
+        });
+    });
+    cx.run_until_parked();
     cx.simulate_window_scale_factor_change(pop, 2.0);
     cx.run_until_parked();
     cx.update(|cx| {
@@ -7898,6 +7935,66 @@ mod island {
         assert_eq!(badge.size.height, px(17.0));
         let mode = control_bounds(&mut ui, ("dockspace-edge-mode", DRAWER.get()));
         assert!(badge.bottom() <= mode.top());
+        let strip = ("dockspace-edge-strip-wrap", DockSide::Left as u64);
+        for height in [86., 60., 32.] {
+            ui.simulate_resize(gpui::size(px(960.), px(height)));
+            redraw(&mut ui);
+            let bounds = control_bounds(&mut ui, strip);
+            let mode_id = ("dockspace-edge-mode", DRAWER.get());
+            ui.update(|window, _| {
+                let badge = test_support::find(
+                    window,
+                    &[],
+                    &("dockspace-edge-strip-badge", DockSide::Left as u64).into(),
+                );
+                assert_eq!(badge.is_some(), height >= 86.);
+                if let Some(badge) = badge {
+                    assert!(badge.bounds().bottom() <= bounds.bottom());
+                }
+            });
+            if height < 40. {
+                ui.update(|window, _| {
+                    assert!(test_support::find(window, &[], &mode_id.into()).is_none());
+                });
+            } else {
+                let mode = control_bounds(&mut ui, mode_id);
+                assert!(
+                    bounds.bottom() <= mode.top(),
+                    "{bounds:?} overlaps {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn covered_drawer_header_uses_the_mode_pill(cx: &mut TestAppContext) {
+        let (workspace, mut ui) = mount(cx, DockNode::tabs([TOOL]), false);
+        ui.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let dock = &ws.last_layout(MAIN_SURFACE).unwrap().edge_docks[0];
+                let rect = dock.bounds;
+                ws.dockspace_mut()
+                    .add_floating_item(
+                        ItemId::const_new::<55>(),
+                        MAIN_SURFACE,
+                        LogicalRect::new(rect.x(), rect.y(), rect.width() + 10., 180.).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                ws.flush_effects(cx);
+            });
+        });
+        redraw(&mut ui);
+        ui.update(|window, cx| {
+            let layout = workspace.read(cx).last_layout(MAIN_SURFACE).unwrap();
+            let tabs = &layout.edge_docks[0].tree.as_ref().unwrap().tabs[0];
+            assert!(tabs.header_bounds.is_some());
+            assert!(layout.visible_header_bounds(tabs.node).is_none());
+            assert!(
+                test_support::find(window, &[], &("dockspace-edge-mode", DRAWER.get()).into())
+                    .is_some()
+            );
+        });
     }
 
     #[gpui_kit::test]
@@ -10467,11 +10564,12 @@ mod wave6 {
         // Mark the pop-out window slot closing without pumping deferred window removal.
         cx.update(|cx| {
             workspace.update(cx, |ws, cx| {
+                assert!(ws.last_layout(pop_surface).is_some());
+                assert!(ws.surface_origin(pop_surface).is_some());
                 ws.close_all_pop_out_windows(cx);
-                assert!(
-                    ws.last_layout(pop_surface).is_some(),
-                    "pop-out layout remains cached until deferred window close finishes"
-                );
+                assert!(ws.last_layout(pop_surface).is_none());
+                assert!(ws.surface_origin(pop_surface).is_none());
+                assert_eq!(ws.occlusion_bounds(pop_surface), Vec::new());
                 assert!(!ws.a11y_tree_into(pop_surface, &mut tree));
                 assert!(tree.is_empty());
             });

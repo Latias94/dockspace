@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn build_edge_layer(
     chrome: &SurfaceChrome,
+    layout: &SurfaceLayout,
     dock: &SolvedEdgeDock,
     layers: &mut Layers,
     window: &mut Window,
@@ -10,7 +11,7 @@ pub(super) fn build_edge_layer(
     let origin = chrome.bounds.origin;
     let bounds = logical_to_bounds(dock.bounds, origin);
     let owner = dock.owner();
-    let horizontal = matches!(dock.physical_side, DockSide::Top | DockSide::Bottom);
+    let strip = crate::skin::solve_edge_strip(dock, chrome.direction);
     let rtl = chrome.direction == LayoutDirection::Rtl;
     let extent = px(24.).min(bounds.size.width).min(bounds.size.height);
     if dock.is_island() {
@@ -36,14 +37,8 @@ pub(super) fn build_edge_layer(
             window,
             cx,
         );
-    } else if let Some(strip_rect) = dock.collapsed_strip_bounds {
-        let mut strip_bounds = logical_to_bounds(strip_rect, origin);
-        if horizontal && dock.allow_mode_change {
-            strip_bounds.size.width = (strip_bounds.size.width - extent).max(px(0.));
-            if rtl {
-                strip_bounds.origin.x += extent;
-            }
-        }
+    } else if let Some(strip) = strip {
+        let strip_bounds = logical_to_bounds(strip.expand_bounds, origin);
         let dockspace = chrome.workspace.read(cx).dockspace();
         let items: Vec<_> = dockspace
             .items_in_root(dock.root)
@@ -97,37 +92,33 @@ pub(super) fn build_edge_layer(
     }
     let has_header = dock.tree.as_ref().is_some_and(|tree| {
         tree.tabs.iter().any(|t| {
-            t.header_bounds
+            layout
+                .visible_header_bounds(t.node)
                 .and_then(|rect| rect.intersect(dock.bounds))
                 .is_some()
         })
     });
     if !has_header && dock.allow_mode_change {
-        // Keep the switch away from the collapsed strip's expand button and resize grip.
-        let margin = if dock.open { px(6.) } else { px(0.) };
-        let x = if (!dock.open && (dock.physical_side == DockSide::Left || (horizontal && rtl)))
-            || (dock.open && rtl)
-        {
-            (bounds.left() + margin).min((bounds.right() - extent).max(bounds.left()))
+        let mode_bounds = if let Some(strip) = strip {
+            let Some(rect) = strip.mode_bounds else {
+                return;
+            };
+            logical_to_bounds(rect, origin)
         } else {
-            (bounds.right() - margin - extent).max(bounds.left())
-        };
-        let y = if !dock.open && matches!(dock.physical_side, DockSide::Left | DockSide::Right) {
-            (bounds.bottom() - extent).max(bounds.top())
-        } else {
-            (bounds.top() + margin).min((bounds.bottom() - extent).max(bounds.top()))
+            let margin = px(6.);
+            let x = if rtl {
+                (bounds.left() + margin).min(bounds.right() - extent)
+            } else {
+                (bounds.right() - margin - extent).max(bounds.left())
+            };
+            let y = (bounds.top() + margin).min(bounds.bottom() - extent);
+            Bounds::new(gpui::point(x, y), size(extent, extent))
         };
         let pill =
             chrome
                 .skin
                 .render_edge_mode_pill(chrome.workspace.clone(), chrome.surface, dock, cx);
-        layers.mount(
-            pill,
-            Bounds::new(gpui::point(x, y), size(extent, extent)),
-            bounds,
-            window,
-            cx,
-        );
+        layers.mount(pill, mode_bounds, bounds, window, cx);
     }
 }
 
@@ -155,7 +146,6 @@ pub(super) fn build_floating_layer(
     chrome: &SurfaceChrome,
     layout: &Rc<SurfaceLayout>,
     floating: &SolvedFloating,
-    padded_bounds: Bounds<Pixels>,
     layers: &mut Layers,
     window: &mut Window,
     cx: &mut App,
@@ -223,7 +213,7 @@ pub(super) fn build_floating_layer(
     .size_full()
     .into_any_element();
     let frame = chrome.skin.render_floating_frame(context, body, cx);
-    layers.mount(frame, outer, padded_bounds, window, cx);
+    layers.mount(frame, outer, chrome.bounds, window, cx);
     let geometry = std::mem::take(&mut *geometry.borrow_mut());
     layers.geometry.resize.extend(geometry.resize);
     layers.geometry.panes.extend(geometry.panes);
@@ -248,5 +238,78 @@ pub(super) fn build_floating_layer(
         id: floating.id,
         frame_hitbox: window.insert_hitbox(clip, HitboxBehavior::Normal),
         drop_hitbox,
+    }
+}
+
+pub(super) fn mount_corner(
+    chrome: &SurfaceChrome,
+    instance: SurfaceInstance,
+    layout: &SurfaceLayout,
+    dock_back: Option<LogicalRect>,
+    layers: &mut Layers,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let surface = instance.surface();
+    let origin = chrome.bounds.origin;
+    let main = logical_to_bounds(layout.main_bounds, origin);
+    if let Some(rect) = dock_back {
+        let workspace = chrome.workspace.clone();
+        let back = crate::skin::corner_button(
+            &chrome.style,
+            ("dockspace-surface-dockback", surface.get()).into(),
+            gpui_kit::component::Icon::default().data(crate::skin::DOCK_BACK_SVG),
+            chrome.style.labels.dock_back_to_main.clone(),
+            Rc::new(move |window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if ws.matches_window(instance, window)
+                        && ws.can_dock_surface_back(surface)
+                        && ws
+                            .last_layout(surface)
+                            .is_some_and(|l| !l.has_visible_non_floating_tab_header())
+                    {
+                        let _ = ws.dock_surface_back_to_primary(surface, cx);
+                    }
+                });
+            }),
+            cx,
+        );
+        layers.mount(back, logical_to_bounds(rect, origin), main, window, cx);
+    }
+    if let (Some(rect), Some(target)) = (layout.surface_unzoom_fallback_bounds(), layout.zoomed) {
+        let workspace = chrome.workspace.clone();
+        let on_restore = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let ws = workspace.read(cx);
+            if !ws.matches_window(instance, window)
+                || ws.surface_unzoom_fallback_policy()
+                    != crate::SurfaceUnzoomFallbackPolicy::Builtin
+                || ws.dockspace().zoomed(surface) != Some(target)
+                || !ws.dockspace().can_unzoom(surface)
+                || !ws
+                    .last_layout(surface)
+                    .is_some_and(SurfaceLayout::needs_surface_unzoom_fallback)
+            {
+                return;
+            }
+            if let Some(handler) = ws.surface_unzoom_handler() {
+                handler(surface, window, cx);
+            } else {
+                workspace.update(cx, |ws, cx| {
+                    let _ = ws.unzoom(surface, cx);
+                });
+            }
+        });
+        let context = crate::skin::SurfaceUnzoomFallbackContext::new(
+            chrome.workspace.clone(),
+            surface,
+            rect,
+            chrome.direction,
+            chrome.style.labels.restore_layout.clone(),
+            on_restore,
+        );
+        let restore = chrome
+            .skin
+            .render_surface_unzoom_fallback(context, window, cx);
+        layers.mount(restore, logical_to_bounds(rect, origin), main, window, cx);
     }
 }

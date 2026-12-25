@@ -304,18 +304,21 @@ impl DockWorkspace {
             )
     }
 
-    pub(crate) const fn hovered_tab(&self) -> Option<(NodeId, TabKey)> {
+    pub(crate) fn hovered_tab(&self, instance: SurfaceInstance) -> Option<(NodeId, TabKey)> {
         self.hovered_tab
+            .filter(|(owner, ..)| *owner == instance)
+            .map(|(_, node, key)| (node, key))
     }
 
     pub(crate) fn set_hovered_tab(
         &mut self,
+        instance: SurfaceInstance,
         node: NodeId,
         key: TabKey,
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
-        let target = Some((node, key));
+        let target = Some((instance, node, key));
         if hovered {
             if self.hovered_tab != target {
                 self.hovered_tab = target;
@@ -345,6 +348,7 @@ impl DockWorkspace {
             record.drop_hitboxes = drop_hitboxes;
             self.measured_tab_bars.insert(instance.surface(), bars);
             self.validate_tab_targets(instance, cx);
+            self.sync_gesture_capture(cx);
         }
     }
 

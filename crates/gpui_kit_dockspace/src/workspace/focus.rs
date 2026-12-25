@@ -432,7 +432,9 @@ impl DockWorkspace {
         let Some(layout) = self.last_layout(surface) else {
             return Vec::new();
         };
-        let origin = self.surface_origin(surface).unwrap_or_default();
+        let Some(origin) = self.surface_origin(surface) else {
+            return Vec::new();
+        };
         compute_occlusion_bounds(layout, origin)
     }
 }

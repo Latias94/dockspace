@@ -127,7 +127,12 @@ fn start_open(
                         state.pending = None;
                         state.default_title = default_title;
                         if !initial_minimized {
-                            state.acknowledge_placement(initial_write, initial_minimized, None);
+                            state.record_application(
+                                BoundsApplication::Applied,
+                                initial_write,
+                                initial_minimized,
+                                None,
+                            );
                         }
                         true
                     });
@@ -286,13 +291,15 @@ pub(super) fn reconcile_window(
         return;
     }
     let mut cleared_bounds = None;
-    if handle
+    let application = handle
         .update(cx, |_, window, cx| {
             if !workspace.read(cx).matches_window(instance, window) {
-                return false;
+                return BoundsApplication::Failed;
             }
+            let mut application = BoundsApplication::Applied;
             if let Some((_, placement, minimized, update_bounds)) = placement {
-                apply_window_placement(window, placement, minimized, update_bounds, cx);
+                application =
+                    apply_window_placement(window, placement, minimized, update_bounds, cx);
                 if placement.is_none() {
                     cleared_bounds = viewport_placement(window, None).placement;
                 }
@@ -306,9 +313,10 @@ pub(super) fn reconcile_window(
             if let Some(item) = focus {
                 focus_item(workspace, instance, item, window, cx);
             }
-            true
+            application
         })
-        .unwrap_or(false)
+        .unwrap_or(BoundsApplication::Failed);
+    if application != BoundsApplication::Failed
         && let Some((write, _, minimized, _)) = placement
     {
         workspace.update(cx, |ws, _| {
@@ -316,7 +324,7 @@ pub(super) fn reconcile_window(
                 ws.surface_windows
                     .get_mut(&instance.surface())
                     .expect("live window state")
-                    .acknowledge_placement(write, minimized, cleared_bounds);
+                    .record_application(application, write, minimized, cleared_bounds);
             }
         });
         schedule_geometry_sync(workspace, instance, handle, cx);

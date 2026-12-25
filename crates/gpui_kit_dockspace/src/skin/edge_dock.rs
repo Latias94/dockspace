@@ -169,7 +169,15 @@ pub(super) fn render_strip(
     };
     let is_horizontal = matches!(physical_side, DockSide::Top | DockSide::Bottom);
 
-    let rtl = workspace.read(cx).direction() == dockspace::LayoutDirection::Rtl;
+    let direction = workspace.read(cx).direction();
+    let rtl = direction == dockspace::LayoutDirection::Rtl;
+    // Reserve the icon, gap, badge and padding only when the expand region fits them.
+    let compact_rail = !is_horizontal
+        && super::solve_edge_strip(dock, direction)
+            .is_some_and(|strip| strip.expand_bounds.height() < 12. + 4. + 17. + 16.);
+    let Some(instance) = workspace.read(cx).current_surface_instance(surface) else {
+        return div().into_any_element();
+    };
     let container = if is_horizontal {
         h_flex()
             .when(rtl, Styled::flex_row_reverse)
@@ -186,18 +194,16 @@ pub(super) fn render_strip(
             .id(("dockspace-edge-strip-wrap", side as u64))
             .w_full()
             .h_full()
-            .py_2()
+            .when(!compact_rail, Styled::py_2)
+            .when(compact_rail, Styled::justify_center)
+            .overflow_hidden()
             .items_center()
             .when(physical_side == DockSide::Left, Styled::border_r_1)
             .when(physical_side == DockSide::Right, Styled::border_l_1)
     };
 
     let can_expand = dock.can_expand();
-    let instance = workspace.read(cx).current_surface_instance(surface);
     let expand = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-        let Some(instance) = instance else {
-            return;
-        };
         workspace.update(cx, |ws, cx| {
             if ws.matches_window(instance, window) {
                 let _ = ws.toggle_edge_dock(surface, side, window, cx);
@@ -232,6 +238,7 @@ pub(super) fn render_strip(
         })
         .when(!is_horizontal, |container| {
             let badge = match items.len() {
+                _ if compact_rail => None,
                 0 => None,
                 1 => panel_names
                     .first()
@@ -375,7 +382,12 @@ pub(super) fn render_splitter(
     } else {
         skin.metrics.splitter_pill_hover_length
     });
-    let thickness = px(skin.metrics.splitter_pill_thickness);
+    let pill = splitter
+        .pill_bounds(
+            f64::from(pill_len),
+            f64::from(skin.metrics.splitter_pill_thickness),
+        )
+        .filter(|_| splitter.operable && (hovered || active));
     div()
         .id((prefix, uid))
         .size_full()
@@ -396,21 +408,17 @@ pub(super) fn render_splitter(
                     .bg(theme.idle),
             )
         })
-        .when(splitter.operable && (hovered || active), |d| {
+        .when_some(pill, |d, pill| {
             let accent = if active { theme.active } else { theme.hover };
             d.child(
                 div()
                     .absolute()
-                    .rounded(px(2.0))
-                    .bg(accent)
-                    .max_w_full()
-                    .max_h_full()
-                    .when(splitter.axis == Axis::Horizontal, |p| {
-                        p.w(thickness).h(pill_len)
-                    })
-                    .when(splitter.axis == Axis::Vertical, |p| {
-                        p.h(thickness).w(pill_len)
-                    }),
+                    .left(px((pill.x() - splitter.hit_bounds.x()) as f32))
+                    .top(px((pill.y() - splitter.hit_bounds.y()) as f32))
+                    .w(px(pill.width() as f32))
+                    .h(px(pill.height() as f32))
+                    .rounded(px(2.))
+                    .bg(accent),
             )
         })
         .into_any_element()

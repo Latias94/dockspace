@@ -13,10 +13,10 @@ use std::sync::Arc;
 use tree::build_tree_layers;
 
 use dockspace::{
-    ActiveResizeTarget, CloseScope, DockSide, DragHoverState, DragSource, FloatingId, ItemId,
+    ActiveResizeTarget, CloseScope, DragHoverState, DragSource, FloatingId, ItemId,
     LayoutDirection, LogicalRect, NodeId, ResizeEdge, SolvedEdgeDock, SolvedFloating,
-    SolvedOverlay, SolvedTree, SurfaceHitOwner, SurfaceId, SurfaceKind, SurfaceLayout,
-    TabDwellIndicator, TabKey,
+    SolvedOverlay, SolvedTree, SurfaceHitOwner, SurfaceId, SurfaceLayout, TabDwellIndicator,
+    TabKey,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -39,7 +39,7 @@ use crate::workspace::{DockWorkspace, FocusOwner, MeasuredTabBar, SurfaceInstanc
 /// Zero-frame-lag GPUI element that solves and paints one [`SurfaceId`] of a [`DockWorkspace`].
 pub struct DockspaceElement {
     workspace: Entity<DockWorkspace>,
-    surface: SurfaceId,
+    mount: SurfaceId,
     instance: Option<SurfaceInstance>,
     focus_handle: Option<FocusHandle>,
 }
@@ -50,7 +50,7 @@ impl DockspaceElement {
     pub const fn new(workspace: Entity<DockWorkspace>, surface: SurfaceId) -> Self {
         Self {
             workspace,
-            surface,
+            mount: surface,
             instance: None,
             focus_handle: None,
         }
@@ -378,8 +378,8 @@ impl Element for DockspaceElement {
 
     fn id(&self) -> Option<ElementId> {
         Some(ElementId::NamedInteger(
-            "dockspace-surface".into(),
-            self.surface.get(),
+            format!("dockspace-surface:{}", self.workspace.entity_id()).into(),
+            self.mount.get(),
         ))
     }
 
@@ -424,36 +424,36 @@ impl Element for DockspaceElement {
             // A directly hosted element can still be constructed with the previous
             // primary ID after a raw controller swap. Follow its registered host.
             let primary = ws.dockspace().primary_surface();
-            if self.instance.is_none()
-                && self.surface != primary
+            let surface = if self.instance.is_none()
+                && self.mount != primary
                 && ws.surface_window_handle(primary) == Some(window.window_handle())
             {
-                self.surface = primary;
-            }
-            let instance = self
-                .instance
-                .or_else(|| ws.host_surface_instance(self.surface));
+                primary
+            } else {
+                self.mount
+            };
+            let instance = self.instance.or_else(|| ws.host_surface_instance(surface));
             let solved = instance.and_then(|instance| {
                 ws.solve_for_prepaint(instance, bounds, self.focus_handle.as_ref(), window, cx)
                     .ok()
             });
             let chrome = SurfaceChrome {
                 workspace: self.workspace.clone(),
-                surface: self.surface,
+                surface,
                 bounds,
                 direction: ws.direction(),
                 skin,
                 style,
-                focused_item: ws.focused_item(self.surface, window, cx),
+                focused_item: ws.focused_item(surface, window, cx),
                 panels: ws.panel_snapshot(),
                 detached_panel: ws.live_preview_entity(),
                 focused_node: ws
-                    .focused_node(self.surface, window, cx)
+                    .focused_node(surface, window, cx)
                     .filter(|_| window.is_window_active()),
-                hovered_tab: ws.hovered_tab(),
+                hovered_tab: instance.and_then(|i| ws.hovered_tab(i)),
                 hovered_tab_dwell: solved
                     .as_ref()
-                    .and_then(|layout| layout.overlay.as_ref()?.hovered_tab_dwell),
+                    .and_then(|(layout, _)| layout.overlay.as_ref()?.hovered_tab_dwell),
                 active_drag_source: ws.dockspace().active_drag_source(),
                 resize_hover: instance
                     .and_then(|instance| ws.resize_hover(instance))
@@ -468,221 +468,202 @@ impl Element for DockspaceElement {
             (instance.filter(|_| solved.is_some()), solved, chrome)
         });
 
-        let mut drop_hitboxes = Vec::new();
-        let mut layers = Layers::default();
-        let mut floating_hitboxes = Vec::new();
-        let needs_animation_frame = solved.as_ref().is_some_and(|layout| {
-            dockspace_host::timing::FrameDemand::from_frame(
-                self.workspace.read(cx).dockspace(),
-                layout,
-            )
-            .animate
-        });
-        let origin = bounds.origin;
-        let skin = &chrome.skin;
-
-        if let Some(layout) = solved {
-            // GPUI tests hitboxes in reverse prepaint order. Insert the base probe before
-            // any panel, skin, or overlay can occlude it.
-            drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
-            let surfaces = chrome.style.theme.surfaces;
-            if surfaces.backdrop.a > 0.0 {
-                let canvas_bg = div().size_full().bg(surfaces.backdrop);
-                layers.mount(canvas_bg.into_any_element(), bounds, bounds, window, cx);
-            }
-
-            // Core clears its viewport on non-local samples. Keep only the pointer hint
-            // for outside/foreign drags, never the previous surface's guides or preview.
-            let outside = SolvedOverlay::rejected();
-            let ws = self.workspace.read(cx);
-            chrome.style.drag_hint.set(
-                ws.active_drag_pill()
-                    .map_or(ResolvedDragHint::Unresolved, |pill| {
-                        ResolvedDragHint::Resolved(pill.hint)
-                    }),
-            );
-            let context = layout
-                .overlay
-                .as_ref()
-                .or_else(|| {
-                    matches!(
-                        ws.dockspace().active_drag_hover_state(),
-                        Some(DragHoverState::ForeignWindow | DragHoverState::OutsideWorkspace)
+        // GPUI scopes pending mouse downs and popup state by the entire element ID path.
+        // Keep local skin selectors stable while isolating every document and window mount.
+        window.with_id(
+            instance.map_or(ElementId::Integer(0), SurfaceInstance::chrome_id),
+            |window| {
+                let mut drop_hitboxes = Vec::new();
+                let mut layers = Layers::default();
+                let mut floating_hitboxes = Vec::new();
+                let needs_animation_frame = solved.as_ref().is_some_and(|(layout, _)| {
+                    dockspace_host::timing::FrameDemand::from_frame(
+                        self.workspace.read(cx).dockspace(),
+                        layout,
                     )
-                    .then_some(&outside)
-                })
-                .map(|overlay| ws.overlay_context(self.surface, bounds, overlay, cx));
+                    .animate
+                });
+                let origin = bounds.origin;
+                let skin = &chrome.skin;
 
-            let padded_bounds = logical_to_bounds(layout.padded_bounds, origin);
-            for layer in layout.layers() {
-                let target = match (layer.edge_dock, layer.floating) {
-                    (None, None) => {
-                        if let Some(main) = &layout.main {
-                            build_tree_layers(
-                                &chrome,
-                                (SurfaceHitOwner::Main, layout.main_bounds),
-                                None,
-                                main,
-                                &mut layers,
-                                window,
-                                cx,
-                            );
-                        } else {
-                            let empty_bounds = logical_to_bounds(layout.main_bounds, origin);
-                            if surfaces.empty_surface.a > 0.0 {
-                                let bg = div().size_full().bg(surfaces.empty_surface);
-                                layers.mount(
-                                    bg.into_any_element(),
-                                    empty_bounds,
-                                    empty_bounds,
+                if let Some((layout, dock_back)) = solved {
+                    // GPUI tests hitboxes in reverse prepaint order. Insert the base probe before
+                    // any panel, skin, or overlay can occlude it.
+                    drop_hitboxes.push(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+                    let surfaces = chrome.style.theme.surfaces;
+                    if surfaces.backdrop.a > 0.0 {
+                        let canvas_bg = div().size_full().bg(surfaces.backdrop);
+                        layers.mount(canvas_bg.into_any_element(), bounds, bounds, window, cx);
+                    }
+
+                    // Core clears its viewport on non-local samples. Keep only the pointer hint
+                    // for outside/foreign drags, never the previous surface's guides or preview.
+                    let outside = SolvedOverlay::rejected();
+                    let ws = self.workspace.read(cx);
+                    chrome.style.drag_hint.set(
+                        ws.active_drag_pill()
+                            .map_or(ResolvedDragHint::Unresolved, |pill| {
+                                ResolvedDragHint::Resolved(pill.hint)
+                            }),
+                    );
+                    let context = layout
+                        .overlay
+                        .as_ref()
+                        .or_else(|| {
+                            matches!(
+                                ws.dockspace().active_drag_hover_state(),
+                                Some(
+                                    DragHoverState::ForeignWindow
+                                        | DragHoverState::OutsideWorkspace
+                                )
+                            )
+                            .then_some(&outside)
+                        })
+                        .map(|overlay| ws.overlay_context(chrome.surface, bounds, overlay, cx));
+
+                    let padded_bounds = logical_to_bounds(layout.padded_bounds, origin);
+                    for layer in layout.layers() {
+                        let target = match (layer.edge_dock, layer.floating) {
+                            (None, None) => {
+                                if let Some(main) = &layout.main {
+                                    build_tree_layers(
+                                        &chrome,
+                                        (SurfaceHitOwner::Main, layout.main_bounds),
+                                        None,
+                                        main,
+                                        &mut layers,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    let empty_bounds =
+                                        logical_to_bounds(layout.main_bounds, origin);
+                                    if surfaces.empty_surface.a > 0.0 {
+                                        let bg = div().size_full().bg(surfaces.empty_surface);
+                                        layers.mount(
+                                            bg.into_any_element(),
+                                            empty_bounds,
+                                            empty_bounds,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    let empty =
+                                        skin.render_empty_surface(chrome.surface, window, cx);
+                                    layers.mount(empty, empty_bounds, empty_bounds, window, cx);
+                                }
+                                if let Some(instance) = instance {
+                                    frames::mount_corner(
+                                        &chrome,
+                                        instance,
+                                        &layout,
+                                        dock_back,
+                                        &mut layers,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                (SurfaceHitOwner::Main, layout.main_bounds)
+                            }
+                            (Some(dock), _) => {
+                                if dock.is_island() {
+                                    // The grip also shields the sliver of the main tree outside the card.
+                                    if !dock.auto_collapsed
+                                        && let Some(handle) = dock.resize_handle
+                                    {
+                                        window.insert_hitbox(
+                                            logical_to_bounds(handle, origin),
+                                            HitboxBehavior::BlockMouse,
+                                        );
+                                    }
+                                    // Probe above the blocker, below any occluding children or modal.
+                                    let clip = logical_to_bounds(dock.bounds, origin);
+                                    window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
+                                    drop_hitboxes
+                                        .push(window.insert_hitbox(clip, HitboxBehavior::Normal));
+                                }
+                                build_edge_layer(&chrome, &layout, dock, &mut layers, window, cx);
+                                (dock.owner(), dock.bounds)
+                            }
+                            (_, Some(floating)) => {
+                                let hitboxes = build_floating_layer(
+                                    &chrome,
+                                    &layout,
+                                    floating,
+                                    &mut layers,
                                     window,
                                     cx,
                                 );
+                                drop_hitboxes.push(hitboxes.drop_hitbox.clone());
+                                floating_hitboxes.push(hitboxes);
+                                (SurfaceHitOwner::Floating(floating.id), floating.clip_bounds)
                             }
-                            let empty = skin.render_empty_surface(self.surface, window, cx);
-                            layers.mount(empty, empty_bounds, empty_bounds, window, cx);
+                        };
+                        if let Some(context) = &context {
+                            layers.mount_target_feedback(
+                                context,
+                                &layout,
+                                target,
+                                skin.as_ref(),
+                                window,
+                                cx,
+                            );
                         }
-                        (SurfaceHitOwner::Main, layout.main_bounds)
                     }
-                    (Some(dock), _) => {
-                        if dock.is_island() {
-                            // The grip also shields the sliver of the main tree outside the card.
-                            if !dock.auto_collapsed
-                                && let Some(handle) = dock.resize_handle
-                            {
-                                window.insert_hitbox(
-                                    logical_to_bounds(handle, origin),
-                                    HitboxBehavior::BlockMouse,
-                                );
-                            }
-                            // Probe above the blocker, below any occluding children or modal.
-                            let clip = logical_to_bounds(dock.bounds, origin);
-                            window.insert_hitbox(clip, HitboxBehavior::BlockMouse);
-                            drop_hitboxes.push(window.insert_hitbox(clip, HitboxBehavior::Normal));
-                        }
-                        build_edge_layer(&chrome, dock, &mut layers, window, cx);
-                        (dock.owner(), dock.bounds)
-                    }
-                    (_, Some(floating)) => {
-                        let hitboxes = build_floating_layer(
-                            &chrome,
-                            &layout,
-                            floating,
-                            padded_bounds,
-                            &mut layers,
+
+                    if let Some(context) = context {
+                        let foreground = SolvedOverlay {
+                            floating_preview: context.overlay.floating_preview,
+                            hovered_tab_dwell: context.overlay.hovered_tab_dwell,
+                            is_external_drag: context.overlay.is_external_drag,
+                            drop_allowed: context.overlay.drop_allowed,
+                            ..SolvedOverlay::default()
+                        };
+                        let element = skin.render_overlay(
+                            OverlayRenderContext {
+                                overlay: &foreground,
+                                ..context
+                            },
                             window,
                             cx,
                         );
-                        drop_hitboxes.push(hitboxes.drop_hitbox.clone());
-                        floating_hitboxes.push(hitboxes);
-                        (SurfaceHitOwner::Floating(floating.id), floating.clip_bounds)
-                    }
-                };
-                if let Some(context) = &context {
-                    layers.mount_target_feedback(
-                        context,
-                        &layout,
-                        target,
-                        skin.as_ref(),
-                        window,
-                        cx,
-                    );
-                }
-            }
-
-            if let Some(fallback_rect) = layout.surface_unzoom_fallback_bounds()
-                && let Some(instance) = instance
-            {
-                let main_bounds = logical_to_bounds(layout.main_bounds, origin);
-                let ws_for_restore = self.workspace.clone();
-                let surface_id = self.surface;
-                let on_restore: crate::skin::SurfaceUnzoomAction = Rc::new(move |window, cx| {
-                    let action = ws_for_restore.read_with(cx, |ws, _| {
-                        (ws.matches_window(instance, window)
-                            && ws.surface_unzoom_fallback_policy()
-                                == crate::SurfaceUnzoomFallbackPolicy::Builtin
-                            && ws.dockspace().can_unzoom(surface_id))
-                        .then(|| ws.surface_unzoom_handler())
-                    });
-                    if let Some(handler) = action {
-                        if let Some(callback) = handler {
-                            callback(surface_id, window, cx);
+                        let clip = if foreground.floating_preview.is_some() {
+                            padded_bounds
                         } else {
-                            ws_for_restore.update(cx, |ws, cx| {
-                                if ws.matches_window(instance, window)
-                                    && ws.surface_unzoom_fallback_policy()
-                                        == crate::SurfaceUnzoomFallbackPolicy::Builtin
-                                    && ws.dockspace().can_unzoom(surface_id)
-                                {
-                                    let _ = ws.unzoom(surface_id, cx);
-                                }
-                            });
-                        }
+                            bounds
+                        };
+                        layers.mount(element, bounds, clip, window, cx);
                     }
-                });
-                let fallback_ctx = crate::skin::SurfaceUnzoomFallbackContext::new(
-                    self.workspace.clone(),
-                    self.surface,
-                    fallback_rect,
-                    chrome.direction,
-                    chrome.style.labels.restore_layout.clone(),
-                    on_restore,
-                );
-                let restore = skin.render_surface_unzoom_fallback(fallback_ctx, window, cx);
-                layers.mount(
-                    restore,
-                    logical_to_bounds(fallback_rect, origin),
-                    main_bounds,
-                    window,
-                    cx,
-                );
-            }
+                }
 
-            if let Some(context) = context {
-                let foreground = SolvedOverlay {
-                    floating_preview: context.overlay.floating_preview,
-                    hovered_tab_dwell: context.overlay.hovered_tab_dwell,
-                    is_external_drag: context.overlay.is_external_drag,
-                    drop_allowed: context.overlay.drop_allowed,
-                    ..SolvedOverlay::default()
-                };
-                let element = skin.render_overlay(
-                    OverlayRenderContext {
-                        overlay: &foreground,
-                        ..context
-                    },
-                    window,
-                    cx,
-                );
-                let clip = if foreground.floating_preview.is_some() {
-                    padded_bounds
-                } else {
-                    bounds
-                };
-                layers.mount(element, bounds, clip, window, cx);
-            }
-        }
-
-        if let Some(instance) = instance {
-            let tab_bars = std::mem::take(&mut layers.geometry.tab_bars);
-            let menu = self.workspace.update(cx, |ws, cx| {
-                ws.record_surface_hitboxes(instance, window, drop_hitboxes.clone(), tab_bars, cx);
-                ws.render_tab_context_menu(instance, window, cx)
-            });
-            if let Some(menu) = menu {
-                layers.mount(menu, bounds, bounds, window, cx);
-            }
-        }
-        let TreeGeometry { resize, panes, .. } = layers.geometry;
-        DockspacePrepaintState {
-            instance,
-            drop_hitboxes,
-            children: layers.children,
-            resize_hitboxes: resize,
-            floating_hitboxes,
-            pane_hitboxes: panes,
-            needs_animation_frame,
-        }
+                if let Some(instance) = instance {
+                    let tab_bars = std::mem::take(&mut layers.geometry.tab_bars);
+                    let menu = self.workspace.update(cx, |ws, cx| {
+                        ws.record_surface_hitboxes(
+                            instance,
+                            window,
+                            drop_hitboxes.clone(),
+                            tab_bars,
+                            cx,
+                        );
+                        ws.render_tab_context_menu(instance, window, cx)
+                    });
+                    if let Some(menu) = menu {
+                        layers.mount(menu, bounds, bounds, window, cx);
+                    }
+                }
+                let TreeGeometry { resize, panes, .. } = layers.geometry;
+                DockspacePrepaintState {
+                    instance,
+                    drop_hitboxes,
+                    children: layers.children,
+                    resize_hitboxes: resize,
+                    floating_hitboxes,
+                    pane_hitboxes: panes,
+                    needs_animation_frame,
+                }
+            },
+        )
     }
 
     fn paint(
@@ -695,6 +676,11 @@ impl Element for DockspaceElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.paint_surface(prepaint, window, cx);
+        window.with_id(
+            prepaint
+                .instance
+                .map_or(ElementId::Integer(0), SurfaceInstance::chrome_id),
+            |window| self.paint_surface(prepaint, window, cx),
+        );
     }
 }

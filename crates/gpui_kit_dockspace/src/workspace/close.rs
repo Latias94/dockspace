@@ -175,8 +175,50 @@ impl DockWorkspace {
         }
     }
 
+    /// Defers a close request until the current GPUI entity update has returned.
+    ///
+    /// A panel can call this through its workspace from its own listener. The request
+    /// checks live close policy and is discarded if the document or scope changed.
+    pub fn defer_request_close(
+        &self,
+        scope: CloseScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let session = self.current_session();
+        let Some(items) = self.close_bindings(scope) else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                if ws.core_is_current()
+                    && ws.current_session() == session
+                    && ws.close_bindings(scope).as_ref() == Some(&items)
+                {
+                    let _ = ws.request_close(scope, window, cx);
+                }
+            });
+        });
+    }
+
+    fn close_bindings(&self, scope: CloseScope) -> Option<Vec<super::PanelBinding>> {
+        let mut items = Vec::new();
+        let _ = self
+            .dockspace
+            .visit_scope_items(scope, |item| {
+                items.push(self.panel_binding(item));
+                ControlFlow::<()>::Continue(())
+            })
+            .ok()?;
+        Some(items)
+    }
+
     /// Requests closing `scope`, scheduling per-panel `on_close_request` hooks and optional
     /// app-level close handlers outside the [`DockWorkspace`] borrow on the owning window.
+    ///
+    /// Closeability is read synchronously. Do not hold a mutable GPUI borrow of any
+    /// affected panel. Inside a panel listener use [`Self::defer_request_close`].
     pub fn request_close(
         &mut self,
         scope: CloseScope,

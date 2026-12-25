@@ -34,11 +34,13 @@ impl DockWorkspace {
         handle: DockPanelHandle,
         cx: &mut Context<Self>,
     ) {
-        let renewed = self
-            .panels
-            .get(&item)
-            .is_some_and(|old| old.view().entity_id() != handle.view().entity_id())
-            && self.dockspace.renew_item_instance(item);
+        let previous = self.panels.get(&item).map(|old| old.view().entity_id());
+        let changed = previous != Some(handle.view().entity_id());
+        if changed {
+            self.cancel_panel_interactions(item);
+        }
+        self.sync_gesture_capture(cx);
+        let renewed = changed && previous.is_some() && self.dockspace.renew_item_instance(item);
         std::rc::Rc::make_mut(&mut self.panels).insert(item, handle);
         if renewed && self.cancel_stale_primary_close() {
             self.sync_and_notify(cx);
@@ -50,6 +52,7 @@ impl DockWorkspace {
     /// Removes a panel registration, revoking pending close approvals tied to the previous panel.
     pub fn unregister_panel(&mut self, item: ItemId) -> Option<DockPanelHandle> {
         let panel = std::rc::Rc::make_mut(&mut self.panels).remove(&item)?;
+        self.cancel_panel_interactions(item);
         self.dockspace.renew_item_instance(item);
         self.cancel_stale_primary_close();
         Some(panel)
