@@ -4,6 +4,8 @@
 mod chrome;
 #[path = "support/islands.rs"]
 mod islands;
+#[path = "support/presentation.rs"]
+mod presentation;
 #[path = "support/reconciliation.rs"]
 mod reconciliation;
 #[path = "support/theme.rs"]
@@ -8006,8 +8008,8 @@ fn bare_pane_floating_zoom_shows_rtl_aware_restore_pill_and_unzooms_on_click() {
             painted_rects(frame)
                 .find(|r| {
                     r.fill == style.theme.drawers.mode_pill_bg
-                        && (r.rect.width() - 20.0).abs() < 0.01
-                        && (r.rect.height() - 20.0).abs() < 0.01
+                        && (r.rect.width() - 24.0).abs() < 0.01
+                        && (r.rect.height() - 24.0).abs() < 0.01
                         && main_rect.contains_rect(r.rect)
                 })
                 .map(|r| r.rect)
@@ -8865,7 +8867,7 @@ fn surface_unzoom_fallback_policy_bounds_and_custom_handler() {
         .expect("Builtin policy exposes fallback bounds");
     assert_eq!(
         fallback,
-        LogicalRect::new(800.0 - 3.0 - 20.0, 3.0, 20.0, 20.0).unwrap()
+        LogicalRect::new(800.0 - 3.0 - 24.0, 3.0, 24.0, 24.0).unwrap()
     );
 
     h.click(&mut ws, &mut viewer, rect_center(fallback));

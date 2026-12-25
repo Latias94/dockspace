@@ -9,31 +9,33 @@ from pathlib import Path
 from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-ALLOWED_PACKAGES = frozenset({
-    "dockspace", "thiserror", "thiserror-impl", "serde", "serde_core", "serde_derive",
-    "serde_json", "proc-macro2", "quote", "syn", "unicode-ident", "itoa", "memchr",
-    "ryu", "zmij",
+# thiserror-impl needs the proc-macro stack even without serde.
+BASE_PACKAGES = frozenset({
+    "dockspace", "thiserror", "thiserror-impl", "proc-macro2", "quote", "syn", "unicode-ident",
 })
-CHROME_ALLOWED_PACKAGES = frozenset({
-    "dockspace_chrome", "dockspace", "thiserror", "thiserror-impl",
-    "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
-})
-HOST_ALLOWED_PACKAGES = frozenset({
-    "dockspace_host", "dockspace_chrome", "dockspace", "thiserror", "thiserror-impl",
-    "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
-})
+
+
+def allowed_packages(root: str, enabled: tuple[str, ...]) -> frozenset[str]:
+    packages = BASE_PACKAGES | {root}
+    if root == "dockspace_host" and "chrome" in enabled:
+        packages |= {"dockspace_chrome"}
+    if "serde" in enabled:
+        packages |= {"serde", "serde_core", "serde_derive"}
+        if root == "dockspace":
+            packages |= {"serde_json", "itoa", "memchr", "zmij"}
+    return packages
 
 
 def graph_error(
     output: str,
     *,
     root_package: str = "dockspace",
-    allowed: frozenset[str] = ALLOWED_PACKAGES,
+    enabled: tuple[str, ...] = (),
 ) -> Optional[str]:
     packages = {line.split()[0] for line in output.splitlines() if line.strip()}
     if not packages:
         return "cargo tree returned an empty graph"
-    unexpected = packages - allowed
+    unexpected = packages - allowed_packages(root_package, enabled)
     if unexpected:
         return f"unexpected {root_package} dependencies: " + ", ".join(sorted(unexpected))
     if root_package not in packages:
@@ -50,7 +52,6 @@ def cargo_output(*args: str) -> str:
 def check_package_dependencies(
     metadata: dict,
     package_name: str,
-    allowed: frozenset[str],
 ) -> int:
     pkg = next(package for package in metadata["packages"] if package["name"] == package_name)
     features = sorted(pkg["features"])
@@ -64,7 +65,7 @@ def check_package_dependencies(
                 "tree", "--package", package_name, "--target", "all", "--edges", "normal,build",
                 "--prefix", "none", "--format", "{p}", "--locked", *flags,
             )
-            error = graph_error(output, root_package=package_name, allowed=allowed)
+            error = graph_error(output, root_package=package_name, enabled=enabled)
             if error:
                 feature_names = ", ".join(enabled) or "no features"
                 print(
@@ -81,11 +82,10 @@ def check_package_dependencies(
 
 def check_dependencies() -> int:
     metadata = json.loads(cargo_output("metadata", "--format-version", "1", "--no-deps", "--locked"))
-    if check_package_dependencies(metadata, "dockspace", ALLOWED_PACKAGES) != 0:
-        return 1
-    if check_package_dependencies(metadata, "dockspace_chrome", CHROME_ALLOWED_PACKAGES) != 0:
-        return 1
-    return check_package_dependencies(metadata, "dockspace_host", HOST_ALLOWED_PACKAGES)
+    for name in ("dockspace", "dockspace_chrome", "dockspace_host"):
+        if check_package_dependencies(metadata, name) != 0:
+            return 1
+    return 0
 
 
 def self_test() -> int:
@@ -105,16 +105,21 @@ def self_test() -> int:
             )
             return 1
     chrome = allowed + "dockspace_chrome v0.10.0\n"
-    host = chrome + "dockspace_host v0.10.0\n"
-    for name, packages, valid, forbidden in (
-        ("dockspace", ALLOWED_PACKAGES, allowed, ["dockspace_host", "dockspace_chrome"]),
-        ("dockspace_chrome", CHROME_ALLOWED_PACKAGES, chrome, ["dockspace_host", "serde_json"]),
-        ("dockspace_host", HOST_ALLOWED_PACKAGES, host, ["serde_json", "gpui", "web-time"]),
+    host = allowed + "dockspace_host v0.10.0\n"
+    for name, enabled, valid, forbidden in (
+        ("dockspace", (), allowed, ["dockspace_host", "dockspace_chrome", "serde", "serde_json"]),
+        ("dockspace", ("serde",), allowed + "serde\nserde_json\n", ["dockspace_host"]),
+        ("dockspace_chrome", (), chrome, ["dockspace_host", "serde_json", "serde"]),
+        ("dockspace_chrome", ("serde",), chrome + "serde\n", ["serde_json"]),
+        ("dockspace_host", (), host, ["dockspace_chrome", "serde", "serde_core", "serde_derive"]),
+        ("dockspace_host", ("default",), host, ["dockspace_chrome", "serde"]),
+        ("dockspace_host", ("serde",), host + "serde\n", ["dockspace_chrome", "serde_json"]),
+        ("dockspace_host", ("chrome",), host + "dockspace_chrome\n", ["serde", "serde_json", "gpui", "web-time"]),
     ):
-        if graph_error(valid, root_package=name, allowed=packages):
+        if graph_error(valid, root_package=name, enabled=enabled):
             return 1
         for dep in forbidden + ["dockspace_os", "egui", "tokio", "windows-sys"]:
-            error = graph_error(valid + dep, root_package=name, allowed=packages)
+            error = graph_error(valid + dep, root_package=name, enabled=enabled)
             if not error or dep not in error:
                 print(f"{name} failed to reject {dep}", file=sys.stderr)
                 return 1

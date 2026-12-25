@@ -5,7 +5,8 @@ use super::surface::{PresentedPress, ViewerMetrics};
 use crate::pane::PaneViewer;
 use crate::style::EguiDockMetrics;
 use dockspace::{
-    ItemId, LogicalPoint, NodeId, SolvedTree, SurfaceId, SurfaceLayout, TabKey, ZoomTarget,
+    CloseOutcome, ItemId, LogicalPoint, NodeId, SolvedTree, SurfaceId, SurfaceLayout, TabKey,
+    ZoomTarget,
 };
 use dockspace_host::{
     actions::DockAction,
@@ -344,10 +345,14 @@ impl EguiDockWorkspace {
                         false
                     }
                 }
-                DockAction::CloseTab(_, key) => self
-                    .request_interactive_close(key.close_scope(), viewer)
-                    .is_ok(),
-                DockAction::Close(scope) => self.request_interactive_close(scope, viewer).is_ok(),
+                DockAction::CloseTab(_, key) => matches!(
+                    self.request_interactive_close(key.close_scope(), viewer),
+                    Ok(CloseOutcome::Closed { .. } | CloseOutcome::Pending(_))
+                ),
+                DockAction::Close(scope) => matches!(
+                    self.request_interactive_close(scope, viewer),
+                    Ok(CloseOutcome::Closed { .. } | CloseOutcome::Pending(_))
+                ),
                 DockAction::Zoom(surf, target) => {
                     if super::viewer_allows_zoom(&self.dockspace, surf, target, None, viewer)
                         && self.dockspace.zoom(surf, target).is_ok()

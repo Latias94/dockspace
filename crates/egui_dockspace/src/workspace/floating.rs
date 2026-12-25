@@ -25,6 +25,22 @@ use egui::{
 };
 use std::collections::BTreeMap;
 
+// Both area memory and paint lists belong to the viewport that registered them.
+pub(super) struct ElevatedLayers {
+    ctx: Context,
+    viewport: egui::ViewportId,
+    pub(super) ids: Vec<LayerId>,
+}
+
+impl ElevatedLayers {
+    fn clear(&self) {
+        for &layer in &self.ids {
+            EguiDockWorkspace::clear_layer_paint(&self.ctx, layer);
+            EguiDockWorkspace::clear_area(&self.ctx, layer);
+        }
+    }
+}
+
 impl EguiDockWorkspace {
     pub(super) fn floating_layer(
         &self,
@@ -33,17 +49,45 @@ impl EguiDockWorkspace {
         parent: LayerId,
     ) -> LayerId {
         // Layers stay in stack order while widget IDs follow the float when its rank changes.
-        LayerId::new(
-            parent.order.max(Order::Middle),
-            self.widget_id(("float_layer", surface, rank)),
-        )
+        let order = parent.order.max(Order::Middle);
+        LayerId::new(order, self.widget_id(("float_layer", surface, rank, order)))
     }
 
     pub(super) fn clear_elevated_layers(&mut self, surface: SurfaceId, ctx: &Context) {
-        for layer in self.elevated_layers.remove(&surface).into_iter().flatten() {
-            Self::clear_layer_paint(ctx, layer);
-            Self::clear_area(ctx, layer);
+        self.retire_elevated_layers(surface);
+        self.flush_stale_elevated_layers(ctx);
+    }
+
+    pub(super) fn retire_elevated_layers(&mut self, surface: SurfaceId) {
+        if let Some(layers) = self.elevated_layers.remove(&surface) {
+            self.retire_layer_stack(layers);
         }
+    }
+
+    pub(super) fn retire_layer_stack(&mut self, layers: ElevatedLayers) {
+        if layers.ctx.viewport_id() == layers.viewport {
+            layers.clear();
+        } else {
+            self.stale_elevated_layers.push(layers);
+        }
+    }
+
+    pub(super) fn flush_stale_elevated_layers(&mut self, ctx: &Context) {
+        if self.stale_elevated_layers.is_empty() {
+            return;
+        }
+        let viewport = ctx.viewport_id();
+        self.stale_elevated_layers.retain(|layers| {
+            if layers.ctx != *ctx {
+                return true;
+            }
+            if layers.viewport != viewport {
+                // egui drops area memory when a native viewport disappears.
+                return ctx.input(|i| i.raw.viewports.contains_key(&layers.viewport));
+            }
+            layers.clear();
+            false
+        });
     }
 
     pub(super) fn is_dragged_float(&self, id: FloatingId) -> bool {
@@ -68,15 +112,25 @@ impl EguiDockWorkspace {
         side: DockSide,
         parent: LayerId,
     ) -> LayerId {
+        let order = parent.order.max(Order::Middle);
         LayerId::new(
-            parent.order.max(Order::Middle),
-            self.widget_id(("island_layer", surface, side)),
+            order,
+            self.widget_id(("island_layer", surface, side, order)),
         )
     }
 
     pub(super) fn sync_elevated_layers(&mut self, solved: &SurfaceLayout, ui: &Ui) {
         let surface = solved.surface;
         let mount = self.surface_mounts[&surface];
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        if self
+            .elevated_layers
+            .get(&surface)
+            .is_some_and(|old| old.ctx != *ctx || old.viewport != viewport)
+        {
+            self.retire_elevated_layers(surface);
+        }
         let mut layers = Vec::new();
         let mut register = |layer: LayerId, rect: Rect, enabled: bool| {
             let rect = rect.intersect(mount.clip);
@@ -136,11 +190,23 @@ impl EguiDockWorkspace {
             );
         }
         if let Some(previous) = self.elevated_layers.get(&surface) {
-            for &layer in previous.iter().filter(|l| !layers.contains(l)) {
+            for &layer in previous.ids.iter().filter(|l| !layers.contains(l)) {
+                Self::clear_layer_paint(ctx, layer);
                 Self::clear_area(ui.ctx(), layer);
             }
         }
-        self.elevated_layers.insert(surface, layers);
+        if layers.is_empty() {
+            self.elevated_layers.remove(&surface);
+        } else {
+            self.elevated_layers.insert(
+                surface,
+                ElevatedLayers {
+                    ctx: ctx.clone(),
+                    viewport,
+                    ids: layers,
+                },
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

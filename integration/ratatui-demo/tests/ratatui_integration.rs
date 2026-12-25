@@ -1712,3 +1712,101 @@ fn pin_shortcut_ignores_collapsed_or_occluded_drawer_tabs() {
         "fully occluded background tab must NOT be pinned"
     );
 }
+
+#[test]
+fn headerless_zoom_restores_from_the_rendered_corner_or_keyboard() {
+    let item = ItemId::const_new::<1>();
+    let mut app =
+        RatatuiDockApp::from_layout(DockLayout::single(DockNode::pane(item)), BTreeMap::new())
+            .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    for keyboard in [false, true] {
+        app.dockspace_mut()
+            .zoom(MAIN_SURFACE, dockspace::ZoomTarget::Item(item))
+            .unwrap();
+        let screen = render(&mut terminal, &mut app);
+        assert!(screen.lines().next().unwrap().ends_with("[u] Restore"));
+        if keyboard {
+            app.handle_event(key(KeyCode::Char('u'))).unwrap();
+        } else {
+            click(&mut app, cell_to_logical_point(36, 0));
+        }
+        assert!(!app.dockspace().can_unzoom(MAIN_SURFACE));
+        assert!(!render(&mut terminal, &mut app).contains("Restore"));
+    }
+}
+
+#[test]
+fn middle_drag_cannot_close_on_return_and_middle_up_cancels_primary_capture() {
+    let mut app = RatatuiDockApp::demo().unwrap();
+    let layout = app.solve(Rect::new(0, 0, 100, 29)).unwrap();
+    let item = ItemId::const_new::<1>();
+    let from = tab_point(&app, item);
+    let to = tab_point(&app, ItemId::const_new::<3>());
+    send(&mut app, MouseEventKind::Down(MouseButton::Middle), from);
+    send(&mut app, MouseEventKind::Drag(MouseButton::Middle), to);
+    send(&mut app, MouseEventKind::Drag(MouseButton::Middle), from);
+    send(&mut app, MouseEventKind::Up(MouseButton::Middle), from);
+    assert!(app.dockspace().is_item_open(item));
+    let splitter = layout.main.unwrap().splitters[0].hit_bounds.center();
+    for start in [from, splitter] {
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+        assert!(app.dockspace().is_dragging() || app.dockspace().is_resizing());
+        send(&mut app, MouseEventKind::Up(MouseButton::Middle), to);
+        assert!(!app.dockspace().is_dragging() && !app.dockspace().is_resizing());
+        send(&mut app, MouseEventKind::Up(MouseButton::Left), to);
+    }
+    send(&mut app, MouseEventKind::Down(MouseButton::Middle), from);
+    send(&mut app, MouseEventKind::Up(MouseButton::Middle), from);
+    assert!(!app.dockspace().is_item_open(item));
+}
+
+#[test]
+fn failed_solve_discards_popup_strips_and_capture_before_recovery() {
+    let area = Rect::new(0, 0, 100, 29);
+    for phase in ["armed", "drag", "resize", "popup"] {
+        let mut app = RatatuiDockApp::demo().unwrap();
+        let layout = app.solve(area).unwrap();
+        let from = tab_point(&app, ItemId::const_new::<1>());
+        let to = tab_point(&app, ItemId::const_new::<3>());
+        match phase {
+            "resize" => {
+                let start = layout.main.unwrap().splitters[0].hit_bounds.center();
+                send(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+                assert!(app.dockspace().is_resizing());
+            }
+            "popup" => {
+                app.solve(Rect::new(0, 0, 36, 15)).unwrap();
+                let button = app
+                    .last_strips()
+                    .values()
+                    .find_map(|s| s.overflow_menu)
+                    .unwrap();
+                click(&mut app, button.center());
+                assert!(app.overflow_popup().is_some());
+            }
+            _ => {
+                send(&mut app, MouseEventKind::Down(MouseButton::Left), from);
+                if phase == "drag" {
+                    send(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+                    assert!(app.dockspace().is_dragging());
+                }
+            }
+        }
+        assert!(!app.last_strips().is_empty());
+        app.dockspace_mut().config_mut().surface_padding = dockspace::EdgeInsets::uniform(f64::NAN);
+        assert!(app.solve(area).is_err());
+        assert!(!app.dockspace().is_dragging() && !app.dockspace().is_resizing());
+        assert!(app.last_strips().is_empty() && app.overflow_popup().is_none());
+        if phase != "armed" {
+            send(&mut app, MouseEventKind::Up(MouseButton::Left), from);
+            app.handle_event(Event::FocusLost).unwrap();
+        }
+        app.dockspace_mut().config_mut().surface_padding = dockspace::EdgeInsets::ZERO;
+        app.solve(area).unwrap();
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+        assert!(!app.dockspace().is_dragging());
+        assert!(!app.last_strips().is_empty());
+    }
+}

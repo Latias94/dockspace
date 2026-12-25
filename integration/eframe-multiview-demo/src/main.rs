@@ -138,6 +138,10 @@ impl MultiviewApp {
 }
 
 impl eframe::App for MultiviewApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.workspace.filter_raw_input(input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.workspace
             .handle_primary_viewport_close_request(ctx, &mut self.viewer);

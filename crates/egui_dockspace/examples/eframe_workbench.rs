@@ -711,6 +711,7 @@ impl WorkbenchApp {
 
 impl eframe::App for WorkbenchApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.workspace.filter_raw_input(input);
         let Some(scene) = self
             .scene
             .filter(|_| self.frames >= 2 && input.viewport_id == egui::ViewportId::ROOT)

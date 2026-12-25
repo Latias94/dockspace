@@ -196,6 +196,7 @@ impl EguiDockWorkspace {
         viewer: &mut impl PaneViewer,
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
+        self.flush_stale_elevated_layers(ui.ctx());
         // An earlier viewport can retire a window in the current pass.
         if self.dockspace.surface_kind(sid) != Some(SurfaceKind::PopOut) {
             return;
@@ -306,32 +307,39 @@ impl EguiDockWorkspace {
                 }
             }
         } else {
-            ctx.show_viewport_immediate(vid, builder, |pop_ui, _| {
-                self.handle_pop_out_close_request(sid, pop_ui.ctx(), viewer);
-                let monitor = fallback_bounds.map(|rect| {
-                    rect / (EguiScale::current(pop_ui.ctx()).units() / host_scale.units()) as f32
-                });
-                if !self.apply_pending_pop_out_placement(
-                    sid,
-                    vid,
-                    pop_ui.ctx(),
-                    monitor,
-                    host_reports_frames,
-                    #[cfg(feature = "native-multiview")]
-                    handles,
-                ) {
-                    self.record_pop_out_placement(
+            ctx.show_viewport_immediate(vid, builder, |pop_ui, class| {
+                self.flush_stale_elevated_layers(pop_ui.ctx());
+                // A missing immediate renderer falls back to the parent window even
+                // when embedding was not requested. Its frame and close belong to the parent.
+                let native = class != egui::ViewportClass::EmbeddedWindow;
+                if native {
+                    self.handle_pop_out_close_request(sid, pop_ui.ctx(), viewer);
+                    let monitor = fallback_bounds.map(|rect| {
+                        rect / (EguiScale::current(pop_ui.ctx()).units() / host_scale.units())
+                            as f32
+                    });
+                    if !self.apply_pending_pop_out_placement(
                         sid,
                         vid,
                         pop_ui.ctx(),
+                        monitor,
+                        host_reports_frames,
                         #[cfg(feature = "native-multiview")]
                         handles,
-                    );
+                    ) {
+                        self.record_pop_out_placement(
+                            sid,
+                            vid,
+                            pop_ui.ctx(),
+                            #[cfg(feature = "native-multiview")]
+                            handles,
+                        );
+                    }
                 }
                 if self.dockspace.surface_kind(sid) == Some(SurfaceKind::PopOut) {
                     self.render_surface_internal(
                         sid,
-                        Some(vid),
+                        native.then_some(vid),
                         pop_ui,
                         viewer,
                         #[cfg(feature = "native-multiview")]
@@ -803,10 +811,9 @@ impl EguiDockWorkspace {
                     {
                         self.tab_press.cancel();
                     }
-                    self.last_layouts.remove(&surface);
+                    self.clear_surface_presentation(surface);
                     self.solve_buffers.remove(&surface);
-                    self.elevated_layers.remove(&surface);
-                    self.last_tab_selections.remove(&surface);
+                    self.retire_elevated_layers(surface);
                     self.surface_metrics.remove(&surface);
                     if let Some(viewport) = self
                         .surface_mounts
@@ -822,8 +829,6 @@ impl EguiDockWorkspace {
                     self.focused_nodes.remove(&surface);
                     self.focused_bare_panes.remove(&surface);
                     self.divider_hovers.remove(&surface);
-                    self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
-                    self.chrome_states.remove(&surface);
                     self.pending_tab_reveals
                         .retain(|(sid, _), _| *sid != surface);
                     self.revealed_closes.retain(|(sid, _), _| *sid != surface);

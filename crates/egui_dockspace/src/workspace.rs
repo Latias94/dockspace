@@ -47,7 +47,7 @@ use dockspace_host::{
     press::{MiddleClickTrigger, PressContext, PressPolicy, PressTracker, SlopMetric},
     session::{SessionState, ShutdownMode},
 };
-use egui::{Context, Id, LayerId, Rect, Ui, ViewportCommand, ViewportId};
+use egui::{Context, Id, Rect, Ui, ViewportCommand, ViewportId};
 use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -108,7 +108,8 @@ pub struct EguiDockWorkspace {
     surface_unzoom_fallback_policy: SurfaceUnzoomFallbackPolicy,
     surface_unzoom_handler: Option<Rc<dyn Fn(SurfaceId)>>,
     surface_mounts: BTreeMap<SurfaceId, SurfaceMount>,
-    elevated_layers: BTreeMap<SurfaceId, Vec<LayerId>>,
+    elevated_layers: BTreeMap<SurfaceId, floating::ElevatedLayers>,
+    stale_elevated_layers: Vec<floating::ElevatedLayers>,
     last_tab_strips: BTreeMap<(SurfaceId, NodeId), SolvedTabStrip>,
     chrome_states: BTreeMap<SurfaceId, ChromeSurfaceState>,
     initial_pop_out_placements: BTreeMap<SurfaceId, InitialPopOutPlacement>,
@@ -177,6 +178,7 @@ impl EguiDockWorkspace {
             surface_unzoom_handler: None,
             surface_mounts: BTreeMap::new(),
             elevated_layers: BTreeMap::new(),
+            stale_elevated_layers: Vec::new(),
             last_tab_strips: BTreeMap::new(),
             chrome_states: BTreeMap::new(),
             initial_pop_out_placements: BTreeMap::new(),
@@ -664,7 +666,9 @@ impl EguiDockWorkspace {
         self.pending_activate_surfaces.clear();
         self.render_passes.clear();
         self.render_context = None;
-        self.elevated_layers.clear();
+        for layers in std::mem::take(&mut self.elevated_layers).into_values() {
+            self.retire_layer_stack(layers);
+        }
         self.native_tear_off_available = false;
         self.tab_press.cancel();
         self.middle_tab_press.cancel();
@@ -757,6 +761,7 @@ impl EguiDockWorkspace {
             }
         }
 
+        self.flush_stale_elevated_layers(&ctx);
         self.show_provisional_viewport(
             &ctx,
             viewer,
@@ -812,6 +817,7 @@ impl EguiDockWorkspace {
     ) {
         self.host_effects.get_or_insert_with(Vec::new);
         self.drain_core_outputs();
+        self.flush_stale_elevated_layers(ui.ctx());
         if self.dockspace.surface_kind(surface).is_none() {
             return;
         }

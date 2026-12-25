@@ -29,65 +29,81 @@ Dockspace lives in a Rust 2024 root workspace (`rust-version = "1.88"` for core/
 
 ## Pre-release verification checklist
 
-Run all gates before tagging or publishing:
+Run the checks below before tagging or publishing. Confirm the GPUI dependency boundaries and both patched eframe builds (glow and wgpu) in `ci.yml`. Enable `include_macos` for the full macOS matrix.
 
 ```sh
+set -e
 # 1. Dependency boundary & formatting
+python scripts/check_core_dependencies.py --self-test
 python scripts/check_core_dependencies.py
 cargo fmt --all -- --check
 cargo fmt --manifest-path crates/dockspace/tests/allocations/Cargo.toml --all --check
 cargo fmt --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all -- --check
+cargo fmt --manifest-path integration/gpui-demo/Cargo.toml --all --check
+cargo fmt --manifest-path integration/ratatui-demo/Cargo.toml --all --check
+cargo fmt --manifest-path integration/eframe-multiview-demo/Cargo.toml --all --check
+cargo fmt --manifest-path fuzz/Cargo.toml --all --check
 
 # 2. Core, chrome, host, OS bridge, and egui adapter tests + feature matrix
-cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features
-cargo nextest run -p dockspace_host --no-default-features
+cargo nextest run -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features --locked
+cargo nextest run -p dockspace_host --no-default-features --locked
+cargo nextest run -p egui_dockspace --no-default-features --locked
 # Verify zero allocations during warmed solve, drag, resize, animation, and close preflight.
 cargo nextest run --manifest-path crates/dockspace/tests/allocations/Cargo.toml --locked
-cargo check -p dockspace --no-default-features
-cargo check -p dockspace --no-default-features --features motion
-cargo check -p dockspace --no-default-features --features serde
-cargo check -p dockspace --no-default-features --features multiview
-cargo check -p dockspace_host --no-default-features
-cargo check -p dockspace_host --no-default-features --features chrome
-cargo check -p dockspace_host --no-default-features --features serde
-cargo check -p dockspace_host --no-default-features --features multiview
-cargo check -p dockspace_host --all-features
-cargo clippy -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features --all-targets -- -D warnings
-cargo clippy -p egui_dockspace --no-default-features -- -D warnings
+cargo check -p dockspace --no-default-features --locked
+cargo check -p dockspace --no-default-features --features motion --locked
+cargo check -p dockspace --no-default-features --features serde --locked
+cargo check -p dockspace --no-default-features --features multiview --locked
+cargo check -p dockspace_chrome --no-default-features --locked
+cargo check -p dockspace_chrome --all-features --locked
+cargo check -p dockspace_host --no-default-features --locked
+cargo check -p dockspace_host --no-default-features --features chrome --locked
+cargo check -p dockspace_host --no-default-features --features serde --locked
+cargo check -p dockspace_host --no-default-features --features multiview --locked
+cargo check -p dockspace_host --all-features --locked
+cargo clippy -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features --all-targets --locked -- -D warnings
+cargo clippy -p egui_dockspace --lib --no-default-features --locked -- -D warnings
+cargo clippy -p egui_dockspace --lib --no-default-features --features serde --locked -- -D warnings
+cargo clippy -p egui_dockspace --lib --no-default-features --features motion,serde --locked -- -D warnings
 
 # 3. Official GPUI & Dual-backend GPUI Kit adapter tests, strict Clippy, and --all-features unification
-cargo clippy -p gpui_dockspace --all-features --all-targets -- -D warnings
-cargo clippy -p gpui_dockspace --lib --no-default-features -- -D warnings
-cargo nextest run -p gpui_dockspace --all-features
-cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets -- -D warnings
-cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml
-cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview,test-support
-cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,test-support
-cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
-cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,test-support
-cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview,test-support --all-targets -- -D warnings
-cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --all-targets -- -D warnings
-cargo check --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all-features --all-targets
+cargo clippy -p gpui_dockspace --all-features --all-targets --locked -- -D warnings
+cargo clippy -p gpui_dockspace --lib --no-default-features --locked -- -D warnings
+cargo nextest run -p gpui_dockspace --all-features --locked
+cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets --locked -- -D warnings
+cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml --locked
+for backend in gpui-pre gpui-fast; do
+    for features in "$backend,motion,serde,test-support" "$backend,motion,serde,native-multiview,test-support"; do
+        cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features "$features" --all-targets --locked -- -D warnings
+        cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features "$features" --locked
+    done
+    # Also exercise the smaller motion-only configuration locally.
+    cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features "$backend,motion,test-support" --locked
+done
+cargo check --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all-features --all-targets --locked
 
 # 4. Documentation & doctests (zero rustdoc warnings)
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p egui_dockspace --all-features --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p gpui_dockspace --features motion,serde,native-multiview --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview --no-deps
-cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc -p egui_dockspace --all-features --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc -p gpui_dockspace --features motion,serde,native-multiview --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview --no-deps --locked
+cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --locked
+cargo test --doc -p egui_dockspace --all-features --locked
 
 # 5. Standalone integration workspaces, eframe patch self-test & WASM check
 python3 scripts/apply_eframe_patch.py --self-test
-cargo check --target wasm32-unknown-unknown -p dockspace --features serde,motion
-cargo check --target wasm32-unknown-unknown -p dockspace_chrome --all-features
-cargo check --target wasm32-unknown-unknown -p dockspace_host --all-features
-cargo check --target wasm32-unknown-unknown -p dockspace_host --no-default-features
-cargo check --target wasm32-unknown-unknown -p dockspace_os --all-features
-cargo check --target wasm32-unknown-unknown -p egui_dockspace --no-default-features --features motion,serde
-cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml
-cargo clippy --manifest-path integration/ratatui-demo/Cargo.toml --all-targets -- -D warnings
-cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke
+cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+cargo check --target wasm32-unknown-unknown -p dockspace --all-features --locked
+cargo check --target wasm32-unknown-unknown -p dockspace_chrome --all-features --locked
+cargo check --target wasm32-unknown-unknown -p dockspace_host --all-features --locked
+cargo check --target wasm32-unknown-unknown -p dockspace_host --no-default-features --locked
+cargo check --target wasm32-unknown-unknown -p dockspace_os --all-features --locked
+cargo check --target wasm32-unknown-unknown -p egui_dockspace --no-default-features --locked
+cargo check --target wasm32-unknown-unknown -p egui_dockspace --no-default-features --features motion,serde --locked
+cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml --locked
+cargo clippy --manifest-path integration/ratatui-demo/Cargo.toml --all-targets --locked -- -D warnings
+cargo run --manifest-path integration/ratatui-demo/Cargo.toml --locked -- --smoke
 ```
 
 ## Release order

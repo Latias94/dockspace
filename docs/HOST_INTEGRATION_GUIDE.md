@@ -2,6 +2,21 @@
 
 This guide is the practical blueprint for integrating Dockspace into any Rust UI toolkit — whether you are building on a custom GPU renderer (`wgpu`, `vello`, `skia`), an immediate- or retained-mode desktop framework (`egui`, `gpui`, `iced`, `slint`), or a character-cell terminal (`ratatui`).
 
+## API availability
+
+The following helpers target **0.11.2+ (unreleased)**. Hosts pinned to **0.11.1** can use the alternatives below.
+
+| Helper in 0.11.2+ | Approach in 0.11.1 |
+| --- | --- |
+| `ChromeSurfaceState::hit_surface_unzoom_fallback` | Check the recorded `surface_unzoom_fallback_bounds()` before routing a main-pane press. Give modal UI, popups and higher layers priority. |
+| `A11yTree::surface_unzoom_fallback` and `SolvedSurfaceFallback` | Publish a host-owned Restore button with the recorded bounds, a stable surface-specific ID and an action guarded by `core.can_unzoom(surface)`. |
+| `Dockspace::item_generation` | Track item lifetimes in the host. Invalidate cached state on removal, replacement or workspace reset, even when IDs repeat. |
+| `Dockspace::gesture_generation` | Maintain a host counter across gesture starts, cancellations and completions. Reject delayed callbacks from previous gestures. |
+| `SurfaceLayout::has_visible_non_floating_tab_header` | Use `needs_surface_unzoom_fallback()` for zoom recovery. For a general visibility check, inspect main and open edge trees with `visible_header_bounds(node)`. |
+| `SolvedSplitter::pill_bounds` | Center the grip along the splitter and clamp its length and thickness to `hit_bounds`. |
+
+## Getting started
+
 Follow the **progressive 3-level onboarding path** so you can get a working single-window workspace running in minutes, then layer on menus, accessibility, undo/redo, and multi-window OS tear-off as needed:
 
 - **Level 1 (Minimal Single-Window Loop)** — `dockspace` + `dockspace_chrome` + `ChromeInputStateMachine` (Section 3).
@@ -64,7 +79,7 @@ Follow this exact per-frame order to guarantee **zero-frame resize lag**, **back
 
 ### 3.1 Per-Surface Runtime & End-to-End Skeleton
 
-Store reusable scratch buffers per surface so steady-state frames allocate **0 heap bytes** (verified in CI by `crates/dockspace/tests/allocations`):
+Keep reusable scratch buffers per surface. The zero-allocation guarantee covers warmed core `solve_*_into` calls with reusable buffers, as tested in `crates/dockspace/tests/allocations`. Strip reprojection reuses its output buffers when capacity is sufficient (see `crates/dockspace_chrome/tests/contracts/projection.rs`). The example below allocates an intent vector and rebuilds strips for clarity. In a hot loop, cache a `MeasuredTabStrip` per node and call `ChromeSurfaceState::reproject` or `MeasuredTabStrip::reproject_into` when only geometry, direction or scroll changes.
 
 ```rust,ignore
 use std::time::Duration;
@@ -151,6 +166,10 @@ impl SingleWindowHost {
         }
         self.core.drain_events_into(&mut self.events);
         self.core.drain_effects_into(&mut self.effects);
+        // Deliver events and apply effects here, before the next fallible solve.
+        // This single-window example discards them and retains both capacities.
+        self.events.clear();
+        self.effects.clear();
 
         // 3-4. Solve current frame (zero-alloc when warmed) and update chrome strips.
         let layout = self.core.solve_frame_into(
@@ -187,12 +206,12 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
 | `Select(tabs, key)` | Call `core.select_tab(tabs, key)` and reveal `key` in the tab strip scroll offset. |
 | `Close(tabs, key)` | Route through `close.request(&mut core, key.close_scope(), CloseAuthority::Interactive, host_closable)` (pinned tabs are rejected automatically). |
 | `Zoom(tabs, key)` | If `core.can_unzoom(surface)` call `core.unzoom(surface)`; else validate `core.can_zoom_tab_with(...)` and call `core.zoom_tab(surface, tabs, key)`. |
-| `Invoke(target)` | Dispatch host-defined button/control (`FloatAction`, `DockAction`, `Collapsed(side)` -> `toggle_edge_dock`, `Strip(_, TabList)` -> open menu, `Pane(item)` -> focus pane). |
+| `Invoke(target)` | Dispatch host-defined button/control (`FloatAction`, `DockAction`, `Collapsed(side)` -> `toggle_edge_dock`, `Pane(item)` -> focus pane). |
 | `BeginDrag(target, down_pos)` | Hand off once to `core.begin_drag(...)` (`TabBody`/`EmptySpace`/`Title`) or `core.begin_*_resize(...)` (`FloatEdge`/`DockEdge`/`Splitter`) using `down_pos`. |
 | `BeginJunction(junction, down_pos)` | Call `core.begin_junction_resize(surface, junction.clone(), down_pos, bounds, direction, metrics)`. |
 | `EqualizeJunction(junction)` | Call `core.equalize_junction(surface, junction, bounds, direction, metrics)`. |
 | `Adjust(splitter, adj)` | Call `core.adjust_splitter(surface, splitter, adj, bounds, direction, metrics)`. |
-| `OpenPopup(tabs)` | Measure popup rows with `PopupMenuRequest`, install via `chrome.open_popup(OverflowPopup { ... })`, and request redraw. |
+| `OpenPopup(tabs)` | `TabStripHit::OverflowMenu` -> `ChromeIntent::OpenPopup(tabs)`. Measure popup rows with `PopupMenuRequest`, install via `chrome.open_popup(OverflowPopup { ... })`, and request redraw. |
 | `Redraw` | Reproject affected strip/popup before the next pointer hit and request a host repaint. |
 | `Hover(sample, tab_slot)` | Forward `tab_slot` and `sample.now` into `DragUpdate` (`core.update_drag`), clearing dwell when `TabDropHit::Blocked`. |
 
@@ -213,7 +232,7 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
    };
    ```
    - `solve_frame_into` / `solve_frame_animated_into` cache `LayoutMetrics::pane_sizing` and `chrome_insets` across the outermost solve frame, eliminating `RefCell` metric eavesdropping. Read constraints directly from `pane.sizing: PaneSizing` and `pane.overflowed: bool`.
-   - Use `solve_into(..., &mut rt.buffers)` when you only hold `&Dockspace`. Retained hosts that wrap each solved frame in `Rc<SurfaceLayout>` (like `gpui_kit_dockspace`, `gpui_dockspace`, and `egui_dockspace`) can pair `buffers.take_layout()` with `buffers.recycle_layout(prev)` (via `Rc::into_inner`) at the start of the next frame so `SurfaceLayout`'s nested collections and solver scratch stay 100% reused with zero per-frame allocations.
+   - Use `solve_into(..., &mut rt.buffers)` when you only hold `&Dockspace`. Retained hosts that wrap each solved frame in `Rc<SurfaceLayout>` (like `gpui_kit_dockspace`, `gpui_dockspace`, and `egui_dockspace`) can pair `buffers.take_layout()` with `buffers.recycle_layout(prev)` (via `Rc::into_inner`) at the start of the next frame to reuse nested collections and solver scratch. A retained `Rc` can prevent recycling, and creating a fresh `Rc` allocates.
    - Check effective motion anywhere in your chrome using the single canonical rule: `core.effective_motion_enabled(Some(settings), motion_preference)` (or `settings.effective_preference(motion_preference)` / `settings.is_motion_enabled(motion_preference)`).
 2. **Core-minted `StaticDragFrame<'_>` & zero-alloc queries**:
    - During live drags, obtain a `StaticDragFrame` via `Dockspace::prepare_static_drag_frame(...)` so drag preview targeting and drop commit always agree on floating title heights.
@@ -221,7 +240,8 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
 3. **Authoritative zoom & no trapped zoomed surfaces**:
    - **Never hand-roll `CloseScope` / `all_in_scope` traversals for per-panel `zoomable` checks**: naive traversals reject an active zoomable tab because of an inactive sibling or hidden item. Always delegate to `core.can_zoom_with(surface, target, |id| zoomable(id))` (for `zoom`) and `core.can_zoom_tab_with(surface, tabs, key, |id| zoomable(id))` (for `zoom_tab`).
    - Display an inline Unzoom action on every visible tab bar whenever `core.can_unzoom(surface)` is `true` (not only when `zoomed == Some(ZoomTarget::Node(tabs))`, which traps zoomed `Split`/`Grid` targets).
-   - Render a surface-level Restore/Unzoom pill inside `layout.main_bounds` (RTL-aware top-trailing corner via `layout.surface_unzoom_fallback_rect(width, height, margin)`, min height `24pt` even if `tab_bar_height == 0.0`, mouse-blocking pill background) whenever `layout.needs_surface_unzoom_fallback()` is `true` and `SurfaceUnzoomFallbackPolicy::Builtin` is active, and record its rectangle via `layout.set_surface_unzoom_fallback_bounds(...)` so downstream hosts can exclude it from their own corner toolbars, detect hits via `ChromeSurfaceState::hit_surface_unzoom_fallback`, and project its accessibility geometry via `A11yTree::surface_unzoom_fallback(&layout)` (or switch to `SurfaceUnzoomFallbackPolicy::HostManaged` / `on_surface_unzoom` to take over rendering and state transitions).
+   - When `layout.needs_surface_unzoom_fallback()` is true and `SurfaceUnzoomFallbackPolicy::Builtin` is active, draw a mouse-blocking Restore button in the top trailing corner. Use `layout.surface_unzoom_fallback_rect(24.0, 24.0, 3.0)` for a 24 pt target that respects RTL and clamps to `layout.main_bounds` on tiny surfaces. Record it with `layout.set_surface_unzoom_fallback_bounds(...)` so host toolbars can leave it clear.
+   - On **0.11.2+ (unreleased)** use `ChromeSurfaceState::hit_surface_unzoom_fallback` for hit testing and `A11yTree::surface_unzoom_fallback(&layout)` for accessibility. See [API availability](#api-availability) for 0.11.1. Hosts can use `SurfaceUnzoomFallbackPolicy::HostManaged` or `on_surface_unzoom` to handle Restore themselves.
    - When rendering custom splitter skins inside `splitter.hit_bounds` (8–9pt expanded hit target), position the visual hairline using `splitter.draw_bounds_in_hit_space()` (or `SplitterRenderContext::visual_draw_bounds` in `gpui_kit_dockspace::DockChromeSkin::render_splitter_with_context`) instead of painting `.size_full()`.
 4. **Fine-grained revisions (`Dockspace::revision()`) & independent timers (`FrameDemand`)**:
    - `revision.geometry`: topology/selection/zoom/bounds changed (pure `bring_floating_to_front` / `DockEvent::FloatingRaised` does **not** bump `geometry`, keeping background-float first clicks valid).
@@ -306,7 +326,7 @@ If your toolkit provides its own native tab-bar widget (like `gpui-component`'s 
    - Primary shutdown: preflight `close.primary_surfaces(&core)`, capture real child + provisional handles into `CloseContext`, call `close.primary(&mut core, ctx)`, and execute `PrimaryCommand::{CancelAndWake, Accept, Resume}` **after releasing the `Dockspace` borrow** so synchronous `resolve_close` callbacks never panic on re-entrancy.
    - Deferred confirmations: route via `close.route_or_veto(...)` (redirects after dock-back and auto-vetoes undeliverable prompts), and resolve with `close.resolve(...)` or `close.resolve_batch(...)`.
 3. **Gesture arbitration, drag pills & deferred drop guards**:
-   - Coordinate internal drags, resizes, and external drags through one `GestureCoordinator`; block underlying pane `Scroll`/`Pinch` while `gesture.has_active_gesture(&core)` is `true`, and cancel on `Escape` (ahead of focused inputs), window blur, non-primary release, and lost capture.
+   - Coordinate internal drags, resizes, and external drags through one `GestureCoordinator`; block underlying pane `Scroll`/`Pinch` while `gesture.has_active_gesture(&core)` is `true`, and cancel on `Escape` (ahead of focused inputs), window blur, non-primary release, and lost capture. With `egui_dockspace` 0.11.2+ (unreleased), call `workspace.filter_raw_input(input)` in `eframe::App::raw_input_hook` before egui computes its read-only zoom delta.
    - Because core symmetrically cancels conflicting `ActiveResize` gestures on `equalize_junction`, `zoom`, `unzoom`, `set_edge_dock_open`, `set_edge_dock_size`, `set_edge_dock_mode`, `select_tab`/`activate_item` (when hiding a resized layout tab), `set_floating_bounds`, and `rebase_floating_bounds`, reconcile your local resize state whenever `!core.is_resizing()`.
    - Resolve pointer feedback via `resolve_drag_pill(&core, &status, source, modifiers, DragPillOptions { docking_with_shift, supports_tear_off })`, and arbitrate external tab drops with `resolve_external_tab_slot(measured, fallback, header_hit_blocked)`.
    - For cross-frame or cross-viewport releases, capture `PendingDropGuard::{internal, external}` against a `DropFrame`, verify in the destination's presented frame **after** modal arbitration, and only cancel core drag on rejection if `guard.matches_drag(&core)` is `true`.

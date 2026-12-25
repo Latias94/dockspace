@@ -112,9 +112,11 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
         let ctx = ui.ctx().clone();
+        self.flush_stale_elevated_layers(&ctx);
         let style = self.resolve_style(surface, ui.visuals());
         let avail = ui.available_rect_before_wrap();
         let interactive = allows_workspace_interaction(ui);
+        self.check_gesture_input(surface, &ctx, interactive);
         let any_press = any_pointer_press(&ctx);
         let metrics_changed = self.metrics_changed(surface, &style);
         let presented_press = any_press
@@ -176,7 +178,8 @@ impl EguiDockWorkspace {
             .pending_cross_viewport_drop
             .take_if(|drop| drop.surface == surface);
         if avail.width() < 1.0 || avail.height() < 1.0 {
-            if incoming.is_some() {
+            self.clear_surface_presentation(surface);
+            if incoming.is_some() || self.gesture.surface() == Some(surface) {
                 self.cancel_active_gestures();
             }
             self.clear_elevated_layers(surface, &ctx);
@@ -198,7 +201,7 @@ impl EguiDockWorkspace {
         let Some(mut solved) =
             cached.or_else(|| self.solve_layout(surface, avail, now, &style, viewer))
         else {
-            if incoming.is_some() {
+            if incoming.is_some() || self.gesture.surface() == Some(surface) {
                 self.cancel_active_gestures();
             }
             self.clear_elevated_layers(surface, &ctx);
@@ -230,9 +233,7 @@ impl EguiDockWorkspace {
             && pressed_float
                 .is_some_and(|id| self.dockspace.bring_floating_to_front(surface, id) == Ok(true));
         let observing_gesture = self.gesture.surface() == Some(surface);
-        if observing_gesture && !interactive {
-            self.cancel_active_gestures();
-        } else if observing_gesture && self.pending_cross_viewport_drop.is_none() {
+        if observing_gesture && self.pending_cross_viewport_drop.is_none() {
             self.step_active_gestures(
                 surface,
                 avail,
@@ -386,17 +387,24 @@ impl EguiDockWorkspace {
         if interactive {
             self.finish_tab_click(&solved, &ctx, viewer);
         }
-        if !ctx.input(|input| input.pointer.primary_down())
-            && self
+        if !ctx.input(|input| input.pointer.primary_down()) {
+            // A complete click may have armed a drag after this pass stepped gestures.
+            if matches!(self.gesture, Gesture::Armed(_)) && self.gesture.surface() == Some(surface)
+            {
+                self.gesture = Gesture::Idle;
+            }
+            if self
                 .tab_press
                 .captured()
                 .is_some_and(|p| p.target.surface == surface)
-        {
-            self.tab_press.cancel();
+            {
+                self.tab_press.cancel();
+            }
         }
         self.render_overflow_menu(surface, avail, &solved, popup_wheel_y, ui, &style, viewer);
         self.render_context_menu(surface, &solved, popup_wheel_y, ui, &style, viewer);
         self.drain_core_outputs();
+        self.flush_stale_elevated_layers(&ctx);
         if self.dockspace.version() != version
             || self.dockspace.is_resizing() != was_resizing
             || self.dockspace.active_drag_source().is_some() != was_dragging
@@ -413,6 +421,11 @@ impl EguiDockWorkspace {
             if solved.zoomed != current.zoomed
                 || solved.main_bounds != current.main_bounds
                 || solved.main != current.main
+                || solved
+                    .edge_docks
+                    .iter()
+                    .filter(|dock| !dock.is_island())
+                    .ne(current.edge_docks.iter().filter(|dock| !dock.is_island()))
             {
                 ctx.graphics_mut(|graphics| {
                     let list = graphics.entry(base);
@@ -569,12 +582,23 @@ impl EguiDockWorkspace {
     }
 
     fn recycle_layout_rc(&mut self, surface: SurfaceId, layout: Rc<SurfaceLayout>) {
-        if let Some(prev) = Rc::into_inner(layout) {
-            self.solve_buffers
-                .entry(surface)
-                .or_default()
-                .recycle_layout(prev);
+        if self.dockspace.surface_kind(surface).is_some()
+            && let Some(prev) = Rc::into_inner(layout)
+        {
+            let buffers = self.solve_buffers.entry(surface).or_default();
+            if buffers.layout().is_none() {
+                buffers.recycle_layout(prev);
+            }
         }
+    }
+
+    pub(super) fn clear_surface_presentation(&mut self, surface: SurfaceId) {
+        if let Some(layout) = self.last_layouts.remove(&surface) {
+            self.recycle_layout_rc(surface, layout);
+        }
+        self.last_tab_selections.remove(&surface);
+        self.chrome_states.remove(&surface);
+        self.last_tab_strips.retain(|(sid, _), _| *sid != surface);
     }
 
     fn store_last_layout(&mut self, surface: SurfaceId, layout: Rc<SurfaceLayout>) {
@@ -601,6 +625,22 @@ impl EguiDockWorkspace {
         style: &EguiDockStyle,
         viewer: &impl PaneViewer,
     ) -> Option<std::rc::Rc<SurfaceLayout>> {
+        let solved = self.try_solve_layout(surface, avail, now, style, viewer);
+        if solved.is_none() {
+            self.clear_surface_presentation(surface);
+        }
+        solved
+    }
+
+    fn try_solve_layout(
+        &mut self,
+        surface: SurfaceId,
+        avail: Rect,
+        now: Duration,
+        style: &EguiDockStyle,
+        viewer: &impl PaneViewer,
+    ) -> Option<std::rc::Rc<SurfaceLayout>> {
+        self.dockspace.surface_kind(surface)?;
         let metrics = ViewerMetrics {
             viewer,
             metrics: &style.metrics,
@@ -657,7 +697,7 @@ impl EguiDockWorkspace {
         }
         let fallback_bounds = match self.surface_unzoom_fallback_policy {
             SurfaceUnzoomFallbackPolicy::Builtin => {
-                solved.surface_unzoom_fallback_rect(20.0, 20.0, 3.0)
+                solved.surface_unzoom_fallback_rect(24.0, 24.0, 3.0)
             }
             SurfaceUnzoomFallbackPolicy::HostManaged => None,
         };
@@ -773,7 +813,7 @@ impl EguiDockWorkspace {
                         && !self
                             .elevated_layers
                             .get(&surface)
-                            .is_some_and(|layers| layers.contains(&layer))
+                            .is_some_and(|layers| layers.ids.contains(&layer))
                 }))
         {
             return None;
@@ -879,4 +919,73 @@ fn interaction_owner(layout: &SurfaceLayout, point: LogicalPoint) -> Option<Surf
         return Some(dock.owner());
     }
     owner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{DockLayout, DockNode, DockPolicy, MAIN_SURFACE};
+
+    struct Viewer;
+    impl PaneViewer for Viewer {
+        fn title(&mut self, _: ItemId) -> egui::WidgetText {
+            "Test".into()
+        }
+        fn ui(&mut self, _: &mut Ui, _: ItemId) {}
+    }
+
+    #[test]
+    fn retired_surface_cannot_recreate_buffers_on_resolve_or_recycle() {
+        let mut ws = EguiDockWorkspace::new(
+            DockLayout::single(DockNode::pane(ItemId::const_new::<1>())),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        let dead = SurfaceId::const_new::<2>();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let style = EguiDockStyle::default();
+        let frame = ws
+            .solve_layout(MAIN_SURFACE, rect, Duration::ZERO, &style, &Viewer)
+            .unwrap();
+        ws.last_layouts.insert(dead, frame);
+        assert!(
+            ws.solve_layout(dead, rect, Duration::ZERO, &style, &Viewer)
+                .is_none()
+        );
+        assert!(!ws.solve_buffers.contains_key(&dead));
+        assert!(!ws.last_layouts.contains_key(&dead));
+    }
+
+    #[test]
+    fn presentation_cleanup_preserves_an_occupied_spare_layout() {
+        let mut ws = EguiDockWorkspace::new(
+            DockLayout::single(DockNode::pane(ItemId::const_new::<1>())),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        let mut solve = |side| {
+            ws.solve_layout(
+                MAIN_SURFACE,
+                Rect::from_min_size(Pos2::ZERO, Vec2::splat(side)),
+                Duration::ZERO,
+                &EguiDockStyle::default(),
+                &Viewer,
+            )
+            .unwrap()
+        };
+        let visible = solve(100.0);
+        let spare = solve(200.0);
+        ws.last_layouts.insert(MAIN_SURFACE, visible);
+        ws.recycle_layout_rc(MAIN_SURFACE, spare);
+        ws.clear_surface_presentation(MAIN_SURFACE);
+        assert_eq!(
+            ws.solve_buffers[&MAIN_SURFACE]
+                .layout()
+                .unwrap()
+                .bounds
+                .width(),
+            200.0
+        );
+        assert!(ws.last_layouts.is_empty());
+    }
 }

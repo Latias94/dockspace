@@ -514,12 +514,13 @@ impl EguiDockWorkspace {
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         clicked_row = Some(row.key);
                     }
-                    if let Some((close_painter, close_rect)) =
-                        row.close_slot().and_then(paint_row_slot)
+                    if let Some(hit_bounds) = row.close_bounds()
+                        && let Some((close_painter, close_rect)) =
+                            row.close_slot().and_then(paint_row_slot)
                     {
                         let close_response = popup_ui
                             .interact(
-                                close_rect.intersect(visible),
+                                to_egui_rect(hit_bounds, avail).intersect(visible),
                                 self.widget_id(("overflow_close", surface, tabs.node, row.key)),
                                 Sense::click(),
                             )

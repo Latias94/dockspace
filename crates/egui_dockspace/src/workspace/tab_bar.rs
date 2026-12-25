@@ -737,6 +737,44 @@ impl EguiDockWorkspace {
                     false,
                 );
             }
+            if self
+                .middle_tab_press
+                .captured()
+                .is_some_and(|p| p.surface == surface && p.node == tabs.node)
+            {
+                let context = self.press_context(surface);
+                ui.input(|input| {
+                    // Only consider travel between the captured down and its release.
+                    let start = input
+                        .events
+                        .iter()
+                        .rposition(|event| {
+                            matches!(
+                                event,
+                                egui::Event::PointerButton {
+                                    button: PointerButton::Middle,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        })
+                        .map_or(0, |index| index + 1);
+                    for event in &input.events[start..] {
+                        match event {
+                            egui::Event::PointerMoved(pos) => {
+                                self.middle_tab_press
+                                    .motion(context, super::gestures::screen_point(*pos));
+                            }
+                            egui::Event::PointerButton {
+                                button: PointerButton::Middle,
+                                pressed: false,
+                                ..
+                            } => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
             if let Some(pos) = pointer_click(ui.ctx(), PointerButton::Middle)
                 && let Some(press) = self
                     .middle_tab_press
@@ -956,7 +994,12 @@ impl EguiDockWorkspace {
                 self.zoom_action(solved.surface, tabs, target.key.or(tabs.selected), viewer)
         {
             self.gesture = Gesture::Idle;
-            self.toggle_zoom(solved.surface, tabs.node, action);
+            if let (ActionIcon::Zoom, Some(key)) = (action, target.key) {
+                let _ = self.dockspace.zoom_tab(solved.surface, tabs.node, key);
+                self.drain_core_outputs();
+            } else {
+                self.toggle_zoom(solved.surface, tabs.node, action);
+            }
         }
     }
 

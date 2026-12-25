@@ -57,6 +57,18 @@ pub struct DemoPane {
     pub accent: Color,
 }
 
+const RESTORE: &str = "[u] Restore";
+
+fn terminal_input() -> ChromeInputStateMachine {
+    ChromeInputStateMachine::new(ChromeInputConfig {
+        press: PressPolicy {
+            slop: SlopMetric::Euclidean(CELL_WIDTH),
+            ..PressPolicy::default()
+        },
+        scroll_step: CELL_WIDTH * 6.0,
+    })
+}
+
 struct TerminalMetrics;
 
 impl LayoutMetrics for TerminalMetrics {
@@ -270,13 +282,7 @@ impl RatatuiDockApp {
             panes,
             chrome: ChromeSurfaceState::default(),
             session: HostSession::default(),
-            input: ChromeInputStateMachine::new(ChromeInputConfig {
-                press: PressPolicy {
-                    slop: SlopMetric::Euclidean(CELL_WIDTH),
-                    ..PressPolicy::default()
-                },
-                scroll_step: CELL_WIDTH * 6.0,
-            }),
+            input: terminal_input(),
             last_layout: None,
             solve_buffers: dockspace::SolveBuffers::default(),
             last_strips: OnceCell::new(),
@@ -332,6 +338,8 @@ impl RatatuiDockApp {
             self.focused_tabs = None;
             self.solve_buffers = dockspace::SolveBuffers::default();
             self.last_layout = None;
+            self.last_dock_area = Rect::default();
+            self.input = terminal_input();
             self.last_strips.take();
             self.chrome = ChromeSurfaceState::default();
             self.redraw_requested = true;
@@ -488,18 +496,31 @@ impl RatatuiDockApp {
         if let Some(prev) = self.last_layout.take() {
             self.solve_buffers.recycle_layout(prev);
         }
-        let _ = self.dockspace.solve_frame_into(
+        if let Err(error) = self.dockspace.solve_frame_into(
             surface,
             bounds,
             LayoutDirection::Ltr,
             &TerminalMetrics,
             &mut self.solve_buffers,
-        )?;
+        ) {
+            self.last_dock_area = Rect::default();
+            self.chrome = ChromeSurfaceState::default();
+            self.focused_splitter = None;
+            self.focused_tabs = None;
+            self.cancel_active_gestures();
+            return Err(error);
+        }
         self.last_dock_area = dock_area;
-        let solved = self
+        let mut solved = self
             .solve_buffers
             .take_layout()
             .expect("solve_frame_into populates output on Ok");
+        let restore = solved.surface_unzoom_fallback_rect(
+            RESTORE.len() as f64 * CELL_WIDTH,
+            CELL_HEIGHT,
+            0.0,
+        );
+        solved.set_surface_unzoom_fallback_bounds(restore);
         let strip_cfg = terminal_tab_strip_config();
         self.chrome
             .prune_nodes(|node| self.dockspace.has_tabs(node));
@@ -613,6 +634,9 @@ impl RatatuiDockApp {
                         self.drain_sync();
                     }
                 }
+                KeyCode::Char('u' | 'U') if !self.modal_open && !self.has_active_gesture() => {
+                    self.restore_zoom()?;
+                }
                 KeyCode::Char('p' | 'P') if !self.modal_open && !self.has_active_gesture() => {
                     let _ = self.toggle_pin_active_tab();
                 }
@@ -629,6 +653,17 @@ impl RatatuiDockApp {
         Ok(())
     }
 
+    fn restore_zoom(&mut self) -> Result<(), DockError> {
+        let surface = self.dockspace.primary_surface();
+        if self.dockspace.can_unzoom(surface) {
+            self.dispatch(ChromeEvent::Cancel);
+            self.dockspace.unzoom(surface)?;
+            self.redraw_requested = true;
+            self.drain_sync();
+        }
+        Ok(())
+    }
+
     /// Routes a `crossterm` mouse event into `dockspace` at the current wall clock.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Result<(), DockError> {
         self.handle_mouse_at(event, self.epoch.elapsed())
@@ -636,6 +671,13 @@ impl RatatuiDockApp {
 
     /// Routes a `crossterm` mouse event into `dockspace` using an explicit timestamp `now`.
     pub fn handle_mouse_at(&mut self, event: MouseEvent, now: Duration) -> Result<(), DockError> {
+        self.sync_session();
+        if self.last_layout.is_none() {
+            if matches!(event.kind, MouseEventKind::Up(_) | MouseEventKind::Moved) {
+                self.cancel_active_gestures();
+            }
+            return Ok(());
+        }
         let cell = Position::new(event.column, event.row);
         let pos = cell_to_logical_point(event.column, event.row);
         let dock_area = self.last_dock_area;
@@ -644,7 +686,6 @@ impl RatatuiDockApp {
                 .modal_rect(dock_area)
                 .is_some_and(|modal| modal.contains(cell));
 
-        self.sync_session();
         let sample = PointerSample { point: pos, now };
         match event.kind {
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
@@ -692,12 +733,27 @@ impl RatatuiDockApp {
                     self.dispatch(ChromeEvent::Cancel);
                 }
             }
-            MouseEventKind::Up(MouseButton::Middle) if !visible => {
-                self.dispatch(ChromeEvent::Cancel);
+            MouseEventKind::Up(MouseButton::Middle) if !visible || self.has_active_gesture() => {
+                self.cancel_active_gestures();
+            }
+            MouseEventKind::Drag(MouseButton::Middle) if !self.has_active_gesture() => {
+                self.dispatch(ChromeEvent::Move(pos));
             }
             _ if !visible || self.has_active_gesture() => {}
             MouseEventKind::Down(MouseButton::Left) => {
-                self.dispatch(ChromeEvent::Down(Button::Primary, sample, None));
+                if !self.modal_open
+                    && self.last_layout.as_ref().is_some_and(|layout| {
+                        self.chrome.hit_surface_unzoom_fallback(
+                            layout,
+                            pos,
+                            SurfaceHitOptions::default(),
+                        )
+                    })
+                {
+                    self.restore_zoom()?;
+                } else {
+                    self.dispatch(ChromeEvent::Down(Button::Primary, sample, None));
+                }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
                 self.dispatch(ChromeEvent::Down(Button::Middle, sample, None));
@@ -796,6 +852,9 @@ impl RatatuiDockApp {
     fn dispatch(&mut self, event: ChromeEvent) -> TabDropHit {
         use ChromeIntent as I;
         let Some(layout) = &self.last_layout else {
+            if matches!(event, ChromeEvent::Cancel | ChromeEvent::Up(..)) {
+                self.input = terminal_input();
+            }
             return TabDropHit::Blocked;
         };
         let surface = layout.surface;
@@ -855,8 +914,10 @@ impl RatatuiDockApp {
                     }
                 }
                 I::Close(node, key) => {
+                    // Keep a confirmation vetoable if the workspace is locked later.
+                    // Check interactive authority here and again before approval.
                     if self.dockspace.can_close_tab(node, key) {
-                        let _ = self.dockspace.request_interactive_close(key.close_scope());
+                        let _ = self.dockspace.request_close(key.close_scope());
                     }
                 }
                 I::Zoom(node, _) => {
@@ -1032,6 +1093,17 @@ impl RatatuiDockApp {
             && let Some(clip) = logical_to_rect(layout.main_bounds, dock_area)
         {
             self.render_tree(frame, clip, main);
+        }
+        if let Some(rect) = layout
+            .surface_unzoom_fallback_bounds()
+            .and_then(|bounds| logical_to_rect(bounds, dock_area))
+        {
+            let style = Style::default()
+                .bg(Color::Cyan)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD);
+            fill_rect(frame, rect, ' ', style);
+            write_clipped(frame, rect, RESTORE, style);
         }
         for dock in &layout.edge_docks {
             if let Some(tree) = &dock.tree

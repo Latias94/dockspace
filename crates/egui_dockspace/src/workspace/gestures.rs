@@ -210,6 +210,56 @@ impl EguiDockWorkspace {
         target
     }
 
+    /// Filters pinch and Ctrl/Command-wheel zoom while a docking gesture owns input.
+    ///
+    /// Call before passing each input batch to egui (e.g. in eframe's `raw_input_hook`).
+    /// Once egui has processed the batch, its computed zoom delta is read-only.
+    pub fn filter_raw_input(&self, input: &mut egui::RawInput) {
+        if self.gesture.blocks_widgets() {
+            input.events.retain(|event| match event {
+                Event::Zoom(_) => false,
+                Event::MouseWheel { modifiers, .. } => !modifiers.command && !modifiers.ctrl,
+                _ => true,
+            });
+        }
+    }
+
+    // Process cancellation before geometry can short-circuit the pass.
+    pub(super) fn check_gesture_input(
+        &mut self,
+        surface: SurfaceId,
+        ctx: &Context,
+        interactive: bool,
+    ) {
+        if self.gesture.surface() != Some(surface) {
+            return;
+        }
+        let cancel = !interactive
+            || ctx.input(|input| {
+                input.key_pressed(Key::Escape)
+                    || input.pointer.button_pressed(PointerButton::Secondary)
+                    || !input.focused
+                    || input.viewport().focused == Some(false)
+                    || input.events.iter().any(|event| match event {
+                        Event::WindowFocused(false) => true,
+                        Event::PointerButton {
+                            button,
+                            pressed: false,
+                            ..
+                        } => *button != PointerButton::Primary,
+                        _ => false,
+                    })
+            });
+        if cancel {
+            self.cancel_active_gestures();
+        } else if matches!(self.gesture, Gesture::Armed(_))
+            && ctx.input(|i| i.pointer.primary_pressed())
+        {
+            // A fresh down supersedes a pending drag, but keeps completed click history.
+            self.gesture = Gesture::Idle;
+        }
+    }
+
     /// Cancels any active drag, resize, or external drag gesture cleanly.
     pub fn cancel_active_gestures(&mut self) -> bool {
         self.reconcile_core_identity();
@@ -242,21 +292,6 @@ impl EguiDockWorkspace {
         #[cfg(feature = "native-multiview")] handles: Option<&impl NativeViewportHandles>,
     ) {
         let ctx = ui.ctx();
-        let cancel = ctx.input(|input| {
-            input.key_pressed(Key::Escape)
-                || input.pointer.button_pressed(PointerButton::Secondary)
-                || !input.focused
-                || input.viewport().focused == Some(false)
-                || input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, Event::WindowFocused(false)))
-        });
-        if cancel {
-            self.cancel_active_gestures();
-            return;
-        }
-
         let pointer = PointerSample::read(ctx);
         if pointer.gone && !pointer.released && self.is_external_dragging() {
             self.cancel_active_gestures();
@@ -533,7 +568,7 @@ impl EguiDockWorkspace {
                 Err(error) => Err(error),
                 Ok(None) => {
                     // A host sizing callback can change geometry without a model revision.
-                    let Some(fresh) = std::mem::take(&mut self.drag_buffers).into_layout() else {
+                    let Some(fresh) = self.drag_buffers.take_layout() else {
                         self.cancel_active_gestures();
                         return;
                     };
