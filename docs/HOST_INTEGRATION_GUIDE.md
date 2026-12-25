@@ -4,7 +4,7 @@ This guide is the practical blueprint for integrating Dockspace into any Rust UI
 
 ## API availability
 
-The following helpers target **0.11.2+ (unreleased)**. Hosts pinned to **0.11.1** can use the alternatives below.
+The following helpers were added in **0.11.2**. Hosts pinned to **0.11.1** can use the alternatives below.
 
 | Helper in 0.11.2+ | Approach in 0.11.1 |
 | --- | --- |
@@ -241,7 +241,7 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
    - **Never hand-roll `CloseScope` / `all_in_scope` traversals for per-panel `zoomable` checks**: naive traversals reject an active zoomable tab because of an inactive sibling or hidden item. Always delegate to `core.can_zoom_with(surface, target, |id| zoomable(id))` (for `zoom`) and `core.can_zoom_tab_with(surface, tabs, key, |id| zoomable(id))` (for `zoom_tab`).
    - Display an inline Unzoom action on every visible tab bar whenever `core.can_unzoom(surface)` is `true` (not only when `zoomed == Some(ZoomTarget::Node(tabs))`, which traps zoomed `Split`/`Grid` targets).
    - When `layout.needs_surface_unzoom_fallback()` is true and `SurfaceUnzoomFallbackPolicy::Builtin` is active, draw a mouse-blocking Restore button in the top trailing corner. Use `layout.surface_unzoom_fallback_rect(24.0, 24.0, 3.0)` for a 24 pt target that respects RTL and clamps to `layout.main_bounds` on tiny surfaces. Record it with `layout.set_surface_unzoom_fallback_bounds(...)` so host toolbars can leave it clear.
-   - On **0.11.2+ (unreleased)** use `ChromeSurfaceState::hit_surface_unzoom_fallback` for hit testing and `A11yTree::surface_unzoom_fallback(&layout)` for accessibility. See [API availability](#api-availability) for 0.11.1. Hosts can use `SurfaceUnzoomFallbackPolicy::HostManaged` or `on_surface_unzoom` to handle Restore themselves.
+   - On **0.11.2+** use `ChromeSurfaceState::hit_surface_unzoom_fallback` for hit testing and `A11yTree::surface_unzoom_fallback(&layout)` for accessibility. See [API availability](#api-availability) for 0.11.1. Hosts can use `SurfaceUnzoomFallbackPolicy::HostManaged` or `on_surface_unzoom` to handle Restore themselves.
    - When rendering custom splitter skins inside `splitter.hit_bounds` (8–9pt expanded hit target), position the visual hairline using `splitter.draw_bounds_in_hit_space()` (or `SplitterRenderContext::visual_draw_bounds` in `gpui_kit_dockspace::DockChromeSkin::render_splitter_with_context`) instead of painting `.size_full()`.
 4. **Fine-grained revisions (`Dockspace::revision()`) & independent timers (`FrameDemand`)**:
    - `revision.geometry`: topology/selection/zoom/bounds changed (pure `bring_floating_to_front` / `DockEvent::FloatingRaised` does **not** bump `geometry`, keeping background-float first clicks valid).
@@ -326,7 +326,7 @@ If your toolkit provides its own native tab-bar widget (like `gpui-component`'s 
    - Primary shutdown: preflight `close.primary_surfaces(&core)`, capture real child + provisional handles into `CloseContext`, call `close.primary(&mut core, ctx)`, and execute `PrimaryCommand::{CancelAndWake, Accept, Resume}` **after releasing the `Dockspace` borrow** so synchronous `resolve_close` callbacks never panic on re-entrancy.
    - Deferred confirmations: route via `close.route_or_veto(...)` (redirects after dock-back and auto-vetoes undeliverable prompts), and resolve with `close.resolve(...)` or `close.resolve_batch(...)`.
 3. **Gesture arbitration, drag pills & deferred drop guards**:
-   - Coordinate internal drags, resizes, and external drags through one `GestureCoordinator`; block underlying pane `Scroll`/`Pinch` while `gesture.has_active_gesture(&core)` is `true`, and cancel on `Escape` (ahead of focused inputs), window blur, non-primary release, and lost capture. With `egui_dockspace` 0.11.2+ (unreleased), call `workspace.filter_raw_input(input)` in `eframe::App::raw_input_hook` before egui computes its read-only zoom delta.
+   - Coordinate internal drags, resizes, and external drags through one `GestureCoordinator`; block underlying pane `Scroll`/`Pinch` while `gesture.has_active_gesture(&core)` is `true`, and cancel on `Escape` (ahead of focused inputs), window blur, non-primary release, and lost capture. With `egui_dockspace` 0.11.2+, call `workspace.filter_raw_input(input)` in `eframe::App::raw_input_hook` before egui computes its read-only zoom delta.
    - Because core symmetrically cancels conflicting `ActiveResize` gestures on `equalize_junction`, `zoom`, `unzoom`, `set_edge_dock_open`, `set_edge_dock_size`, `set_edge_dock_mode`, `select_tab`/`activate_item` (when hiding a resized layout tab), `set_floating_bounds`, and `rebase_floating_bounds`, reconcile your local resize state whenever `!core.is_resizing()`.
    - Resolve pointer feedback via `resolve_drag_pill(&core, &status, source, modifiers, DragPillOptions { docking_with_shift, supports_tear_off })`, and arbitrate external tab drops with `resolve_external_tab_slot(measured, fallback, header_hit_blocked)`.
    - For cross-frame or cross-viewport releases, capture `PendingDropGuard::{internal, external}` against a `DropFrame`, verify in the destination's presented frame **after** modal arbitration, and only cancel core drag on rejection if `guard.matches_drag(&core)` is `true`.

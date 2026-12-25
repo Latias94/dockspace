@@ -1,4 +1,4 @@
-# `dockspace-ratatui-demo` (`v0.11.1`)
+# `dockspace-ratatui-demo` (`v0.11.2`)
 
 Standalone `#![forbid(unsafe_code)]` third-party UI framework integration built on `dockspace` (`Dockspace`, `SurfaceLayout`, `LayoutMetrics`), `dockspace_chrome` (`ChromeSurfaceState`, `SolvedTabStrip`, `SolvedPopupMenu`), and `dockspace_host` (`ChromeInputStateMachine`, `CoreBinding`, `HostSession`) with [`ratatui`](https://ratatui.rs/).
 

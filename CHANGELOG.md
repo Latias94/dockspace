@@ -6,6 +6,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-25
+
+Backward-compatible lockstep hardening and parity patch release across all seven crates (`dockspace`, `dockspace_chrome`, `dockspace_host`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`) consolidating deep cross-layer audit fixes, shared surface fallback and generation primitives, zero-allocation reuse improvements, and dual-backend GPUI / egui / OS robustness.
+
+### Added
+
+- **Core generation, query & shared layout geometry helpers (`dockspace`)**:
+  - Added `Dockspace::item_generation(item)` and `Dockspace::gesture_generation()` so adapters and `GestureCoordinator` can invalidate stale callbacks, panel rebinds, and external drags without maintaining shadow counters.
+  - Added `Dockspace::can_select_tab(tabs, key)` for read-only tab selection eligibility checks aligned with `select_tab`.
+  - Added `EdgeDockSpec::clamped_size()`, `SurfaceLayout::has_visible_non_floating_tab_header()`, and `SolvedSplitter::pill_bounds(length, thickness)` so desktop and custom hosts share canonical drawer clamping, headerless-surface detection, and asymmetric-band splitter grip placement.
+- **Shared surface fallback solver, hit testing & accessibility (`dockspace_chrome`)**:
+  - Added `SolvedSurfaceFallback` (`SolvedSurfaceFallback::solve`, exposing `header`, `pill_bounds`, `unzoom_bounds`, and `dock_back_bounds`) unifying narrow-width `Zoom > DockBack` priority budgeting and separating pill occlusion bounds from Restore action bounds.
+  - Added `ChromeSurfaceState::hit_surface_unzoom_fallback` (blocking pass-through onto underlying panes and inside `surface_padding`) and `ChromeSurfaceState::popup_for` (returning an open popup only when its owning node is present in the current layout).
+  - Added `A11ySurfaceUnzoomFallback` and `A11yTree::surface_unzoom_fallback(&layout)` for SemVer-safe accessibility projection of headerless zoomed Restore controls.
+- **Host coordinator & adapter ergonomics (`dockspace_host`, `egui_dockspace`, `gpui_dockspace`, `gpui_kit_dockspace`)**:
+  - Re-exported `ProjectedWindow`, `RetireReason`, `ShutdownMode`, and `WindowSlotState` in `dockspace_host::prelude`.
+  - Added `EguiDockWorkspace::filter_raw_input(&mut egui::RawInput)` to suppress pinch-zoom and wheel scroll deltas during active docking gestures inside `eframe::App::raw_input_hook`.
+  - Added `DockWorkspace::defer_request_close` to both `gpui_dockspace` and `gpui_kit_dockspace` for re-entrancy-safe panel self-closing, plus `DockWorkspace::{surface_origin, surface_unzoom_fallback_bounds}` on `gpui_dockspace`.
+
+### Changed & Fixed
+
+- **Core layout, zoom, close, history & zero-allocation solving (`dockspace`)**:
+  - Unified `can_zoom_node`, `can_zoom_with`, `can_zoom_tab_with`, and `zoom` on active visible descendants; made `zoom_tab` atomic in a single transaction without workspace cloning (rejecting placeholder-only targets); revoked active zoom when mutations leave non-zoomable or closed-drawer content while revealing dropped payloads; and aligned `Item`-target zoom drops, `minimum_pane_size`, and `SolvedTabs::is_zoomed`.
+  - Enforced live interactive close permissions on deferred approval (preventing newly pinned or protected items from closing via stale tokens), made `LayoutHistory` transaction- and rollback-safe, invalidated revisions and revalidated zoom/resizes on `set_tab_pinned`, and cancelled conflicting resizes across all affected junction arms and auto-opened drawers.
+  - Eliminated `O(N^2)` per-frame closeability, zoomability, and header visibility scans by packing active flags into `NodeMemo`, preserved nested `SolveBuffers` capacity across zoom, empty drawers, and solve errors (expanding the isolated zero-allocation gate to 18 tests), validated `LogicalPoint`/`PhysicalPoint` `serde` finiteness, pruned stale `hidden_keys` across all `UnknownKeyPolicy` modes, rejected empty non-central containers, and made `EdgeDock` clamping non-panicking on inverted or `NaN` bounds.
+- **Chrome arbitration, accessibility & host coordination (`dockspace_chrome`, `dockspace_host`)**:
+  - Enforced clipped close-button hit targets in `SolvedPopupRow::close_bounds`, gated open popups by usability and presented owner presence across hit-testing, accessibility, and input, skipped resize handles on non-collapsible closed drawers, deduplicated per-owner header actions, and clipped `A11yTree` splitter, floating, edge-dock, and tab bounds to visible regions (fixing scrolled-out selected tab `TabPanel` linkage and zero-area occlusion).
+  - Hardened `ChromeInputStateMachine` against select-scroll double-click mis-closes, cross-target double-click `EqualizeJunction`, mismatched-junction releases, stale pending drags, and already-selected popup redraws; routed `DockAction::SelectTab` through `can_select_tab`; enforced live surface, visibility, and zoom checks in `FocusNavigator` (including `FocusPrevRegion` floating order) and `build_menu`; deduplicated `CloseSurface` effects and filtered `ReconcilePlan::rebuild_effects` against surviving surfaces and active items; sanitized `AutoScrollConfig` step sizes; and automatically retired stale external drags in `GestureCoordinator` via `Dockspace::gesture_generation`.
+- **OS multiview primitives (`dockspace_os`)**:
+  - Guarded `MonitorCache` against `Instant::now()` panics on `wasm32` (with browser-WASM custom probe support), returned `None` from `window_client_origin` when windows are minimized on Win32, macOS AppKit, and X11, rejected non-positive macOS `CGWindowNumber` keys, preserved Win32 hidden DWM insets, and documented Win32 per-monitor DPI awareness prerequisites.
+- **GPUI adapters (`gpui_kit_dockspace`, `gpui_dockspace`)**:
+  - Fixed `gpui_kit_dockspace` compilation under `--features gpui-fast` by gating `TABULAR_FIGURES` behind `#[cfg(not(feature = "gpui-fast"))]` and adding a compile-time `gpui::GPUI_FAST` backend alignment check; adopted `SolvedSurfaceFallback`, `SolvedSplitter::pill_bounds`, and `has_visible_non_floating_tab_header` across both GPUI adapters (painting corner Restore/DockBack pills inside the Main layer below floats and Island drawers with narrow-width `Zoom > DockBack` priority and strictly scoped `unzoom_bounds`, plus headerless PopOut `DockBack` in `gpui_kit_dockspace`).
+  - Guarded chrome, menu, floating drag/action, hover, and Restore callbacks against stale windows, closing slots, panel rebinds (`item_generation` / `EntityId`), and zoom target switches; namespaced interactive chrome `ElementId`s across workspaces and sessions while preserving immutable direct-mount IDs across surface swaps; prevented pop-out origin snap-back under GPUI `ResizeOnly` fallbacks; clipped floating shadows to surface bounds; and skipped empty or collapsed Island card clips.
+- **egui adapter & Ratatui demo (`egui_dockspace`, `integration/ratatui-demo`)**:
+  - Retired stale elevated layers cleanly via per-viewport cleanup queues and guarded parent `Order` transitions against `AreaState` ID collisions; cleared presentation state on `<1px` or failed solves, reused ping-pong `SolveBuffers` without allocating for dead surfaces, preserved `drag_buffers` scratch capacity, raised the builtin Restore fallback button to 24pt, and fixed same-batch primary click disarming, `ViewportClass::Embedded` fallback, mid-pass docked edge-dock re-rendering, overflow clipped-close safety, double-click `zoom_tab`, vetoed `dispatch_focus_command` return values, middle-click slop/cancellation, and cancel-before-early-return handling.
+  - Hardened `integration/ratatui-demo` with solve-error gesture/presentation cleanup, middle-click drag slop tracking, and a headerless zoomed Restore button (`u` shortcut).
+- **Packaging & documentation**:
+  - Added `.gitattributes` (`eol=lf`) and `core.autocrlf false` in release packaging for hermetic LF crate tarballs, and updated [`docs/HOST_INTEGRATION_GUIDE.md`](docs/HOST_INTEGRATION_GUIDE.md) and [`docs/MAINTAINING.md`](docs/MAINTAINING.md) with `v0.11.2` helpers and canonical paint order.
+
 ## [0.11.1] - 2026-12-24
 
 Backward-compatible lockstep patch release across all seven crates (`dockspace`, `dockspace_chrome`, `dockspace_host`, `dockspace_os`, `egui_dockspace`, `gpui_dockspace`, and `gpui_kit_dockspace`) focused on per-frame `SolveBuffers` reuse across every official adapter, host-controlled headerless zoom fallback policies and overlay exclusion bounds, and foolproof custom splitter skinning.
@@ -563,7 +602,8 @@ Initial public crates.io release of **`dockspace`**, **`dockspace_winit`**, and 
 - **Licenses**: `dockspace` is licensed under `Apache-2.0`; `dockspace_winit`, `egui_dockspace`, and the unpublished experimental `egui_dockspace_native` adapter are dual-licensed under `MIT OR Apache-2.0`. See [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Experimental multi-OS-window support (`egui_dockspace_native`)**: Remains unpublished (`publish = false`) and distributed via the separate fork workspace in `integration/egui-fork-workspace/Cargo.toml` pinned to `Latias94/egui` and `Latias94/winit`. See [docs/MAINTAINING.md](docs/MAINTAINING.md#experimental-native-adapter-and-fork-distribution-policy) and [docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md).
 
-[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/Latias94/dockspace/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/Latias94/dockspace/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/Latias94/dockspace/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Latias94/dockspace/compare/f3367f80...v0.11.0
 [0.10.0]: https://github.com/Latias94/dockspace/compare/v0.9.0...f3367f80

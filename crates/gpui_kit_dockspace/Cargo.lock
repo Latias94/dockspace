@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "dockspace_chrome"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "dockspace",
  "serde",
@@ -1524,14 +1524,14 @@ dependencies = [
 
 [[package]]
 name = "dockspace_host"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "dockspace",
 ]
 
 [[package]]
 name = "dockspace_os"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "dockspace",
  "objc2 0.6.5",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_kit_dockspace"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
