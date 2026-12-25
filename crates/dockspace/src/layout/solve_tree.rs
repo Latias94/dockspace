@@ -73,6 +73,7 @@ pub(super) fn solve_root_tree(
         metrics,
         shapes,
         memo,
+        false,
         &mut solved,
         overflowed,
         work,
@@ -380,6 +381,7 @@ pub(super) fn solve_node(
     metrics: &dyn LayoutMetrics,
     frozen_grids: &FastMap<NodeId, ResolvedGridShape>,
     memo: &FastMap<NodeId, NodeMemo>,
+    pinned_if_emptied: bool,
     out: &mut SolvedTree,
     overflowed: &mut bool,
     work: &mut TreeScratch,
@@ -443,8 +445,31 @@ pub(super) fn solve_node(
             );
             let (header_bounds, content_bounds) = tabs_geometry(bounds, insets, show_bar)?;
             let content_clip = content_bounds.clamp_to(clip);
-            let can_close_active = active_key
-                .is_some_and(|key| tree.preflight_close(policy, key.close_scope()).is_ok());
+            let active_entry =
+                active_key.and_then(|key| children.iter().find(|entry| entry.key == key));
+            let tab_has_items = |key: TabKey| match key {
+                TabKey::Item(_) => true,
+                TabKey::Layout(sub) => memo.get(&sub).is_some_and(|m| m.has_items),
+            };
+            let active_empties_pinned_ancestor = pinned_if_emptied
+                && active_entry.is_some_and(|entry| {
+                    !children
+                        .iter()
+                        .any(|other| other.key != entry.key && tab_has_items(other.key))
+                });
+            let can_close_active = !policy.locked
+                && active_entry.is_some_and(|entry| {
+                    !entry.pinned
+                        && !active_empties_pinned_ancestor
+                        && match entry.key {
+                            TabKey::Item(item) => {
+                                policy.effective_close(item) != crate::ClosePolicy::Disabled
+                            }
+                            TabKey::Layout(sub) => memo.get(&sub).is_some_and(|m| {
+                                !m.has_pinned && m.has_items && m.all_items_closable
+                            }),
+                        }
+                });
             let can_zoom = policy.can_zoom_node(tree, node_id);
             out.tabs.push(SolvedTabs {
                 node: node_id,
@@ -457,7 +482,9 @@ pub(super) fn solve_node(
                 members,
                 selected: active_key,
                 is_central: *central,
-                is_zoomed: chrome.zoom == Some(ZoomTarget::Node(node_id)),
+                is_zoomed: chrome.zoom == Some(ZoomTarget::Node(node_id))
+                    || (chrome.zoom == Some(ZoomTarget::Root(root_id))
+                        && node_id == chrome.root_node),
                 is_floating: chrome.zoom.is_none() && chrome.is_floating,
                 can_close_active,
                 can_zoom,
@@ -484,6 +511,8 @@ pub(super) fn solve_node(
                         });
                     }
                     TabKey::Layout(sub) => {
+                        let sub_pinned_if_emptied = active_entry.is_some_and(|entry| entry.pinned)
+                            || active_empties_pinned_ancestor;
                         solve_node(
                             tree,
                             policy,
@@ -497,6 +526,7 @@ pub(super) fn solve_node(
                             metrics,
                             frozen_grids,
                             memo,
+                            sub_pinned_if_emptied,
                             out,
                             overflowed,
                             work,
@@ -515,6 +545,19 @@ pub(super) fn solve_node(
                     .map_or_else(|| tree.node_contains_central(id), |m| m.has_central)
             };
             let child_measure = |id: NodeId| memo[&id].bounds;
+            let populated = if pinned_if_emptied {
+                children
+                    .iter()
+                    .filter(|c| memo.get(&c.node).is_some_and(|m| m.has_items))
+                    .take(2)
+                    .count()
+            } else {
+                0
+            };
+            let child_pinned = |id: NodeId| {
+                pinned_if_emptied
+                    && populated <= usize::from(memo.get(&id).is_some_and(|m| m.has_items))
+            };
 
             // Zero-allocation fast path for the common 2-way visible split.
             if children.len() == 2 {
@@ -542,6 +585,7 @@ pub(super) fn solve_node(
                         metrics,
                         frozen_grids,
                         memo,
+                        child_pinned(only),
                         out,
                         overflowed,
                         work,
@@ -613,6 +657,7 @@ pub(super) fn solve_node(
                         metrics,
                         frozen_grids,
                         memo,
+                        child_pinned(child.node),
                         out,
                         overflowed,
                         work,
@@ -627,12 +672,13 @@ pub(super) fn solve_node(
                 return Ok(());
             }
             if vlen == 1 {
+                let only = visible.clone().next().unwrap().1.node;
                 return solve_node(
                     tree,
                     policy,
                     config,
                     chrome,
-                    visible.clone().next().unwrap().1.node,
+                    only,
                     allocation,
                     bounds,
                     clip,
@@ -640,6 +686,7 @@ pub(super) fn solve_node(
                     metrics,
                     frozen_grids,
                     memo,
+                    child_pinned(only),
                     out,
                     overflowed,
                     work,
@@ -729,6 +776,7 @@ pub(super) fn solve_node(
                     metrics,
                     frozen_grids,
                     memo,
+                    child_pinned(child.node),
                     out,
                     overflowed,
                     work,
@@ -825,6 +873,19 @@ pub(super) fn solve_node(
                     LogicalPoint::new(col.max().x(), row.max().y())?,
                 )
             };
+            let populated = if pinned_if_emptied {
+                children
+                    .iter()
+                    .filter(|cid| memo.get(cid).is_some_and(|m| m.has_items))
+                    .take(2)
+                    .count()
+            } else {
+                0
+            };
+            let child_pinned = |id: NodeId| {
+                pinned_if_emptied
+                    && populated <= usize::from(memo.get(&id).is_some_and(|m| m.has_items))
+            };
             for (idx, cid) in children.iter().take(capacity).enumerate() {
                 if !tree.is_node_visible(*cid) {
                     continue;
@@ -843,6 +904,7 @@ pub(super) fn solve_node(
                     metrics,
                     frozen_grids,
                     memo,
+                    child_pinned(*cid),
                     out,
                     overflowed,
                     work,

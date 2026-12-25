@@ -255,15 +255,16 @@ impl EguiDockWorkspace {
         }
         if finished_drop || lifted || observing_gesture {
             let Some(current) = self.solve_layout(surface, avail, now, &style, viewer) else {
+                self.clear_elevated_layers(surface, &ctx);
                 return;
             };
             if same_tab_geometries(&solved, &current) {
                 self.sync_elevated_layers(&current, ui);
-                self.last_layouts.insert(surface, current.clone());
+                self.store_last_layout(surface, current.clone());
             } else {
                 tab_bars = self.prepare_surface(&current, ui, &style, viewer);
             }
-            solved = current;
+            self.replace_solved_layout(surface, &mut solved, current);
         }
 
         let pointer_pos = PointerSample::read(&ctx).pos;
@@ -277,7 +278,7 @@ impl EguiDockWorkspace {
                 return;
             };
             tab_bars = self.prepare_surface(&current, ui, &style, viewer);
-            solved = current;
+            self.replace_solved_layout(surface, &mut solved, current);
             self.update_focus(&solved, None, None, ui);
         } else if shortcut_handled {
             ctx.request_repaint();
@@ -457,7 +458,7 @@ impl EguiDockWorkspace {
                     }
                 }
             }
-            solved = current;
+            self.replace_solved_layout(surface, &mut solved, current);
         }
         self.render_surface_contents(&solved, avail, ui, &style, viewer);
         if interactive && let Some(overlay) = &solved.overlay {
@@ -567,6 +568,31 @@ impl EguiDockWorkspace {
         self.record_hosted_window(surface);
     }
 
+    fn recycle_layout_rc(&mut self, surface: SurfaceId, layout: Rc<SurfaceLayout>) {
+        if let Some(prev) = Rc::into_inner(layout) {
+            self.solve_buffers
+                .entry(surface)
+                .or_default()
+                .recycle_layout(prev);
+        }
+    }
+
+    fn store_last_layout(&mut self, surface: SurfaceId, layout: Rc<SurfaceLayout>) {
+        if let Some(evicted) = self.last_layouts.insert(surface, layout) {
+            self.recycle_layout_rc(surface, evicted);
+        }
+    }
+
+    fn replace_solved_layout(
+        &mut self,
+        surface: SurfaceId,
+        slot: &mut Rc<SurfaceLayout>,
+        next: Rc<SurfaceLayout>,
+    ) {
+        let old = std::mem::replace(slot, next);
+        self.recycle_layout_rc(surface, old);
+    }
+
     fn solve_layout(
         &mut self,
         surface: SurfaceId,
@@ -589,10 +615,11 @@ impl EguiDockWorkspace {
         #[cfg(not(feature = "motion"))]
         let _ = now;
         let buffers = self.solve_buffers.entry(surface).or_default();
-        if self
-            .last_layouts
-            .get(&surface)
-            .is_some_and(|rc| Rc::strong_count(rc) == 1)
+        if buffers.layout().is_none()
+            && self
+                .last_layouts
+                .get(&surface)
+                .is_some_and(|rc| Rc::strong_count(rc) == 1)
             && let Some(prev) = self.last_layouts.remove(&surface).and_then(Rc::into_inner)
         {
             buffers.recycle_layout(prev);
@@ -655,7 +682,7 @@ impl EguiDockWorkspace {
         if let Some(mount) = self.surface_mounts.get_mut(&surface) {
             mount.version = self.dockspace.version();
         }
-        self.last_layouts.insert(surface, solved.clone());
+        self.store_last_layout(surface, solved.clone());
         let previous_selection = self.last_tab_selections.remove(&surface);
         let mut next_selection = BTreeMap::new();
         self.last_tab_strips.retain(|(sid, _), _| *sid != surface);

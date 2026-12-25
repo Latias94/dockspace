@@ -252,9 +252,11 @@ impl TabActions {
                     PopupMenuItem::new(label)
                         .icon(icon)
                         .disabled(disabled)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                if ws.dockspace().edge_dock_mode(surface, side) != Some(target_mode)
+                                if ws.matches_window(binding.instance, window)
+                                    && ws.dockspace().edge_dock_mode(surface, side)
+                                        != Some(target_mode)
                                 {
                                     let _ = ws.toggle_edge_dock_mode(surface, side, cx);
                                 }
@@ -278,7 +280,9 @@ impl TabActions {
                         .disabled(disabled)
                         .on_click(move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                let _ = ws.toggle_edge_dock(surface, side, window, cx);
+                                if ws.matches_window(binding.instance, window) {
+                                    let _ = ws.toggle_edge_dock(surface, side, window, cx);
+                                }
                             });
                         }),
                 )
@@ -360,9 +364,11 @@ impl TabActions {
                 PopupMenuItem::new(labels.restore_layout.clone())
                     .icon(IconName::Minimize)
                     .disabled(disabled)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            let _ = ws.unzoom(surface, cx);
+                            if ws.matches_window(binding.instance, window) {
+                                let _ = ws.unzoom(surface, cx);
+                            }
                         });
                     }),
             ),
@@ -400,7 +406,10 @@ impl TabActions {
                         .disabled(disabled)
                         .on_click(move |_, window, cx| {
                             workspace.update(cx, |ws, cx| {
-                                let _ = ws.dock_floating_back(target_surface, floating, window, cx);
+                                if ws.matches_window(binding.instance, window) {
+                                    let _ =
+                                        ws.dock_floating_back(target_surface, floating, window, cx);
+                                }
                             });
                         }),
                 )
@@ -409,9 +418,11 @@ impl TabActions {
                 PopupMenuItem::new(labels.dock_back_to_main.clone())
                     .icon(Icon::default().data(DOCK_BACK_SVG))
                     .disabled(disabled)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
-                            let _ = ws.dock_surface_back_to_primary(surface, cx);
+                            if ws.matches_window(binding.instance, window) {
+                                let _ = ws.dock_surface_back_to_primary(surface, cx);
+                            }
                         });
                     }),
             ),

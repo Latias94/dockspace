@@ -53,17 +53,17 @@ pub mod prelude {
     #[cfg_attr(docsrs, doc(cfg(feature = "multiview")))]
     pub use crate::placement::{
         DesktopMonitor, NativePlacementPlan, NativePlacementSnapshot, ObservedPlacement,
-        ToolkitDisplay, WindowPresentation, ZoomedScale, match_display, observe_native_placement,
-        plan_native_placement_apply, project_logical_pop_out, project_placement_to_displays,
-        resolve_native_placement,
+        ProjectedWindow, ToolkitDisplay, WindowPresentation, ZoomedScale, match_display,
+        observe_native_placement, plan_native_placement_apply, project_logical_pop_out,
+        project_placement_to_displays, resolve_native_placement,
     };
     pub use crate::press::{
         Button, MiddleClickTrigger, PointerSample, PressContext, PressOutcome, PressPolicy,
         PressTracker, SlopMetric,
     };
     pub use crate::session::{
-        CoreBinding, DeliveredWindow, ExistingWindowSlot, HostSession, ReconcilePlan, SessionStamp,
-        SessionState, SurfaceInstance,
+        CoreBinding, DeliveredWindow, ExistingWindowSlot, HostSession, ReconcilePlan, RetireReason,
+        SessionStamp, SessionState, ShutdownMode, SurfaceInstance, WindowSlotState,
     };
     pub use crate::timing::{
         DEFAULT_HOVER_REVEAL_DELAY, FrameDemand, FrameTimer, HoverRevealTimer,

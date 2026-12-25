@@ -214,7 +214,17 @@ impl ChromeSurfaceState {
     }
 
     /// Replaces the presented geometry after scrolling or resizing, retaining identity.
+    ///
+    /// Closes the popup when navigation is no longer open or `menu` has no rows.
     pub fn update_popup(&mut self, frame: LogicalRect, menu: SolvedPopupMenu) {
+        if !self.navigation.is_open() {
+            self.popup = None;
+            return;
+        }
+        if menu.rows.is_empty() {
+            self.close_popup();
+            return;
+        }
         if let Some(p) = &mut self.popup {
             p.frame = frame;
             self.navigation
@@ -372,10 +382,38 @@ impl ChromeSurfaceState {
                     return interior(Hit::EdgeDockBackground(dock.side));
                 }
             } else if layer.bounds.contains(point) {
+                if layout
+                    .surface_unzoom_fallback_bounds()
+                    .is_some_and(|r| r.contains(point))
+                {
+                    return hit(Hit::Blocked);
+                }
                 return interior(Hit::EmptyArea);
             }
         }
         SurfaceHit::new(Hit::Outside, None)
+    }
+
+    /// Returns whether `point` hits the surface's built-in headerless Unzoom fallback control
+    /// after accounting for modals, open popups, and upper layers.
+    #[must_use]
+    pub fn hit_surface_unzoom_fallback(
+        &self,
+        layout: &SurfaceLayout,
+        point: LogicalPoint,
+        options: SurfaceHitOptions,
+    ) -> bool {
+        if options.modal_blocked || self.popup().is_some() {
+            return false;
+        }
+        let Some(rect) = layout.surface_unzoom_fallback_bounds() else {
+            return false;
+        };
+        if !rect.contains(point) || !layout.bounds.contains(point) {
+            return false;
+        }
+        let hit = self.hit_test(layout, point, options);
+        hit.owner == Some(SurfaceHitOwner::Main) && hit.kind == SurfaceHitKind::Blocked
     }
 
     fn dock_control(

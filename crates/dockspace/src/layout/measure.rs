@@ -11,7 +11,7 @@ use crate::geometry::{
 };
 use crate::ids::{ItemId, NodeId, RootId, SurfaceId, TabKey};
 use crate::model::ZoomTarget;
-use crate::policy::{DockPolicy, LayoutConfig, PaneOverflowPolicy, TabBarVisibility};
+use crate::policy::{ClosePolicy, DockPolicy, LayoutConfig, PaneOverflowPolicy, TabBarVisibility};
 use crate::tree::{NodeKind, Root, Surface, WorkspaceTree};
 
 #[derive(Clone, Copy)]
@@ -321,6 +321,9 @@ pub(super) fn precompute_grid_shapes(
 pub(super) struct NodeMemo {
     pub(super) visible: bool,
     pub(super) has_central: bool,
+    pub(super) has_items: bool,
+    pub(super) has_pinned: bool,
+    pub(super) all_items_closable: bool,
     pub(super) bounds: ResolvedBounds,
 }
 
@@ -352,6 +355,9 @@ pub(super) fn premeasure_node(
         let entry = NodeMemo {
             visible: false,
             has_central: false,
+            has_items: false,
+            has_pinned: false,
+            all_items_closable: true,
             bounds: zero_bounds,
         };
         memo.insert(node_id, entry);
@@ -363,6 +369,9 @@ pub(super) fn premeasure_node(
         NodeKind::Pane { item } if tree.is_item_hidden(*item) => NodeMemo {
             visible: false,
             has_central: false,
+            has_items: true,
+            has_pinned: false,
+            all_items_closable: policy.effective_close(*item) != ClosePolicy::Disabled,
             bounds: zero_bounds,
         },
         NodeKind::Pane { item } => {
@@ -373,6 +382,9 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible: true,
                 has_central: false,
+                has_items: true,
+                has_pinned: false,
+                all_items_closable: policy.effective_close(*item) != ClosePolicy::Disabled,
                 bounds: ResolvedBounds::pane(
                     metrics.pane_sizing_for(chrome.pane(node_id, *item)),
                     config.minimum_pane_size,
@@ -388,11 +400,19 @@ pub(super) fn premeasure_node(
         } => {
             let mut visible_count = 0usize;
             let mut has_central = *central;
+            let mut has_items = false;
+            let mut has_pinned = false;
+            let mut all_items_closable = true;
             let mut first_visible = None;
             let mut selected_visible = None;
             for (idx, child) in children.iter().enumerate() {
+                has_pinned |= child.pinned;
                 let child_vis = match child.key {
-                    TabKey::Item(item) => !tree.is_item_hidden(item),
+                    TabKey::Item(item) => {
+                        has_items = true;
+                        all_items_closable &= policy.effective_close(item) != ClosePolicy::Disabled;
+                        !tree.is_item_hidden(item)
+                    }
                     TabKey::Layout(sub) => {
                         let m = premeasure_node(
                             tree,
@@ -407,6 +427,9 @@ pub(super) fn premeasure_node(
                             limits,
                         );
                         has_central |= m.has_central;
+                        has_items |= m.has_items;
+                        has_pinned |= m.has_pinned;
+                        all_items_closable &= m.all_items_closable;
                         m.visible
                     }
                 };
@@ -451,12 +474,18 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible,
                 has_central,
+                has_items,
+                has_pinned,
+                all_items_closable,
                 bounds: inner.with_insets(insets),
             }
         }
         NodeKind::Split { axis, children } => {
             let mut visible_children = 0usize;
             let mut has_central = false;
+            let mut has_items = false;
+            let mut has_pinned = false;
+            let mut all_items_closable = true;
             let mut sum_main_min = 0.0_f64;
             let mut sum_main_max: Option<f64> = Some(0.0);
             let mut max_cross_min = 0.0_f64;
@@ -477,6 +506,9 @@ pub(super) fn premeasure_node(
                     limits,
                 );
                 has_central |= m.has_central;
+                has_items |= m.has_items;
+                has_pinned |= m.has_pinned;
+                all_items_closable &= m.all_items_closable;
                 if !m.visible {
                     continue;
                 }
@@ -538,6 +570,9 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible: visible_children > 0,
                 has_central,
+                has_items,
+                has_pinned,
+                all_items_closable,
                 bounds,
             }
         }
@@ -553,6 +588,9 @@ pub(super) fn premeasure_node(
             );
             let mut any_visible = false;
             let mut has_central = false;
+            let mut has_items = false;
+            let mut has_pinned = false;
+            let mut all_items_closable = true;
 
             let capacity = resolved.rows.saturating_mul(resolved.columns);
             for (idx, &cid) in children.iter().enumerate() {
@@ -569,6 +607,9 @@ pub(super) fn premeasure_node(
                     limits,
                 );
                 has_central |= m.has_central;
+                has_items |= m.has_items;
+                has_pinned |= m.has_pinned;
+                all_items_closable &= m.all_items_closable;
                 if !m.visible {
                     continue;
                 }
@@ -602,6 +643,9 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible: any_visible,
                 has_central,
+                has_items,
+                has_pinned,
+                all_items_closable,
                 bounds: ResolvedBounds {
                     min_w,
                     max_w,
@@ -636,7 +680,7 @@ pub(crate) fn tabs_geometry(
         (bounds.width() - insets.horizontal()).max(0.0),
         (bounds.height() - insets.top.max(0.0) - insets.bottom.max(0.0)).max(0.0),
     )?;
-    if show_bar && insets.header_height > 0.0 {
+    if show_bar && insets.header_height > 0.0 && inner.width() > 0.0 && inner.height() > 0.0 {
         let height = insets.header_height.min(inner.height());
         let header = LogicalRect::new(inner.x(), inner.y(), inner.width(), height)?;
         Ok((Some(header), inner.inset_top(height)?))

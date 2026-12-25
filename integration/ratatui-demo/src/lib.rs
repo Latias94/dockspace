@@ -213,7 +213,7 @@ impl RatatuiDockApp {
             editor,
             DemoPane {
                 title: "editor.rs".into(),
-                body: "fn main() {\n    println!(\"dockspace v0.4.0 + ratatui\");\n}\n\nDrag tabs or splitters; press [b] to toggle bottom drawer.".into(),
+                body: "fn main() {\n    println!(\"dockspace v0.11 + ratatui\");\n}\n\nDrag tabs or splitters; press [b] to toggle bottom drawer.".into(),
                 accent: Color::Cyan,
             },
         );
@@ -221,7 +221,7 @@ impl RatatuiDockApp {
             manifest,
             DemoPane {
                 title: "Cargo.toml".into(),
-                body: "[dependencies]\ndockspace = \"0.4.0\"\ndockspace_chrome = \"0.4.0\"\nratatui = \"0.30\"".into(),
+                body: "[dependencies]\ndockspace = \"0.11\"\ndockspace_chrome = \"0.11\"\nratatui = \"0.30\"".into(),
                 accent: Color::Yellow,
             },
         );
@@ -482,9 +482,9 @@ impl RatatuiDockApp {
     /// Solves the current frame's layout and tab strips for `dock_area`.
     pub fn solve(&mut self, dock_area: Rect) -> Result<SurfaceLayout, DockError> {
         self.sync_session();
-        self.last_dock_area = dock_area;
         let bounds = rect_to_logical(dock_area);
         let surface = self.dockspace.primary_surface();
+        self.last_strips.take();
         if let Some(prev) = self.last_layout.take() {
             self.solve_buffers.recycle_layout(prev);
         }
@@ -495,12 +495,12 @@ impl RatatuiDockApp {
             &TerminalMetrics,
             &mut self.solve_buffers,
         )?;
+        self.last_dock_area = dock_area;
         let solved = self
             .solve_buffers
             .take_layout()
             .expect("solve_frame_into populates output on Ok");
         let strip_cfg = terminal_tab_strip_config();
-        self.last_strips.take();
         self.chrome
             .prune_nodes(|node| self.dockspace.has_tabs(node));
         let presented: HashSet<_> = solved

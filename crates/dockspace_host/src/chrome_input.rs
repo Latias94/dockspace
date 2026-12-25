@@ -163,10 +163,15 @@ pub struct ChromeInputStateMachine {
 impl ChromeInputStateMachine {
     /// Create an idle input stream.
     pub fn new(config: ChromeInputConfig) -> Self {
+        let scroll_step = if config.scroll_step.is_finite() && config.scroll_step > 0.0 {
+            config.scroll_step
+        } else {
+            ChromeInputConfig::default().scroll_step
+        };
         Self {
             press: PressTracker::new(config.press),
             arms: Vec::new(),
-            scroll_step: config.scroll_step,
+            scroll_step,
         }
     }
 

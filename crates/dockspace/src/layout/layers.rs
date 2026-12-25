@@ -105,7 +105,10 @@ impl SurfaceLayout {
     /// so hosts should render a surface-level fallback Restore/Unzoom control.
     #[must_use]
     pub fn needs_surface_unzoom_fallback(&self) -> bool {
-        self.zoomed.is_some() && self.all_tabs().all(|tabs| tabs.header_bounds.is_none())
+        self.zoomed.is_some()
+            && self
+                .all_tabs()
+                .all(|tabs| !self.has_visible_tab_header(tabs.node))
     }
 
     /// Canonical top-trailing (RTL-aware) corner rectangle inside [`Self::main_bounds`] for a
@@ -136,14 +139,16 @@ impl SurfaceLayout {
             return None;
         }
         let x = match self.direction {
-            LayoutDirection::Rtl => {
-                (self.main_bounds.x() + margin).min(self.main_bounds.max().x() - w)
-            }
+            LayoutDirection::Rtl => (self.main_bounds.x() + margin)
+                .min(self.main_bounds.max().x() - w)
+                .max(self.main_bounds.x()),
             LayoutDirection::Ltr => {
                 (self.main_bounds.max().x() - margin - w).max(self.main_bounds.x())
             }
         };
-        let y = (self.main_bounds.y() + margin).min(self.main_bounds.max().y() - h);
+        let y = (self.main_bounds.y() + margin)
+            .min(self.main_bounds.max().y() - h)
+            .max(self.main_bounds.y());
         LogicalRect::new(x, y, w, h).ok()
     }
 
@@ -159,10 +164,14 @@ impl SurfaceLayout {
     }
 
     /// Records the logical bounds reserved by the surface's built-in headerless Unzoom fallback
-    /// control for this solved frame. Non-positive rectangles are normalized to `None`.
+    /// control for this solved frame. Non-positive rectangles or bounds recorded when
+    /// [`Self::needs_surface_unzoom_fallback`] is `false` are normalized to `None`.
     pub fn set_surface_unzoom_fallback_bounds(&mut self, bounds: Option<LogicalRect>) {
-        self.surface_unzoom_fallback_bounds =
-            bounds.filter(|rect| rect.width() > 0.0 && rect.height() > 0.0);
+        self.surface_unzoom_fallback_bounds = if self.needs_surface_unzoom_fallback() {
+            bounds.filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+        } else {
+            None
+        };
     }
 
     pub(crate) fn rect_fully_covered_by(

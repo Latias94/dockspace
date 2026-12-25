@@ -598,15 +598,22 @@ impl Element for DockspaceElement {
                 let surface_id = self.surface;
                 let on_restore: crate::skin::SurfaceUnzoomAction = Rc::new(move |window, cx| {
                     let action = ws_for_restore.read_with(cx, |ws, _| {
-                        ws.matches_window(instance, window)
-                            .then(|| ws.surface_unzoom_handler())
+                        (ws.matches_window(instance, window)
+                            && ws.surface_unzoom_fallback_policy()
+                                == crate::SurfaceUnzoomFallbackPolicy::Builtin
+                            && ws.dockspace().can_unzoom(surface_id))
+                        .then(|| ws.surface_unzoom_handler())
                     });
                     if let Some(handler) = action {
                         if let Some(callback) = handler {
                             callback(surface_id, window, cx);
                         } else {
                             ws_for_restore.update(cx, |ws, cx| {
-                                if ws.matches_window(instance, window) {
+                                if ws.matches_window(instance, window)
+                                    && ws.surface_unzoom_fallback_policy()
+                                        == crate::SurfaceUnzoomFallbackPolicy::Builtin
+                                    && ws.dockspace().can_unzoom(surface_id)
+                                {
                                     let _ = ws.unzoom(surface_id, cx);
                                 }
                             });

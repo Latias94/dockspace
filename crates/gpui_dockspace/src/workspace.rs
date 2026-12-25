@@ -455,7 +455,9 @@ impl DockWorkspace {
             self.core.config_mut().floating_title_height =
                 f64::from(self.style.metrics.floating_title_height);
             for slot in self.windows.slots.values_mut() {
-                slot.layout = None;
+                if let Some(prev) = slot.layout.take().and_then(Rc::into_inner) {
+                    slot.buffers.recycle_layout(prev);
+                }
                 slot.frame = None;
             }
             self.flush_effects(cx);
@@ -622,9 +624,41 @@ impl DockWorkspace {
         self.desktop_sampler.is_some() || crate::multiview_bridge::native_tear_off(window)
     }
 
-    /// Returns the newest successfully solved frame for a live surface.
+    /// Returns the newest successfully solved frame for an open, non-closing surface in the
+    /// current workspace session.
     pub fn last_layout(&self, surface: SurfaceId) -> Option<&SurfaceLayout> {
-        self.windows.slots.get(&surface)?.layout.as_deref()
+        if !self.session.is_current(&self.core) {
+            return None;
+        }
+        let slot = self.windows.slots.get(&surface)?;
+        if slot.closing() {
+            return None;
+        }
+        slot.layout.as_deref()
+    }
+
+    /// Returns the latest window-local origin of the mounted surface element, if open.
+    #[must_use]
+    pub fn surface_origin(&self, surface: SurfaceId) -> Option<gpui::Point<Pixels>> {
+        if !self.session.is_current(&self.core) {
+            return None;
+        }
+        let slot = self.windows.slots.get(&surface)?;
+        if slot.closing() {
+            return None;
+        }
+        Some(slot.frame.as_ref()?.bounds.origin)
+    }
+
+    /// Returns the window-space bounds occupied by the built-in headerless Unzoom fallback pill
+    /// for `surface`, if mounted in the current solved frame.
+    #[must_use]
+    pub fn surface_unzoom_fallback_bounds(&self, surface: SurfaceId) -> Option<Bounds<Pixels>> {
+        let origin = self.surface_origin(surface)?;
+        let rect = self
+            .last_layout(surface)?
+            .surface_unzoom_fallback_bounds()?;
+        Some(crate::element::bounds_at(rect, origin))
     }
 
     /// Returns the pane or tab container that owns docking commands on this surface.
@@ -1194,11 +1228,18 @@ impl DockWorkspace {
             f64::from(bounds.size.height),
         )
         .ok()?;
-        let mut layout = self.solve_layout(stamp, rect, cx)?;
+        let Some(mut layout) = self.solve_layout(stamp, rect, cx) else {
+            if let Some(slot) = self.windows.get_mut(stamp) {
+                slot.frame = None;
+            }
+            return None;
+        };
         let fallback_bounds = match self.surface_unzoom_fallback_policy {
             SurfaceUnzoomFallbackPolicy::Builtin => {
                 let has_dock_back = self.is_pop_out(stamp.surface)
-                    && layout.all_tabs().all(|tabs| tabs.header_bounds.is_none());
+                    && layout
+                        .all_tabs()
+                        .all(|tabs| !layout.has_visible_tab_header(tabs.node));
                 crate::element::surface_unzoom_fallback_bounds(
                     &layout,
                     self.style.metrics.tab_bar_height,

@@ -86,19 +86,29 @@ impl MonitorCache {
     /// Returns live or cached work areas, or an empty vector if none are trusted.
     #[must_use]
     pub fn get_or_refresh(&self) -> Vec<MonitorWorkArea> {
+        if !crate::capabilities().monitor_work_areas {
+            return Vec::new();
+        }
+        self.get_or_refresh_now(|| MonitorProbeResult::Available(crate::monitor_work_areas()))
+            .into_monitors()
+    }
+
+    /// Probes outside the lock on expiry using the platform clock, or returns
+    /// [`MonitorProbeResult::Unavailable`] on `wasm32` where `std::time::Instant::now` is
+    /// unavailable.
+    #[must_use]
+    pub fn get_or_refresh_now(
+        &self,
+        probe: impl FnOnce() -> MonitorProbeResult,
+    ) -> MonitorProbeResult {
         #[cfg(target_arch = "wasm32")]
         {
-            Vec::new()
+            let _ = probe;
+            MonitorProbeResult::Unavailable
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !crate::capabilities().monitor_work_areas {
-                return Vec::new();
-            }
-            self.get_or_refresh_with(Instant::now(), || {
-                MonitorProbeResult::Available(crate::monitor_work_areas())
-            })
-            .into_monitors()
+            self.get_or_refresh_with(Instant::now(), probe)
         }
     }
 

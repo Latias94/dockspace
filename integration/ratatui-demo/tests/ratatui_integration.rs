@@ -105,13 +105,13 @@ fn renders_switches_tabs_and_opens_edge_dock_by_click() {
     assert!(screen.contains("editor.rs"));
     assert!(screen.contains("Cargo.toml"));
     assert!(screen.contains("Terminal"));
-    assert!(screen.contains("dockspace v0.4.0 + ratatui"));
+    assert!(screen.contains("dockspace v0.11 + ratatui"));
     assert!(!screen.contains("EdgeDock drawer opened"));
 
     let manifest = tab_point(&app, ItemId::const_new::<2>());
     click(&mut app, manifest);
     let after_tab = render(&mut terminal, &mut app);
-    assert!(after_tab.contains("dockspace_chrome = \"0.4.0\""));
+    assert!(after_tab.contains("dockspace_chrome = \"0.11\""));
 
     let (dock_area, _) = split_status_bar(terminal.get_frame().area());
     let collapsed = app.solve(dock_area).expect("solve").edge_docks[0]

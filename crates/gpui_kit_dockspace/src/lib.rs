@@ -33,6 +33,11 @@
 
 extern crate gpui_kit as gpui;
 
+const _: () = assert!(
+    cfg!(feature = "gpui-fast") == gpui::GPUI_FAST,
+    "gpui_kit_dockspace backend feature (`gpui-fast`) must match `gpui_kit::GPUI_FAST`"
+);
+
 pub mod element;
 mod multiview_bridge;
 pub mod panel;

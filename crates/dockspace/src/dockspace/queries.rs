@@ -193,6 +193,16 @@ impl Dockspace {
         self.tree.active_tab_key(children, *selected)
     }
 
+    /// Returns whether `key` is a visible direct member of `tabs` accepted by [`Self::select_tab`].
+    #[must_use]
+    pub fn can_select_tab(&self, tabs: NodeId, key: TabKey) -> bool {
+        let Some(NodeKind::Tabs { children, .. }) = self.tree.nodes.get(&tabs).map(|n| &n.kind)
+        else {
+            return false;
+        };
+        children.iter().any(|entry| entry.key == key) && self.tree.is_tab_key_visible(key)
+    }
+
     /// First active item in surface traversal order.
     pub fn first_active_item(&self, surface: SurfaceId) -> Option<ItemId> {
         self.visit_active_items(surface, ControlFlow::Break)
@@ -400,17 +410,19 @@ impl Dockspace {
 
     /// First focusable group, preferring central and main groups, then bare panes.
     pub fn first_focusable(&self, layout: &SurfaceLayout) -> Option<NodeId> {
-        let main = || {
-            layout
-                .main
-                .iter()
-                .flat_map(|t| &t.tabs)
-                .filter(|t| layout.is_tabs_focusable(t.node))
-        };
-        main()
-            .find(|t| t.is_central)
-            .or_else(|| main().next())
-            .or_else(|| layout.all_tabs().find(|t| layout.is_tabs_focusable(t.node)))
+        layout
+            .main
+            .iter()
+            .flat_map(|t| &t.tabs)
+            .find(|t| t.is_central && layout.tabs_focusable(t))
+            .or_else(|| {
+                layout
+                    .main
+                    .iter()
+                    .flat_map(|t| &t.tabs)
+                    .find(|t| layout.tabs_focusable(t))
+            })
+            .or_else(|| layout.all_tabs().find(|t| layout.tabs_focusable(t)))
             .map(|t| t.node)
             .or_else(|| {
                 layout
@@ -428,9 +440,8 @@ impl Dockspace {
         }
         tree.tabs
             .iter()
-            .filter(|t| layout.is_tabs_focusable(t.node))
-            .find(|t| t.is_central)
-            .or_else(|| tree.tabs.iter().find(|t| layout.is_tabs_focusable(t.node)))
+            .find(|t| t.is_central && layout.tabs_focusable(t))
+            .or_else(|| tree.tabs.iter().find(|t| layout.tabs_focusable(t)))
             .map(|t| t.node)
             .or_else(|| {
                 tree.panes
@@ -680,33 +691,9 @@ impl Dockspace {
                     tabs.content_clip,
                 ))
         };
-        if let Some(ZoomTarget::Item(item)) = layout.zoomed {
-            return tree
-                .panes
-                .iter()
-                .find(|pane| {
-                    pane.item == item
-                        && match pane.tabs_node {
-                            Some(node) => tree
-                                .tabs
-                                .iter()
-                                .find(|t| t.node == node)
-                                .is_some_and(&tabs_focusable),
-                            None => Self::rect_visible_live(
-                                layout,
-                                live_contained,
-                                owner,
-                                owner_clip,
-                                pane.clip_bounds,
-                            ),
-                        }
-                })
-                .map(|pane| pane.node);
-        }
         tree.tabs
             .iter()
-            .filter(|tabs| tabs_focusable(tabs))
-            .find(|tabs| tabs.is_central)
+            .find(|tabs| tabs.is_central && tabs_focusable(tabs))
             .or_else(|| tree.tabs.iter().find(|tabs| tabs_focusable(tabs)))
             .map(|tabs| tabs.node)
             .or_else(|| {

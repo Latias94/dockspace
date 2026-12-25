@@ -680,8 +680,10 @@ impl MeasuredTabStrip {
                 LayoutDirection::Ltr => viewport.x() + cursor,
                 LayoutDirection::Rtl => viewport.max().x() - cursor - w,
             };
-            let full_bounds =
-                LogicalRect::new(x, viewport.y(), w, viewport.height()).unwrap_or(viewport);
+            let Ok(full_bounds) = LogicalRect::new(x, viewport.y(), w, viewport.height()) else {
+                hidden_tabs.push(member.key);
+                continue;
+            };
 
             let Some(visible_bounds) = full_bounds.intersect(viewport) else {
                 hidden_tabs.push(member.key);

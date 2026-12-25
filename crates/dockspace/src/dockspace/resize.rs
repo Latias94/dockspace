@@ -707,32 +707,59 @@ impl Dockspace {
     }
 
     pub(super) fn cancel_inactive_tree_resize(&mut self, surface: SurfaceId) -> bool {
-        let target_node = match &self.active_resize {
+        let splitter_node = |id: SplitterId| match id {
+            SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
+        };
+        let node_is_active = |node: crate::NodeId| -> bool {
+            let Some(surf) = self.tree.surfaces.get(&surface) else {
+                return false;
+            };
+            match surf.zoomed {
+                Some(crate::ZoomTarget::Item(_)) => false,
+                Some(crate::ZoomTarget::Node(zoom_node)) => {
+                    self.tree.is_node_active_in_root(zoom_node, node)
+                }
+                Some(crate::ZoomTarget::Root(zoom_root)) => self
+                    .tree
+                    .roots
+                    .get(&zoom_root)
+                    .is_some_and(|root| self.tree.is_node_active_in_root(root.node, node)),
+                None => self
+                    .tree
+                    .find_surface_and_root_of_node(node)
+                    .and_then(|(s, root)| (s == surface).then_some(root))
+                    .is_some_and(|root_id| {
+                        let drawer_open = surf
+                            .edge_docks
+                            .values()
+                            .find(|dock| dock.root == root_id)
+                            .is_none_or(|dock| dock.open);
+                        drawer_open
+                            && self.tree.roots.get(&root_id).is_some_and(|root| {
+                                self.tree.is_node_active_in_root(root.node, node)
+                            })
+                    }),
+            }
+        };
+        let is_active = match &self.active_resize {
             Some(ActiveResize::Splitter {
                 surface: owner,
                 splitter,
                 ..
-            }) if *owner == surface => match *splitter {
-                SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => Some(node),
-            },
+            }) if *owner == surface => node_is_active(splitter_node(*splitter)),
             Some(ActiveResize::Junction {
                 surface: owner,
                 junction,
                 ..
-            }) if *owner == surface => junction.arms.first().map(|arm| match *arm {
-                SplitterId::Split { node, .. } | SplitterId::GridTrack { node, .. } => node,
-            }),
-            _ => None,
+            }) if *owner == surface => {
+                !junction.arms.is_empty()
+                    && junction
+                        .arms
+                        .iter()
+                        .all(|arm| node_is_active(splitter_node(*arm)))
+            }
+            _ => return false,
         };
-        let Some(node) = target_node else {
-            return false;
-        };
-        let is_active = self
-            .tree
-            .find_surface_and_root_of_node(node)
-            .and_then(|(s, root)| (s == surface).then_some(root))
-            .and_then(|root| self.tree.roots.get(&root))
-            .is_some_and(|root| self.tree.is_node_active_in_root(root.node, node));
         if !is_active {
             return self.cancel_resize();
         }

@@ -109,11 +109,24 @@ impl LayoutMetrics for WorkspaceMetrics<'_> {
     }
 
     fn chrome_insets(&self, query: ContainerChromeQuery, config: &LayoutConfig) -> ChromeInsets {
-        self.skin.chrome_insets_for(query, config, self.cx)
+        let raw = self.skin.chrome_insets_for(query, config, self.cx);
+        let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        ChromeInsets {
+            header_height: finite(raw.header_height),
+            top: finite(raw.top),
+            bottom: finite(raw.bottom),
+            left: finite(raw.left),
+            right: finite(raw.right),
+        }
     }
 
-    fn floating_title_height(&self, query: FloatingChromeQuery<'_>, _config: &LayoutConfig) -> f64 {
-        f64::from(self.skin.floating_title_bar_height_for(query, self.cx))
+    fn floating_title_height(&self, query: FloatingChromeQuery<'_>, config: &LayoutConfig) -> f64 {
+        let h = f64::from(self.skin.floating_title_bar_height_for(query, self.cx));
+        if h.is_finite() {
+            h.max(0.0)
+        } else {
+            config.floating_title_height.max(0.0)
+        }
     }
 }
 
@@ -719,7 +732,13 @@ impl DockWorkspace {
         )
         .unwrap_or_else(|_| LogicalRect::new(0.0, 0.0, 1.0, 1.0).expect("valid"));
 
-        let mut solved = self.solve_surface_frame(surface, logical_bounds, cx)?;
+        let mut solved = match self.solve_surface_frame(surface, logical_bounds, cx) {
+            Ok(solved) => solved,
+            Err(err) => {
+                self.measured_tab_bars.remove(&surface);
+                return Err(err);
+            }
+        };
         // Core already projects titlebars into padded_bounds. Committing that temporary
         // projection here would overwrite the float's work rect during a window shrink.
         solved

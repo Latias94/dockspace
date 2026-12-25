@@ -28,7 +28,7 @@ impl Painter<'_> {
                 }
                 clip
             } else if cards {
-                self.card(tabs.bounds, clip, false)
+                self.card(tabs.bounds, clip)
             } else {
                 clip
             };
@@ -49,7 +49,7 @@ impl Painter<'_> {
                 {
                     card_clip(tabs.bounds, pane_clip)
                 } else {
-                    self.card(pane.layout_bounds, pane_clip, false)
+                    self.card(pane.layout_bounds, pane_clip)
                 }
             } else {
                 pane_clip
@@ -193,7 +193,15 @@ impl Painter<'_> {
         let owner = dock.owner();
         self.drop_plane(dock.bounds, owner, HitboxBehavior::BlockMouse);
         let clip = if dock.is_island() {
-            self.card(dock.bounds, layout.padded_bounds, true)
+            // Paint the island shadow against the full surface plane so `shadow_lg` is not hard-clipped
+            // by `padded_bounds`, while keeping the drawer's child tree clipped inside the island card.
+            self.draw(
+                self.skin
+                    .render_container_frame(ContainerFrameKind::Island, &self.style),
+                dock.bounds,
+                layout.bounds,
+            );
+            card_clip(dock.bounds, layout.padded_bounds)
         } else {
             dock.bounds
         };
@@ -321,7 +329,7 @@ impl Painter<'_> {
             },
         );
         self.hitbox(rect, HitboxBehavior::BlockMouse);
-        let button = self.button(
+        let button = self.pill_button(
             format!("drawer-mode-{:?}", dock.side).into(),
             Some(label),
             div()
@@ -353,14 +361,10 @@ impl Painter<'_> {
         );
     }
 
-    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect, elevated: bool) -> LogicalRect {
-        let kind = if elevated {
-            ContainerFrameKind::Island
-        } else {
-            ContainerFrameKind::Card
-        };
+    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect) -> LogicalRect {
         self.draw(
-            self.skin.render_container_frame(kind, &self.style),
+            self.skin
+                .render_container_frame(ContainerFrameKind::Card, &self.style),
             bounds,
             clip,
         );

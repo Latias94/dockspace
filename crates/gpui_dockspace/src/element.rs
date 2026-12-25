@@ -315,14 +315,39 @@ impl Action {
                 }
             },
             Self::SurfaceUnzoomFallback(surface) => {
-                if let Some(handler) = ws.surface_unzoom_handler.clone() {
+                if ws.surface_unzoom_fallback_policy()
+                    != crate::SurfaceUnzoomFallbackPolicy::Builtin
+                    || !ws.core.can_unzoom(surface)
+                {
+                    return;
+                }
+                if ws.surface_unzoom_handler.is_some() {
                     let weak = cx.weak_entity();
                     window.defer(cx, move |window, cx| {
-                        if weak
-                            .upgrade()
-                            .is_some_and(|workspace| session.matches(workspace.read(cx), window))
-                        {
-                            handler(surface, window, cx);
+                        let Some(workspace) = weak.upgrade() else {
+                            return;
+                        };
+                        let live = workspace.read_with(cx, |ws, _| {
+                            (session.matches(ws, window)
+                                && ws.surface_unzoom_fallback_policy()
+                                    == crate::SurfaceUnzoomFallbackPolicy::Builtin
+                                && ws.core.can_unzoom(surface))
+                            .then(|| ws.surface_unzoom_handler.clone())
+                        });
+                        if let Some(handler) = live {
+                            if let Some(callback) = handler {
+                                callback(surface, window, cx);
+                            } else {
+                                workspace.update(cx, |ws, cx| {
+                                    if session.matches(ws, window)
+                                        && ws.surface_unzoom_fallback_policy()
+                                            == crate::SurfaceUnzoomFallbackPolicy::Builtin
+                                        && ws.core.can_unzoom(surface)
+                                    {
+                                        let _ = ws.edit(cx, |core| core.unzoom(surface));
+                                    }
+                                });
+                            }
                         }
                     });
                 } else {
@@ -509,7 +534,7 @@ impl Painter<'_> {
             self.layer_overlays(layout, SurfaceHitOwner::Main);
         }
         let mut buttons = Vec::new();
-        {
+        let has_dock_back = {
             let ws = self.workspace.read(self.cx);
             if !self.frame.has_tab_header && ws.is_pop_out(self.session.stamp.surface) {
                 buttons.push((
@@ -521,9 +546,13 @@ impl Painter<'_> {
                         Action::Dock(DockAction::DockPopOutBack(self.session.stamp.surface)),
                     ),
                 ));
+                true
+            } else {
+                false
             }
-        }
-        if layout.surface_unzoom_fallback_bounds().is_some() {
+        };
+        let has_unzoom = layout.surface_unzoom_fallback_bounds().is_some();
+        if has_unzoom {
             buttons.push((
                 HeaderActionId::Zoom,
                 (
@@ -534,63 +563,32 @@ impl Painter<'_> {
                 ),
             ));
         }
-        if !buttons.is_empty() {
-            let height = f64::from(self.style.metrics.tab_bar_height)
-                .max(24.0)
-                .min(layout.main_bounds.height());
-            if layout.main_bounds.width() > 0.0
-                && height > 0.0
-                && let Ok(rect) = LogicalRect::new(
-                    layout.main_bounds.x(),
-                    layout.main_bounds.y(),
-                    layout.main_bounds.width(),
-                    height,
-                )
-            {
-                let solved = solve_title(rect, self.direction, &buttons, false, 0.0);
-                let mut pill_bounds: Option<(f64, f64, f64, f64)> = None;
-                for slot in &solved.trailing_actions {
-                    if let Some(visible) = slot.bounds.intersect(layout.main_bounds) {
-                        pill_bounds = Some(match pill_bounds {
-                            Some((min_x, min_y, max_x, max_y)) => (
-                                min_x.min(visible.x()),
-                                min_y.min(visible.y()),
-                                max_x.max(visible.max().x()),
-                                max_y.max(visible.max().y()),
-                            ),
-                            None => (
-                                visible.x(),
-                                visible.y(),
-                                visible.max().x(),
-                                visible.max().y(),
-                            ),
-                        });
-                    }
-                }
-                if let Some((min_x, min_y, max_x, max_y)) = pill_bounds
-                    && let Ok(pill) = LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
-                {
-                    self.hitbox(pill, HitboxBehavior::BlockMouse);
-                    self.draw(
-                        div()
-                            .size_full()
-                            .rounded_full()
-                            .bg(self.style.theme.drawers.mode_pill_bg)
-                            .border_1()
-                            .border_color(self.style.theme.drawers.mode_pill_border)
-                            .into_any_element(),
-                        pill,
-                        layout.main_bounds,
-                    );
-                }
-                self.header_controls(
-                    &solved,
-                    layout.main_bounds,
-                    SurfaceHitOwner::Main,
-                    buttons,
-                    "surface",
-                );
-            }
+        if let Some((solved, pill)) = solve_surface_fallback_pill(
+            layout,
+            self.style.metrics.tab_bar_height,
+            has_dock_back,
+            has_unzoom,
+        ) {
+            self.hitbox(pill, HitboxBehavior::BlockMouse);
+            self.draw(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .bg(self.style.theme.drawers.mode_pill_bg)
+                    .border_1()
+                    .border_color(self.style.theme.drawers.mode_pill_border)
+                    .into_any_element(),
+                pill,
+                layout.main_bounds,
+            );
+            self.header_controls_rounded(
+                &solved,
+                layout.main_bounds,
+                SurfaceHitOwner::Main,
+                buttons,
+                "surface",
+                true,
+            );
         }
         if let Some(menu) =
             self.workspace.read(self.cx).menu.clone().filter(|menu| {
@@ -603,12 +601,13 @@ impl Painter<'_> {
     }
 }
 
-pub(crate) fn surface_unzoom_fallback_bounds(
+pub(crate) fn solve_surface_fallback_pill(
     layout: &SurfaceLayout,
     tab_bar_height: f32,
     has_dock_back: bool,
-) -> Option<LogicalRect> {
-    if !layout.needs_surface_unzoom_fallback() {
+    has_unzoom: bool,
+) -> Option<(SolvedHeader, LogicalRect)> {
+    if !has_dock_back && !has_unzoom {
         return None;
     }
     let height = f64::from(tab_bar_height)
@@ -624,8 +623,8 @@ pub(crate) fn surface_unzoom_fallback_bounds(
         height,
     )
     .ok()?;
-    let count = if has_dock_back { 2 } else { 1 };
-    let width = (rect.width() / count as f64).clamp(MIN_TITLE_BUTTON_WIDTH, CONTROL_WIDTH);
+    let count = usize::from(has_dock_back) + usize::from(has_unzoom);
+    let width = (rect.width() / count as f64).clamp(1.0, CONTROL_WIDTH);
     let mut slots = Vec::with_capacity(count);
     if has_dock_back {
         slots.push(dockspace_chrome::HeaderActionSlot::new(
@@ -634,14 +633,49 @@ pub(crate) fn surface_unzoom_fallback_bounds(
             1,
         ));
     }
-    slots.push(dockspace_chrome::HeaderActionSlot::new(
-        HeaderActionId::Zoom,
-        width,
-        1,
-    ));
+    if has_unzoom {
+        // Restore/Unzoom strictly outranks DockBack when horizontal space only fits one button.
+        slots.push(dockspace_chrome::HeaderActionSlot::new(
+            HeaderActionId::Zoom,
+            width,
+            2,
+        ));
+    }
     let solved =
         dockspace_chrome::SolvedHeader::solve(rect, layout.direction, 0.0, 0.0, &[], &slots);
-    solved.visible_action_bounds(HeaderActionId::Zoom, layout.main_bounds)
+    let mut pill_bounds: Option<(f64, f64, f64, f64)> = None;
+    for slot in &solved.trailing_actions {
+        if let Some(visible) = slot.bounds.intersect(layout.main_bounds) {
+            pill_bounds = Some(match pill_bounds {
+                Some((min_x, min_y, max_x, max_y)) => (
+                    min_x.min(visible.x()),
+                    min_y.min(visible.y()),
+                    max_x.max(visible.max().x()),
+                    max_y.max(visible.max().y()),
+                ),
+                None => (
+                    visible.x(),
+                    visible.y(),
+                    visible.max().x(),
+                    visible.max().y(),
+                ),
+            });
+        }
+    }
+    let (min_x, min_y, max_x, max_y) = pill_bounds?;
+    let pill = LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y).ok()?;
+    Some((solved, pill))
+}
+
+pub(crate) fn surface_unzoom_fallback_bounds(
+    layout: &SurfaceLayout,
+    tab_bar_height: f32,
+    has_dock_back: bool,
+) -> Option<LogicalRect> {
+    if !layout.needs_surface_unzoom_fallback() {
+        return None;
+    }
+    solve_surface_fallback_pill(layout, tab_bar_height, has_dock_back, true).map(|(_, pill)| pill)
 }
 
 fn dirty_dot(style: &DockStyle) -> AnyElement {

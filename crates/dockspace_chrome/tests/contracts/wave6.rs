@@ -1047,3 +1047,123 @@ fn a11y_round2_floating_action_clip_stale_popup_and_non_collapsible_edge_handle(
         "zero-strip closed drawer must not project edge_dock_actions"
     );
 }
+
+#[test]
+fn deep_audit_fallback_hit_a11y_clip_and_popup_update_guards() {
+    let item = |i| ItemId::try_new(i).unwrap();
+    let fl_id = FloatingId::const_new::<70>();
+    let fl_root = RootId::const_new::<71>();
+
+    // 1. P1-4 & P1-5: surface_unzoom_fallback_bounds blocks main-layer pane clicks and exposes
+    //    hit_surface_unzoom_fallback + A11yTree::surface_unzoom_fallback.
+    let mut ds = Dockspace::from_layout(
+        DockLayout::single(DockNode::pane(item(1))),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    ds.zoom(MAIN_SURFACE, dockspace::ZoomTarget::Item(item(1)))
+        .unwrap();
+    let mut zoomed = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let fallback_rect = zoomed
+        .surface_unzoom_fallback_rect(24.0, 24.0, 6.0)
+        .expect("fallback rect");
+    zoomed.set_surface_unzoom_fallback_bounds(Some(fallback_rect));
+
+    let chrome = ChromeSurfaceState::default();
+    let hit = chrome.hit_test(
+        &zoomed,
+        fallback_rect.center(),
+        dockspace_chrome::SurfaceHitOptions::default(),
+    );
+    assert_eq!(hit.kind, dockspace_chrome::SurfaceHitKind::Blocked);
+    assert_eq!(hit.owner, Some(dockspace::SurfaceHitOwner::Main));
+    assert!(chrome.hit_surface_unzoom_fallback(
+        &zoomed,
+        fallback_rect.center(),
+        dockspace_chrome::SurfaceHitOptions::default(),
+    ));
+    assert!(!chrome.hit_surface_unzoom_fallback(
+        &zoomed,
+        fallback_rect.center(),
+        dockspace_chrome::SurfaceHitOptions {
+            modal_blocked: true,
+            ..dockspace_chrome::SurfaceHitOptions::default()
+        },
+    ));
+    let a11y_fallback = A11yTree::surface_unzoom_fallback(&zoomed).expect("a11y fallback");
+    assert_eq!(a11y_fallback.bounds, fallback_rect);
+    assert!(!a11y_fallback.occluded);
+    assert!(a11y_fallback.focusable);
+
+    // 2. P1-6: Offscreen floating splitter is clipped to region_clip and marked occluded.
+    let fl_split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(item(2)), DockNode::pane(item(3))],
+    )
+    .unwrap();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1)])),
+    )
+    .with_floating(FloatingSpec::new(
+        fl_id,
+        DockRoot::new(fl_root, fl_split),
+        // Floating frame pushed so its right half + center splitter sit past x = 800.
+        rect(680.0, 100.0, 400.0, 240.0),
+    ));
+    let ds2 =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let solved2 = ds2
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let fl_splitter = solved2
+        .floating(fl_id)
+        .unwrap()
+        .tree
+        .splitters
+        .first()
+        .expect("floating splitter");
+    assert!(fl_splitter.hit_bounds.x() >= 800.0);
+    let mut tree = A11yTree::new();
+    tree.project_into(&ds2, &solved2, None);
+    let splitter_idx = tree.find(A11yIdentity::Splitter(fl_splitter.id)).unwrap();
+    assert!(tree.nodes[splitter_idx].state.occluded);
+    assert!(!tree.nodes[splitter_idx].state.focusable);
+
+    // 3. P2: update_popup closes popup on empty rows.
+    let main_tabs = solved2.all_tabs().next().unwrap();
+    let popup_menu = PopupMenuRequest::new(
+        rect(10.0, 10.0, 24.0, 24.0),
+        rect(0.0, 0.0, 800.0, 600.0),
+        &main_tabs.members,
+    )
+    .solve();
+    let mut chrome2 = ChromeSurfaceState::default();
+    chrome2.open_popup(OverflowPopup {
+        node: main_tabs.node,
+        frame: popup_menu.bounds,
+        menu: popup_menu,
+    });
+    assert!(chrome2.popup().is_some());
+    let empty_menu = PopupMenuRequest::new(
+        rect(10.0, 10.0, 24.0, 24.0),
+        rect(0.0, 0.0, 800.0, 600.0),
+        &[],
+    )
+    .solve();
+    chrome2.update_popup(empty_menu.bounds, empty_menu);
+    assert!(chrome2.popup().is_none());
+    assert!(!chrome2.navigation().is_open());
+}

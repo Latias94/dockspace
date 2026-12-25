@@ -289,6 +289,8 @@ impl EguiDockWorkspace {
                         #[cfg(feature = "native-multiview")]
                         handles,
                     );
+                } else {
+                    self.clear_elevated_layers(sid, pop_ui.ctx());
                 }
                 drag_delta
             }) && let Some(delta) = response.inner.filter(|delta| *delta != Vec2::ZERO)
@@ -335,6 +337,8 @@ impl EguiDockWorkspace {
                         #[cfg(feature = "native-multiview")]
                         handles,
                     );
+                } else {
+                    self.clear_elevated_layers(sid, pop_ui.ctx());
                 }
             });
         }
@@ -801,6 +805,7 @@ impl EguiDockWorkspace {
                     }
                     self.last_layouts.remove(&surface);
                     self.solve_buffers.remove(&surface);
+                    self.elevated_layers.remove(&surface);
                     self.last_tab_selections.remove(&surface);
                     self.surface_metrics.remove(&surface);
                     if let Some(viewport) = self

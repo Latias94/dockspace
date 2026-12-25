@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{ChromeInsets, LogicalSize};
-use crate::ids::{ItemId, NodeId, TabKey};
-use crate::tree::{NodeKind, WorkspaceTree};
+use crate::ids::{ItemId, NodeId};
+use crate::tree::WorkspaceTree;
 
 /// Application-defined classification key for grouping per-class policy rules.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -500,30 +500,21 @@ impl DockPolicy {
     }
 
     pub(crate) fn can_zoom_node(&self, tree: &WorkspaceTree, node: NodeId) -> bool {
-        let Some(node) = tree.nodes.get(&node) else {
+        if !self.allow_zoom {
             return false;
-        };
-        let subtree = match &node.kind {
-            NodeKind::Pane { item } => return self.can_zoom_item(*item),
-            NodeKind::Tabs {
-                children, selected, ..
-            } => match tree.active_tab_key(children, *selected) {
-                Some(TabKey::Item(item)) => return self.can_zoom_item(item),
-                Some(TabKey::Layout(sub)) => sub,
-                None => return false,
-            },
-            NodeKind::Split { .. } | NodeKind::Grid { .. } => node.id,
-        };
-        self.allow_zoom
-            && tree
-                .visit_node_items(subtree, &mut |item| {
-                    if self.can_zoom_item(item) {
-                        std::ops::ControlFlow::Continue(())
-                    } else {
-                        std::ops::ControlFlow::Break(())
-                    }
-                })
-                .is_continue()
+        }
+        let mut nonempty = false;
+        let allowed = tree
+            .visit_active_node(node, &mut |item| {
+                nonempty = true;
+                if self.can_zoom_item(item) {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
+                }
+            })
+            .is_continue();
+        nonempty && allowed
     }
 
     /// Resolves effective [`TabBarVisibility`] for a `Tabs` container given its currently active item.

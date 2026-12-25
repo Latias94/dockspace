@@ -2157,3 +2157,186 @@ fn solve_buffers_recycle_and_fallback_rect_and_splitter_hit_space() {
         Some(rect(0.0, 0.0, 16.0, 12.0))
     );
 }
+
+#[test]
+fn deep_audit_zoom_ssot_pinned_close_fallback_and_resize_hygiene() {
+    // 1. P0-1: Nested layout tab containing a Tabs node with active zoomable item C and
+    //    inactive non-zoomable item D. can_zoom_tab, can_zoom_with, and zoom_tab must agree
+    //    and coalesce into one LayoutChanged event; rejecting active item leaves selection untouched.
+    let inner_tabs_decl = DockNode::tabs([C, D]).with_selected(0);
+    let outer_tabs_decl = DockNode::composed_tabs([
+        TabDecl::Item(A),
+        inner_tabs_decl.named_tab("NestedTabs"),
+        DockNode::equal_split(Axis::Horizontal, [DockNode::pane(E), DockNode::pane(F)])
+            .unwrap()
+            .named_tab("SplitTab"),
+    ])
+    .with_selected(0);
+    let policy = DockPolicy::default()
+        .with_item_rule(D, ItemPolicyRule::default().with_zoomable(false))
+        .with_item_rule(F, ItemPolicyRule::default().with_zoomable(false));
+    let mut ds = Dockspace::from_layout(DockLayout::single(outer_tabs_decl), policy).unwrap();
+    let outer_tabs = ds.item_location(A).unwrap().node;
+    let members = ds.tabs_members(outer_tabs).unwrap();
+    let nested_key = members[1].key;
+    let split_key = members[2].key;
+
+    // Inactive D (non-zoomable) must NOT block zooming nested layout tab when C is active.
+    assert!(ds.can_zoom_tab(S, outer_tabs, nested_key).is_ok());
+    assert!(
+        ds.can_zoom_tab_with(S, outer_tabs, nested_key, |item| item != D)
+            .is_ok()
+    );
+    let ver_before = ds.version();
+    ds.drain_events();
+    ds.zoom_tab(S, outer_tabs, nested_key).unwrap();
+    assert_eq!(ds.selected_tab(outer_tabs), Some(nested_key));
+    assert_eq!(ds.zoomed(S), Some(ZoomTarget::Node(outer_tabs)));
+    assert_eq!(ds.version(), ver_before + 1);
+    let events = ds.drain_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, DockEvent::LayoutChanged { .. }))
+            .count(),
+        1
+    );
+
+    // Selecting non-zoomable split tab (F visible) fails atomically without changing selection.
+    assert!(ds.zoom_tab(S, outer_tabs, split_key).is_err());
+    assert_eq!(ds.selected_tab(outer_tabs), Some(nested_key));
+    // Hiding non-zoomable F unblocks zooming split_key.
+    ds.set_item_visibility(F, false).unwrap();
+    assert!(ds.can_zoom_tab(S, outer_tabs, split_key).is_ok());
+    ds.zoom_tab(S, outer_tabs, split_key).unwrap();
+    assert_eq!(ds.selected_tab(outer_tabs), Some(split_key));
+
+    // P1-7: can_select_tab rejects hidden item and accepts visible item.
+    ds.set_item_visibility(A, false).unwrap();
+    assert!(!ds.can_select_tab(outer_tabs, TabKey::Item(A)));
+    assert!(ds.select_tab(outer_tabs, TabKey::Item(A)).is_err());
+    ds.set_item_visibility(A, true).unwrap();
+    assert!(ds.can_select_tab(outer_tabs, TabKey::Item(A)));
+
+    // P2: ZoomTarget::Root marks root Tabs container as is_zoomed == true.
+    ds.unzoom(S).unwrap();
+    ds.select_tab(outer_tabs, TabKey::Item(A)).unwrap();
+    ds.zoom(S, ZoomTarget::Root(MAIN_ROOT)).unwrap();
+    let root_zoomed = ds
+        .solve(
+            S,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(root_zoomed.tabs(outer_tabs).unwrap().is_zoomed);
+
+    // 2. P1-1: Zero-height header causes tabs_geometry to omit header_bounds, triggering
+    //    needs_surface_unzoom_fallback, and set_surface_unzoom_fallback_bounds rejects non-fallback frames.
+    let mut non_fallback = root_zoomed.clone();
+    assert!(!non_fallback.needs_surface_unzoom_fallback());
+    non_fallback.set_surface_unzoom_fallback_bounds(Some(rect(10.0, 10.0, 24.0, 24.0)));
+    assert_eq!(non_fallback.surface_unzoom_fallback_bounds(), None);
+
+    let tiny_header_layout = ds
+        .solve(
+            S,
+            rect(0.0, 0.0, 0.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        tiny_header_layout
+            .tabs(outer_tabs)
+            .unwrap()
+            .header_bounds
+            .is_none()
+    );
+    assert!(tiny_header_layout.needs_surface_unzoom_fallback());
+
+    // 3. P1-2: NodeMemo can_close_active matches preflight_close for pinned ancestor layout tabs
+    //    even when zoomed onto an inner node.
+    let inner_single = DockNode::composed_tabs([DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::pane(B), DockNode::pane(C)],
+    )
+    .unwrap()
+    .named_tab("InnerSplit")]);
+    let outer_pinned =
+        DockNode::composed_tabs([inner_single.named_tab("PinnedWrapper"), TabDecl::Item(A)])
+            .with_pinned_count(1)
+            .with_selected(0);
+    let mut ds_pin =
+        Dockspace::from_layout(DockLayout::single(outer_pinned), DockPolicy::default()).unwrap();
+    let outer_pin_node = ds_pin.item_location(A).unwrap().node;
+    let TabKey::Layout(inner_tabs_node) = ds_pin.tabs_members(outer_pin_node).unwrap()[0].key
+    else {
+        panic!("expected layout tab");
+    };
+    let inner_layout_key = ds_pin.tabs_members(inner_tabs_node).unwrap()[0].key;
+    assert!(!ds_pin.can_close_tab(inner_tabs_node, inner_layout_key));
+    let solved_pin = ds_pin
+        .solve(
+            S,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(!solved_pin.tabs(inner_tabs_node).unwrap().can_close_active);
+    ds_pin.zoom(S, ZoomTarget::Node(inner_tabs_node)).unwrap();
+    let solved_pin_zoomed = ds_pin
+        .solve(
+            S,
+            rect(0.0, 0.0, 800.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(
+        !solved_pin_zoomed
+            .tabs(inner_tabs_node)
+            .unwrap()
+            .can_close_active
+    );
+
+    // 4. P1-3: activate_item opening a closed drawer cancels an active resize on the opposite drawer.
+    let left_root = RootId::const_new::<81>();
+    let right_root = RootId::const_new::<82>();
+    let surf = DockSurface::new(S, DockRoot::new(MAIN_ROOT, DockNode::tabs([A])))
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Left,
+                DockRoot::new(left_root, DockNode::tabs([B])),
+                180.0,
+            )
+            .with_open(false),
+        )
+        .with_edge_dock(
+            EdgeDockSpec::new(
+                DockSide::Right,
+                DockRoot::new(right_root, DockNode::tabs([C])),
+                180.0,
+            )
+            .with_open(true),
+        );
+    let mut ds_resize =
+        Dockspace::from_layout(DockLayout::new([surf]).unwrap(), DockPolicy::default()).unwrap();
+    let bounds = rect(0.0, 0.0, 900.0, 600.0);
+    ds_resize
+        .begin_edge_dock_resize(
+            S,
+            DockSide::Right,
+            dockspace::LogicalPoint::new(720.0, 300.0).unwrap(),
+            bounds,
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert!(ds_resize.is_resizing());
+    ds_resize.activate_item(B).unwrap();
+    assert!(ds_resize.is_edge_dock_open(S, DockSide::Left));
+    assert!(!ds_resize.is_resizing());
+}

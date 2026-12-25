@@ -105,15 +105,17 @@ pub(super) fn build_edge_layer(
     if !has_header && dock.allow_mode_change {
         // Keep the switch away from the collapsed strip's expand button and resize grip.
         let margin = if dock.open { px(6.) } else { px(0.) };
-        let x = if !dock.open && (dock.physical_side == DockSide::Left || (horizontal && rtl)) {
-            bounds.left()
+        let x = if (!dock.open && (dock.physical_side == DockSide::Left || (horizontal && rtl)))
+            || (dock.open && rtl)
+        {
+            (bounds.left() + margin).min((bounds.right() - extent).max(bounds.left()))
         } else {
             (bounds.right() - margin - extent).max(bounds.left())
         };
         let y = if !dock.open && matches!(dock.physical_side, DockSide::Left | DockSide::Right) {
-            bounds.bottom() - extent
+            (bounds.bottom() - extent).max(bounds.top())
         } else {
-            (bounds.top() + margin).min(bounds.bottom() - extent)
+            (bounds.top() + margin).min((bounds.bottom() - extent).max(bounds.top()))
         };
         let pill =
             chrome

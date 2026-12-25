@@ -90,6 +90,12 @@ impl FocusNavigator<'_> {
                 .any(|s| s.id == id && s.operable)
                 .then_some(FocusIntent::Adjust(id, by)),
             FocusCommand::FocusNextTab | FocusCommand::FocusPrevTab => {
+                if matches!(
+                    self.core.zoomed(l.surface).or(l.zoomed),
+                    Some(ZoomTarget::Item(_))
+                ) {
+                    return None;
+                }
                 let node = self.core.cyclable_tabs_node(l, self.target(focused)?)?;
                 Some(FocusIntent::Cycle(
                     node,
@@ -133,6 +139,9 @@ impl FocusNavigator<'_> {
                     .then_some(FocusIntent::Action(action))
             }
             FocusCommand::FocusNextRegion | FocusCommand::FocusPrevRegion => {
+                if self.core.can_unzoom(l.surface) {
+                    return None;
+                }
                 let regions = self.core.focusable_regions(l);
                 if regions.len() <= 1 {
                     return None;

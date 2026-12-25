@@ -120,6 +120,7 @@ impl FrameDemand {
 
     /// Translate a relative scroll delay into an absolute deadline.
     #[cfg(feature = "chrome")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "chrome")))]
     pub fn scroll(now: Duration, step: dockspace_chrome::AutoScrollStep) -> Self {
         Self {
             animate: false,

@@ -188,13 +188,14 @@ impl<H> ReconcilePlan<DeliveredWindow<'_, H>> {
         let mut focus = core.drain_effects();
         retain_focus_effects(core, &mut focus);
         queue.clear();
-        queue.extend(
-            self.retire
-                .iter()
-                .map(|(slot, _)| DockEffect::CloseSurface {
-                    surface: slot.instance.0,
-                }),
-        );
+        let mut closed = BTreeSet::new();
+        for (slot, _) in &self.retire {
+            let surface = slot.instance.0;
+            if !self.rebind.iter().any(|kept| kept.instance.0 == surface) && closed.insert(surface)
+            {
+                queue.push(DockEffect::CloseSurface { surface });
+            }
+        }
         core.emit_open_pop_out_effects();
         for effect in core.drain_effects() {
             let DockEffect::OpenSurface {

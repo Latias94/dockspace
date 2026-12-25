@@ -1,4 +1,4 @@
-# Maintaining Dockspace (`v0.11.0`)
+# Maintaining Dockspace (`v0.11`)
 
 ## Workspace layout and crate ownership
 
@@ -55,27 +55,36 @@ cargo check -p dockspace_host --all-features
 cargo clippy -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features --all-targets -- -D warnings
 cargo clippy -p egui_dockspace --no-default-features -- -D warnings
 
-# 3. Dual-backend GPUI Kit adapter tests & strict Clippy (with and without native-multiview)
+# 3. Official GPUI & Dual-backend GPUI Kit adapter tests, strict Clippy, and --all-features unification
+cargo clippy -p gpui_dockspace --all-features --all-targets -- -D warnings
+cargo clippy -p gpui_dockspace --lib --no-default-features -- -D warnings
+cargo nextest run -p gpui_dockspace --all-features
+cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets -- -D warnings
+cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml
 cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview,test-support
 cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,test-support
 cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support
 cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,test-support
 cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview,test-support --all-targets -- -D warnings
 cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --all-targets -- -D warnings
+cargo check --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all-features --all-targets
 
 # 4. Documentation & doctests (zero rustdoc warnings)
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os --all-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p egui_dockspace --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p gpui_dockspace --features motion,serde,native-multiview --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/gpui_kit_dockspace/Cargo.toml --features gpui-pre,motion,serde,native-multiview --no-deps
 cargo test --doc -p dockspace -p dockspace_chrome -p dockspace_host -p dockspace_os -p egui_dockspace --all-features
 
-# 5. Standalone integration workspaces & WASM check
+# 5. Standalone integration workspaces, eframe patch self-test & WASM check
+python3 scripts/apply_eframe_patch.py --self-test
 cargo check --target wasm32-unknown-unknown -p dockspace --features serde,motion
 cargo check --target wasm32-unknown-unknown -p dockspace_chrome --all-features
 cargo check --target wasm32-unknown-unknown -p dockspace_host --all-features
 cargo check --target wasm32-unknown-unknown -p dockspace_host --no-default-features
-cargo check --target wasm32-unknown-unknown -p egui_dockspace --no-default-features
+cargo check --target wasm32-unknown-unknown -p dockspace_os --all-features
+cargo check --target wasm32-unknown-unknown -p egui_dockspace --no-default-features --features motion,serde
 cargo nextest run --manifest-path integration/ratatui-demo/Cargo.toml
 cargo clippy --manifest-path integration/ratatui-demo/Cargo.toml --all-targets -- -D warnings
 cargo run --manifest-path integration/ratatui-demo/Cargo.toml -- --smoke

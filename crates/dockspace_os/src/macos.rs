@@ -60,6 +60,9 @@ pub(crate) fn window_key(handle: WindowHandle<'_>) -> Option<NativeWindowKey> {
     let mtm = MainThreadMarker::new()?;
     let window = extract_ns_window(handle, mtm)?;
     let num = window.windowNumber();
+    if num <= 0 {
+        return None;
+    }
     u64::try_from(num).ok().map(NativeWindowKey::from_raw)
 }
 

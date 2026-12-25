@@ -1,7 +1,5 @@
 //! One-frame desktop hit testing and surface geometry.
 
-use std::time::Instant;
-
 use dockspace::{
     DesktopDragInput, LogicalRect, LogicalSize, PhysicalPoint, ScaleFactor, SurfaceId,
     ViewportSnapshot,
@@ -224,7 +222,7 @@ impl DesktopSampler {
         }
         let monitors = self
             .monitors
-            .get_or_refresh_with(Instant::now(), || backend.monitor_work_areas())
+            .get_or_refresh_now(|| backend.monitor_work_areas())
             .into_monitors();
         if generation != backend.connection_generation() {
             return None;

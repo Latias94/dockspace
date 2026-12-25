@@ -18,6 +18,8 @@ use gpui_kit::component::{
     v_flex,
 };
 
+use crate::workspace::SurfaceInstance;
+
 use super::{EdgeDockStripContext, ResolvedMetrics, ghost_button_variant};
 
 pub(super) fn mode_action(
@@ -39,21 +41,24 @@ pub(super) fn mode_action(
 pub(super) fn mode_button(
     labels: &super::DockSkinLabels,
     workspace: gpui::Entity<crate::DockWorkspace>,
-    surface: SurfaceId,
+    instance: SurfaceInstance,
     (side, mode): (DockSide, EdgeDockMode),
     id: u64,
     variant: ButtonCustomVariant,
 ) -> Button {
     let (label, icon) = mode_action(labels, mode);
+    let surface = instance.surface();
     Button::new(("dockspace-edge-mode", id))
         .custom(variant)
         .xsmall()
         .compact()
         .icon(icon)
         .tooltip(label)
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             workspace.update(cx, |ws, cx| {
-                let _ = ws.toggle_edge_dock_mode(surface, side, cx);
+                if ws.matches_window(instance, window) {
+                    let _ = ws.toggle_edge_dock_mode(surface, side, cx);
+                }
             });
         })
 }
@@ -65,8 +70,11 @@ pub(super) fn mode_pill(
     dock: &SolvedEdgeDock,
     cx: &App,
 ) -> AnyElement {
-    let committed_mode = workspace
-        .read(cx)
+    let ws = workspace.read(cx);
+    let Some(instance) = ws.current_surface_instance(surface) else {
+        return div().into_any_element();
+    };
+    let committed_mode = ws
         .dockspace()
         .edge_dock_mode(surface, dock.side)
         .unwrap_or(dock.mode);
@@ -84,7 +92,7 @@ pub(super) fn mode_pill(
         .child(mode_button(
             &skin.labels,
             workspace,
-            surface,
+            instance,
             (dock.side, committed_mode),
             dock.root.get(),
             variant,
@@ -98,7 +106,7 @@ fn mode_pill_frame(open: bool, shadows: bool) -> gpui::Div {
 }
 
 static TABULAR_FIGURES: std::sync::LazyLock<gpui::FontFeatures> = std::sync::LazyLock::new(|| {
-    #[cfg(feature = "gpui-pre")]
+    #[cfg(not(feature = "gpui-fast"))]
     {
         gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
     }
@@ -185,9 +193,15 @@ pub(super) fn render_strip(
     };
 
     let can_expand = dock.can_expand();
+    let instance = workspace.read(cx).current_surface_instance(surface);
     let expand = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+        let Some(instance) = instance else {
+            return;
+        };
         workspace.update(cx, |ws, cx| {
-            let _ = ws.toggle_edge_dock(surface, side, window, cx);
+            if ws.matches_window(instance, window) {
+                let _ = ws.toggle_edge_dock(surface, side, window, cx);
+            }
         });
     };
     let strip_button_variant = ghost_button_variant(
@@ -304,11 +318,37 @@ pub(super) fn render_edge_dock_handle(
                     .absolute()
                     .rounded(px(2.0))
                     .bg(accent)
+                    .max_w_full()
+                    .max_h_full()
                     .when(is_vertical_bar, |p| p.w(thickness).h(pill_len))
                     .when(!is_vertical_bar, |p| p.h(thickness).w(pill_len)),
             )
         })
         .into_any_element()
+}
+
+fn splitter_uid(id: dockspace::SplitterId) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |value: u64| {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    match id {
+        dockspace::SplitterId::Split { node, index } => {
+            mix(1);
+            mix(node.get());
+            mix(index as u64);
+        }
+        dockspace::SplitterId::GridTrack { node, axis, index } => {
+            mix(2);
+            mix(node.get());
+            mix(axis as u64);
+            mix(index as u64);
+        }
+    }
+    hash
 }
 
 pub(super) fn render_splitter(
@@ -322,10 +362,12 @@ pub(super) fn render_splitter(
         Axis::Horizontal => CursorStyle::ResizeLeftRight,
         Axis::Vertical => CursorStyle::ResizeUpDown,
     };
-    let uid = match splitter.id {
-        dockspace::SplitterId::Split { node, index } => (node.get() << 16) ^ (index as u64),
-        dockspace::SplitterId::GridTrack { node, axis, index } => {
-            (node.get() << 17) ^ ((axis as u64) << 16) ^ (index as u64)
+    let (prefix, uid) = match splitter.id {
+        dockspace::SplitterId::Split { .. } => {
+            ("dockspace-splitter-split", splitter_uid(splitter.id))
+        }
+        dockspace::SplitterId::GridTrack { .. } => {
+            ("dockspace-splitter-grid", splitter_uid(splitter.id))
         }
     };
     let pill_len = px(if active {
@@ -335,7 +377,7 @@ pub(super) fn render_splitter(
     });
     let thickness = px(skin.metrics.splitter_pill_thickness);
     div()
-        .id(("dockspace-splitter", uid))
+        .id((prefix, uid))
         .size_full()
         .relative()
         .when(splitter.operable, |d| d.cursor(cursor))
@@ -361,6 +403,8 @@ pub(super) fn render_splitter(
                     .absolute()
                     .rounded(px(2.0))
                     .bg(accent)
+                    .max_w_full()
+                    .max_h_full()
                     .when(splitter.axis == Axis::Horizontal, |p| {
                         p.w(thickness).h(pill_len)
                     })
@@ -379,16 +423,11 @@ pub(super) fn render_junction(
     active: bool,
 ) -> AnyElement {
     let theme = skin.theme.splitters;
-    let uid = junction
-        .id
-        .arms
-        .first()
-        .map_or(junction.id.root.get(), |s| match *s {
-            dockspace::SplitterId::Split { node, index } => (node.get() << 16) ^ (index as u64),
-            dockspace::SplitterId::GridTrack { node, axis, index } => {
-                (node.get() << 17) ^ ((axis as u64) << 16) ^ (index as u64)
-            }
-        });
+    let mut uid = 0xcbf2_9ce4_8422_2325_u64 ^ junction.id.root.get();
+    for &arm in &junction.id.arms {
+        uid ^= splitter_uid(arm);
+        uid = uid.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     let color = if active {
         theme.junction_active
     } else {

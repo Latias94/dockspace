@@ -124,6 +124,18 @@ impl Painter<'_> {
         buttons: Vec<(HeaderActionId, Control)>,
         id: &str,
     ) {
+        self.header_controls_rounded(solved, clip, owner, buttons, id, false);
+    }
+
+    pub(super) fn header_controls_rounded(
+        &mut self,
+        solved: &SolvedHeader,
+        clip: LogicalRect,
+        owner: SurfaceHitOwner,
+        buttons: Vec<(HeaderActionId, Control)>,
+        id: &str,
+        rounded_pill: bool,
+    ) {
         for slot in &solved.trailing_actions {
             if let Some(bounds) = solved.visible_action_bounds(slot.id, clip) {
                 self.frame.controls.push(LayerHit { bounds, owner });
@@ -138,7 +150,13 @@ impl Painter<'_> {
         }
         for (action, button) in buttons {
             if let Some(bounds) = solved.action_bounds(action) {
-                self.header_button(format!("{id}-{action:?}"), button, bounds, clip);
+                self.header_button_styled(
+                    format!("{id}-{action:?}"),
+                    button,
+                    bounds,
+                    clip,
+                    rounded_pill,
+                );
             }
         }
     }
@@ -171,6 +189,17 @@ impl Painter<'_> {
         bounds: LogicalRect,
         clip: LogicalRect,
     ) {
+        self.header_button_styled(id, control, bounds, clip, false);
+    }
+
+    fn header_button_styled(
+        &mut self,
+        id: String,
+        control: Control,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+        rounded_pill: bool,
+    ) {
         if let Some((rect, clip)) = control_bounds(bounds, clip) {
             let (icon, label, enabled, mut action) = control;
             if let Action::Menu(kind, _) = action {
@@ -178,13 +207,23 @@ impl Painter<'_> {
                 self.frame.menu_anchors.push((kind, clip, hit));
                 action = Action::Menu(kind, clip);
             }
-            let el = self.button(
-                id.into(),
-                Some(label),
-                self.skin.render_control(icon, enabled, &self.style),
-                enabled,
-                action,
-            );
+            let el = if rounded_pill {
+                self.pill_button(
+                    id.into(),
+                    Some(label),
+                    self.skin.render_control(icon, enabled, &self.style),
+                    enabled,
+                    action,
+                )
+            } else {
+                self.button(
+                    id.into(),
+                    Some(label),
+                    self.skin.render_control(icon, enabled, &self.style),
+                    enabled,
+                    action,
+                )
+            };
             self.draw(el, rect, clip);
         }
     }
@@ -213,7 +252,22 @@ impl Painter<'_> {
     ) -> AnyElement {
         let ws = self.workspace.clone();
         let session = self.session;
-        self.click_button(id, label, element, enabled, move |window, cx| {
+        self.click_button_styled(id, label, element, enabled, false, move |window, cx| {
+            ws.update(cx, |ws, cx| action.run(session, ws, window, cx));
+        })
+    }
+
+    pub(super) fn pill_button(
+        &self,
+        id: SharedString,
+        label: Option<SharedString>,
+        element: AnyElement,
+        enabled: bool,
+        action: Action,
+    ) -> AnyElement {
+        let ws = self.workspace.clone();
+        let session = self.session;
+        self.click_button_styled(id, label, element, enabled, true, move |window, cx| {
             ws.update(cx, |ws, cx| action.run(session, ws, window, cx));
         })
     }
@@ -226,6 +280,18 @@ impl Painter<'_> {
         enabled: bool,
         activate: impl Fn(&mut Window, &mut App) + 'static,
     ) -> AnyElement {
+        self.click_button_styled(id, label, element, enabled, false, activate)
+    }
+
+    fn click_button_styled(
+        &self,
+        id: SharedString,
+        label: Option<SharedString>,
+        element: AnyElement,
+        enabled: bool,
+        rounded_full: bool,
+        activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> AnyElement {
         let style = self.style.clone();
         let ring = style.theme.surfaces.focus_ring;
         let mut control = div()
@@ -233,6 +299,7 @@ impl Painter<'_> {
             .role(Role::Button)
             .size_full()
             .overflow_hidden()
+            .when(rounded_full, gpui::Styled::rounded_full)
             .child(element)
             .when_some(label.clone(), gpui::StatefulInteractiveElement::aria_label);
         if enabled {

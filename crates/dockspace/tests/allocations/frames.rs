@@ -574,3 +574,44 @@ fn recycle_and_take_layout_cycle_does_not_allocate() {
         }
     });
 }
+
+#[test]
+fn recycle_and_take_layout_animated_cycle_does_not_allocate() {
+    let mut ds = fixture();
+    let bounds = bounds();
+    let mut buffers = SolveBuffers::default();
+    let mk_frame = |ms| MotionFrame {
+        now: Duration::from_millis(ms),
+        settings: MotionSettings::default(),
+        preference: MotionPreference::Full,
+    };
+    let _ = ds
+        .solve_frame_animated_into(
+            MAIN_SURFACE,
+            bounds,
+            DIR,
+            &DefaultMetrics,
+            mk_frame(16),
+            &mut buffers,
+        )
+        .unwrap();
+    let mut owned = buffers.take_layout();
+
+    zero(|| {
+        for step in 2..10 {
+            buffers.recycle_layout(owned.take().unwrap());
+            let _ = ds
+                .solve_frame_animated_into(
+                    MAIN_SURFACE,
+                    bounds,
+                    DIR,
+                    &DefaultMetrics,
+                    mk_frame(step * 16),
+                    &mut buffers,
+                )
+                .unwrap();
+            owned = buffers.take_layout();
+            assert!(!owned.as_ref().unwrap().contained.is_empty());
+        }
+    });
+}

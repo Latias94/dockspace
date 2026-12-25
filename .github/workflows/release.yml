@@ -96,6 +96,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
+      - name: Enforce LF line endings for hermetic crate tarballs
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -139,6 +142,9 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Enforce LF line endings for hermetic crate tarballs
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false

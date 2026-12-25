@@ -52,7 +52,7 @@ impl WorkspaceTree {
         }
     }
 
-    fn has_active_node_item(&self, node_id: NodeId) -> bool {
+    pub(crate) fn has_active_node_item(&self, node_id: NodeId) -> bool {
         let Some(node) = self.nodes.get(&node_id) else {
             return false;
         };
@@ -660,7 +660,7 @@ impl WorkspaceTree {
         false
     }
 
-    fn node_empties_pinned_layout(&self, node_id: NodeId) -> bool {
+    pub(crate) fn node_empties_pinned_layout(&self, node_id: NodeId) -> bool {
         if !self.nodes.contains_key(&node_id) {
             return false;
         }

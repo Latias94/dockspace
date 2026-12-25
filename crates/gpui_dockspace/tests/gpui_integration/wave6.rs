@@ -1666,10 +1666,21 @@ fn surface_unzoom_fallback_policy_and_custom_handler(cx: &mut TestAppContext) {
     let fallback_bounds = layout
         .surface_unzoom_fallback_bounds()
         .expect("Builtin policy must publish fallback bounds on SurfaceLayout");
+    let origin = work
+        .read(|ws| ws.surface_origin(MAIN_SURFACE))
+        .expect("surface_origin must be populated for mounted surface");
+    let win_fallback = work
+        .read(|ws| ws.surface_unzoom_fallback_bounds(MAIN_SURFACE))
+        .expect("window-space surface_unzoom_fallback_bounds must be populated");
     let unzoom_at = probe.control(DockIcon::Minimize);
+    assert!(win_fallback.contains(&unzoom_at));
     assert!(
         fallback_bounds.contains(
-            dockspace::LogicalPoint::new(f64::from(unzoom_at.x), f64::from(unzoom_at.y)).unwrap()
+            dockspace::LogicalPoint::new(
+                f64::from(unzoom_at.x - origin.x),
+                f64::from(unzoom_at.y - origin.y)
+            )
+            .unwrap()
         ),
         "published fallback bounds {fallback_bounds:?} must contain painted control center {unzoom_at:?}"
     );

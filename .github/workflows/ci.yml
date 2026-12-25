@@ -70,10 +70,10 @@ jobs:
       - name: Check fuzz targets compile
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
-      - name: Check wasm32 portability (dockspace + dockspace_chrome + dockspace_host + egui_dockspace)
+      - name: Check wasm32 portability (dockspace + dockspace_chrome + dockspace_host + dockspace_os + egui_dockspace)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo check -p dockspace -p dockspace_chrome --lib --target wasm32-unknown-unknown --all-features --locked
+          cargo check -p dockspace -p dockspace_chrome -p dockspace_os --lib --target wasm32-unknown-unknown --all-features --locked
           cargo check -p dockspace_host --lib --target wasm32-unknown-unknown --all-features --locked
           cargo check -p dockspace_host --lib --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p egui_dockspace --lib --target wasm32-unknown-unknown --no-default-features --features motion,serde --locked
@@ -121,6 +121,9 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
+          workspaces: |
+            . -> target
+            integration/gpui-demo -> integration/gpui-demo/target
           shared-key: ci-gpui-${{ runner.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
@@ -210,11 +213,12 @@ jobs:
             echo "ERROR: Forbidden crate leaked into gpui-fast normal dependency graph!"
             exit 1
           fi
-      - name: Clippy & test gpui_kit_dockspace (without native-multiview)
+      - name: Clippy & test gpui_kit_dockspace (without native-multiview) and verify --all-features unification
         if: matrix.backend == 'gpui-fast'
         run: |
           cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support --all-targets --locked -- -D warnings
           cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support --locked
+          cargo check --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all-features --all-targets --locked
 
   ratatui-demo:
     name: Ratatui Third-Party Adapter
@@ -275,8 +279,10 @@ jobs:
       - name: Verify optional eframe 0.38 multiview patch
         if: matrix.os == 'ubuntu-latest'
         run: |
+          python3 scripts/apply_eframe_patch.py --self-test
           python3 scripts/apply_eframe_patch.py --force
           cargo clippy --manifest-path integration/eframe-multiview-demo/Cargo.toml --config 'patch.crates-io.eframe.path="integration/eframe-multiview-demo/.patched-eframe"' -- -D warnings
+          cargo clippy --manifest-path integration/eframe-multiview-demo/Cargo.toml --no-default-features --features wgpu --config 'patch.crates-io.eframe.path="integration/eframe-multiview-demo/.patched-eframe"' -- -D warnings
           rm -rf integration/eframe-multiview-demo/.patched-eframe integration/eframe-multiview-demo/Cargo.lock
 
   macos-full:
@@ -299,20 +305,29 @@ jobs:
       - name: egui_dockspace clippy and tests
         run: |
           cargo clippy -p egui_dockspace --all-features --all-targets --locked -- -D warnings
+          cargo clippy -p egui_dockspace --lib --no-default-features --locked -- -D warnings
           cargo nextest run -p egui_dockspace --all-features --locked
           cargo nextest run -p egui_dockspace --no-default-features --locked
-      - name: gpui_dockspace and gpui-demo clippy and tests
+      - name: gpui_dockspace clippy and tests
         run: |
           cargo clippy -p gpui_dockspace --all-features --all-targets --locked -- -D warnings
+          cargo clippy -p gpui_dockspace --lib --no-default-features --locked -- -D warnings
           cargo nextest run -p gpui_dockspace --all-features --locked
+      - name: Reclaim disk space after root workspace builds
+        run: rm -rf target crates/dockspace/tests/allocations/target
+      - name: Standalone gpui-demo clippy and tests
+        run: |
           cargo clippy --manifest-path integration/gpui-demo/Cargo.toml --all-targets --locked -- -D warnings
           cargo nextest run --manifest-path integration/gpui-demo/Cargo.toml --locked
-      - name: Reclaim disk space before standalone gpui_kit_dockspace builds
-        run: rm -rf target crates/dockspace/tests/allocations/target integration/gpui-demo/target
-      - name: gpui_kit_dockspace (gpui-pre & gpui-fast) clippy and tests
+          rm -rf integration/gpui-demo/target
+      - name: gpui_kit_dockspace (gpui-pre) clippy and tests
         run: |
           cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview,test-support --all-targets --locked -- -D warnings
           cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-pre,motion,serde,native-multiview,test-support --locked
+          rm -rf crates/gpui_kit_dockspace/target
+      - name: gpui_kit_dockspace (gpui-fast & --all-features) clippy and tests
+        run: |
           cargo clippy --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --all-targets --locked -- -D warnings
           cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,native-multiview,test-support --locked
           cargo nextest run --manifest-path crates/gpui_kit_dockspace/Cargo.toml --no-default-features --features gpui-fast,motion,serde,test-support --locked
+          cargo check --manifest-path crates/gpui_kit_dockspace/Cargo.toml --all-features --all-targets --locked

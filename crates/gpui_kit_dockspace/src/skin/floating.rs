@@ -146,9 +146,11 @@ pub(super) fn render_title_bar(
         .px_1()
         .cursor(CursorStyle::OpenHand)
         .test_support()
-        .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             ws_drag.update(cx, |ws, cx| {
-                ws.begin_floating_move_or_drag(surface, fl_id, ev.position, ev.modifiers, cx);
+                if ws.matches_window(instance, window) {
+                    ws.begin_floating_move_or_drag(surface, fl_id, ev.position, ev.modifiers, cx);
+                }
             });
             cx.stop_propagation();
         })
@@ -580,7 +582,9 @@ pub(super) fn render_provisional_ghost(
     rtl: bool,
 ) -> AnyElement {
     let theme = skin.theme.floating;
-    let radius = px(skin.metrics.floating_radius.unwrap_or_default());
+    let outer_radius = skin.metrics.floating_radius.unwrap_or_default().max(0.0);
+    let radius = px(outer_radius);
+    let inner_radius = px((outer_radius - 2.0).max(0.0));
     let use_shadow = skin.shadows;
     let mut root = v_flex()
         .size_full()
@@ -595,6 +599,7 @@ pub(super) fn render_provisional_ghost(
                 h_flex()
                     .when(rtl, Styled::flex_row_reverse)
                     .h(px(skin.metrics.floating_title_height))
+                    .rounded_t(inner_radius)
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -634,6 +639,7 @@ pub(super) fn render_provisional_ghost(
             .child(
                 h_flex()
                     .h(px(24.0))
+                    .rounded_b(inner_radius)
                     .px_3()
                     .items_center()
                     .justify_center()

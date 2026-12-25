@@ -438,6 +438,18 @@ impl Iterator for A11yChildren<'_> {
     }
 }
 
+/// Projected accessibility geometry for a surface's built-in headerless Unzoom fallback control
+/// when mounted via [`SurfaceLayout::surface_unzoom_fallback_bounds`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct A11ySurfaceUnzoomFallback {
+    /// Surface-local logical bounds of the built-in Restore/Unzoom button, clipped to the surface.
+    pub bounds: LogicalRect,
+    /// Whether upper opaque layers completely occlude the button or its clipped area is empty.
+    pub occluded: bool,
+    /// Whether the button can currently receive keyboard focus (`!occluded`).
+    pub focusable: bool,
+}
+
 /// Zero-allocation intrusive-arena accessibility tree for one solved docking surface.
 ///
 /// Reuse a single [`A11yTree`] across frames via [`Self::project_into`] so steady-state frames
@@ -525,6 +537,27 @@ impl A11yTree {
         self.nodes.iter().position(|node| node.id == id)
     }
 
+    /// Computes the projected accessibility bounds and occlusion state of the surface's built-in
+    /// headerless Unzoom fallback control, if one is mounted in `layout`.
+    ///
+    /// Returned alongside [`Self::nodes`] in `0.11.x` so exhaustive matches on [`A11yIdentity`]
+    /// remain source-compatible.
+    #[must_use]
+    pub fn surface_unzoom_fallback(layout: &SurfaceLayout) -> Option<A11ySurfaceUnzoomFallback> {
+        let bounds = layout.surface_unzoom_fallback_bounds()?;
+        let visible = bounds.intersect(layout.bounds);
+        let occluded = visible.is_none_or(|vis| {
+            vis.width() <= 0.0
+                || vis.height() <= 0.0
+                || layout.is_rect_fully_occluded_by_upper_layers(vis, SurfaceHitOwner::Main)
+        });
+        Some(A11ySurfaceUnzoomFallback {
+            bounds: visible.unwrap_or(bounds),
+            occluded,
+            focusable: !occluded,
+        })
+    }
+
     /// Rebuilds the accessibility tree in place from `core`, `layout`, and optional `chrome`
     /// presentation state, reusing `self.nodes` capacity with zero temporary heap allocations.
     pub fn project_into(
@@ -566,6 +599,7 @@ impl A11yTree {
                     layout,
                     chrome,
                     SurfaceHitOwner::Main,
+                    layout.main_bounds,
                     tree,
                     &mut children,
                     open_popup_node,
@@ -654,6 +688,7 @@ impl A11yTree {
                     layout,
                     chrome,
                     owner,
+                    dock.bounds,
                     tree,
                     &mut children,
                     open_popup_node,
@@ -714,6 +749,7 @@ impl A11yTree {
                 layout,
                 chrome,
                 owner,
+                frame.clip_bounds,
                 &frame.tree,
                 &mut children,
                 open_popup_node,
@@ -781,6 +817,7 @@ impl A11yTree {
         layout: &SurfaceLayout,
         chrome: Option<&ChromeSurfaceState>,
         owner: SurfaceHitOwner,
+        region_clip: LogicalRect,
         tree: &SolvedTree,
         region_children: &mut ChildAppender,
         open_popup_node: Option<NodeId>,
@@ -852,7 +889,8 @@ impl A11yTree {
                             selected_tab_idx = Some(tab_idx);
                         }
                         if let Some(close_bounds) = tab.close_bounds() {
-                            let close_occluded = child_occluded(close_bounds);
+                            let close_occluded = !visible_header.contains(close_bounds.center())
+                                || child_occluded(close_bounds);
                             let mut close_node = A11yNode::new(
                                 A11yIdentity::TabCloseButton(tabs.node, tab.key),
                                 A11yRole::Button,
@@ -951,8 +989,13 @@ impl A11yTree {
                 self.nodes[tablist_idx].active_descendant = selected_tab_idx;
             }
 
-            let content_occluded =
-                layout.is_rect_fully_occluded_by_upper_layers(tabs.content_clip, owner);
+            let content_occluded = tabs.content_clip.width() <= 0.0
+                || tabs.content_clip.height() <= 0.0
+                || tabs.content_clip.intersect(region_clip).is_none_or(|vis| {
+                    vis.width() <= 0.0
+                        || vis.height() <= 0.0
+                        || layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
+                });
             let mut panel = A11yNode::new(
                 A11yIdentity::TabPanel(tabs.node),
                 A11yRole::TabPanel,
@@ -1001,12 +1044,16 @@ impl A11yTree {
 
         // Resizable splitters.
         for splitter in &tree.splitters {
-            let occluded =
-                layout.is_rect_fully_occluded_by_upper_layers(splitter.hit_bounds, owner);
+            let visible_bounds = splitter.hit_bounds.intersect(region_clip);
+            let occluded = visible_bounds.is_none_or(|vis| {
+                vis.width() <= 0.0
+                    || vis.height() <= 0.0
+                    || layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
+            });
             let mut splitter_node = A11yNode::new(
                 A11yIdentity::Splitter(splitter.id),
                 A11yRole::Splitter,
-                splitter.hit_bounds,
+                visible_bounds.unwrap_or(splitter.hit_bounds),
                 A11yLabelHint::Splitter(splitter.axis),
             );
             splitter_node.orientation = Some(splitter.axis);

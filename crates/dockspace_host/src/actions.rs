@@ -62,9 +62,7 @@ impl DockAction {
     /// Core eligibility. Supply the presented layout for drawer-toggle arbitration.
     pub fn eligible(self, core: &Dockspace, layout: Option<&SurfaceLayout>) -> bool {
         match self {
-            Self::SelectTab(n, k) => core
-                .drag_source_surface(DragSource::Tab { tabs: n, key: k })
-                .is_ok(),
+            Self::SelectTab(n, k) => core.can_select_tab(n, k),
             Self::PinTab(n, k) => core.can_pin_tab(n, k),
             Self::UnpinTab(n, k) => core.can_unpin_tab(n, k),
             Self::CloseTab(n, k) => core.can_close_tab(n, k),

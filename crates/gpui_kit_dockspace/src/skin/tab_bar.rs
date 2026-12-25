@@ -476,9 +476,11 @@ pub(super) fn render(
                 .compact()
                 .icon(Icon::default().data(DOCK_BACK_SVG))
                 .tooltip(skin.labels.dock_back_to_main.clone())
-                .on_click(move |_, _window, cx| {
+                .on_click(move |_, window, cx| {
                     ws_dock_back.update(cx, |ws, cx| {
-                        let _ = ws.dock_surface_back_to_primary(surface, cx);
+                        if ws.matches_window(instance, window) {
+                            let _ = ws.dock_surface_back_to_primary(surface, cx);
+                        }
                     });
                 }),
         );
@@ -488,7 +490,7 @@ pub(super) fn render(
         suffix = suffix.child(super::edge_dock::mode_button(
             &skin.labels,
             ctx.workspace.clone(),
-            surface,
+            instance,
             edge_mode,
             node_id.get(),
             suffix_button_variant,
@@ -511,7 +513,9 @@ pub(super) fn render(
                 .tooltip(skin.labels.collapse_dock.clone())
                 .on_click(move |_, window, cx| {
                     ws_collapse.update(cx, |ws, cx| {
-                        let _ = ws.toggle_edge_dock(surface, logical_side, window, cx);
+                        if ws.matches_window(instance, window) {
+                            let _ = ws.toggle_edge_dock(surface, logical_side, window, cx);
+                        }
                     });
                 }),
         );
@@ -538,7 +542,9 @@ pub(super) fn render(
                 .tooltip(tooltip)
                 .on_click(move |_, window, cx| {
                     ws_zoom.update(cx, |ws, cx| {
-                        let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node_id), window, cx);
+                        if ws.matches_window(instance, window) {
+                            let _ = ws.toggle_zoom(surface, ZoomTarget::Node(node_id), window, cx);
+                        }
                     });
                 }),
         );
@@ -573,14 +579,16 @@ pub(super) fn render(
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     if let Some(key) = selected {
                         workspace.update(cx, |ws, _| {
-                            ws.press_tab(
-                                surface,
-                                (node_id, key),
-                                TabPressPart::Group,
-                                ev,
-                                can_drag_group.then(|| title.clone()),
-                                window,
-                            );
+                            if binding.matches(ws, key, window) {
+                                ws.press_tab(
+                                    surface,
+                                    (node_id, key),
+                                    TabPressPart::Group,
+                                    ev,
+                                    can_drag_group.then(|| title.clone()),
+                                    window,
+                                );
+                            }
                         });
                     }
                 }),

@@ -1,4 +1,4 @@
-# Host Integration Guide (`v0.11.0`)
+# Host Integration Guide (`v0.11`)
 
 This guide is the practical blueprint for integrating Dockspace into any Rust UI toolkit — whether you are building on a custom GPU renderer (`wgpu`, `vello`, `skia`), an immediate- or retained-mode desktop framework (`egui`, `gpui`, `iced`, `slint`), or a character-cell terminal (`ratatui`).
 
@@ -69,8 +69,8 @@ Store reusable scratch buffers per surface so steady-state frames allocate **0 h
 ```rust,ignore
 use std::time::Duration;
 use dockspace::{
-    CloseAuthority, DefaultMetrics, DockEffect, DockError, DockEvent, DockLayout, DockNode,
-    DockPolicy, Dockspace, ItemId, LayoutDirection, LogicalRect, MAIN_SURFACE, SolveBuffers,
+    DefaultMetrics, DockEffect, DockError, DockEvent, DockLayout, DockNode, DockPolicy, Dockspace,
+    ItemId, LayoutDirection, LogicalRect, MAIN_SURFACE, SolveBuffers,
 };
 use dockspace_chrome::{
     ChromeSurfaceState, SurfaceHitOptions, TabMeasurement, TabStripConfig, TabStripRequest,
@@ -122,13 +122,10 @@ impl SingleWindowHost {
             instance: SurfaceInstance(MAIN_SURFACE, 1),
         };
 
-        // 1-2. Dispatch input against the previous presented layout, then mutate core.
+        // 1-2. Dispatch input against the previously presented layout, then mutate core.
         //      Keep `intents` scoped to the `prev` borrow of `self.buffers`.
-        {
+        if let Some(prev) = self.buffers.layout() {
             let mut intents = Vec::new();
-            let prev = self.core.solve_frame_into(
-                MAIN_SURFACE, bounds, direction, &DefaultMetrics, &mut self.buffers,
-            )?;
             for &ev in events {
                 self.input.handle(
                     stamp, &mut self.chrome, prev, SurfaceHitOptions::default(), ev, &mut intents,
@@ -224,7 +221,7 @@ Process emitted `ChromeIntent<'a>` values in append order **before** mutating `l
 3. **Authoritative zoom & no trapped zoomed surfaces**:
    - **Never hand-roll `CloseScope` / `all_in_scope` traversals for per-panel `zoomable` checks**: naive traversals reject an active zoomable tab because of an inactive sibling or hidden item. Always delegate to `core.can_zoom_with(surface, target, |id| zoomable(id))` (for `zoom`) and `core.can_zoom_tab_with(surface, tabs, key, |id| zoomable(id))` (for `zoom_tab`).
    - Display an inline Unzoom action on every visible tab bar whenever `core.can_unzoom(surface)` is `true` (not only when `zoomed == Some(ZoomTarget::Node(tabs))`, which traps zoomed `Split`/`Grid` targets).
-   - Render a surface-level Restore/Unzoom pill inside `layout.main_bounds` (RTL-aware top-trailing corner via `layout.surface_unzoom_fallback_rect(width, height, margin)`, min height `24pt` even if `tab_bar_height == 0.0`, mouse-blocking pill background) whenever `layout.needs_surface_unzoom_fallback()` is `true` and `SurfaceUnzoomFallbackPolicy::Builtin` is active, and record its rectangle via `layout.set_surface_unzoom_fallback_bounds(...)` so downstream hosts can exclude it from their own corner toolbars (or switch to `SurfaceUnzoomFallbackPolicy::HostManaged` / `on_surface_unzoom` to take over rendering and state transitions).
+   - Render a surface-level Restore/Unzoom pill inside `layout.main_bounds` (RTL-aware top-trailing corner via `layout.surface_unzoom_fallback_rect(width, height, margin)`, min height `24pt` even if `tab_bar_height == 0.0`, mouse-blocking pill background) whenever `layout.needs_surface_unzoom_fallback()` is `true` and `SurfaceUnzoomFallbackPolicy::Builtin` is active, and record its rectangle via `layout.set_surface_unzoom_fallback_bounds(...)` so downstream hosts can exclude it from their own corner toolbars, detect hits via `ChromeSurfaceState::hit_surface_unzoom_fallback`, and project its accessibility geometry via `A11yTree::surface_unzoom_fallback(&layout)` (or switch to `SurfaceUnzoomFallbackPolicy::HostManaged` / `on_surface_unzoom` to take over rendering and state transitions).
    - When rendering custom splitter skins inside `splitter.hit_bounds` (8–9pt expanded hit target), position the visual hairline using `splitter.draw_bounds_in_hit_space()` (or `SplitterRenderContext::visual_draw_bounds` in `gpui_kit_dockspace::DockChromeSkin::render_splitter_with_context`) instead of painting `.size_full()`.
 4. **Fine-grained revisions (`Dockspace::revision()`) & independent timers (`FrameDemand`)**:
    - `revision.geometry`: topology/selection/zoom/bounds changed (pure `bring_floating_to_front` / `DockEvent::FloatingRaised` does **not** bump `geometry`, keeping background-float first clicks valid).

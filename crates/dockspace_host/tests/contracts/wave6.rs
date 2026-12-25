@@ -1569,15 +1569,8 @@ fn host_integration_guide_blueprints_compile_and_execute() {
                 session: self.session.session(),
                 instance: SurfaceInstance(MAIN_SURFACE, 1),
             };
-            {
+            if let Some(prev) = self.buffers.layout() {
                 let mut intents = Vec::new();
-                let prev = self.core.solve_frame_into(
-                    MAIN_SURFACE,
-                    bounds,
-                    direction,
-                    &DefaultMetrics,
-                    &mut self.buffers,
-                )?;
                 for &ev in events {
                     self.input.handle(
                         stamp,
@@ -1766,5 +1759,208 @@ fn host_integration_guide_blueprints_compile_and_execute() {
             docking_with_shift: false,
             supports_tear_off: false,
         }
+    );
+}
+
+#[cfg(feature = "chrome")]
+#[test]
+fn deep_audit_select_tab_focus_live_zoom_scroll_step_and_rebuild_effects() {
+    use dockspace_chrome::ChromeSurfaceState;
+    use dockspace_host::prelude::*;
+    use std::time::Duration;
+    let rect = |x, y, w, h| LogicalRect::new(x, y, w, h).unwrap();
+    // 1. P1-7 & P2: DockAction::SelectTab rejects hidden tab; FocusNavigator respects live zoom
+    //    even against a pre-zoom solved layout snapshot.
+    let left_root = RootId::const_new::<41>();
+    let surface = DockSurface::new(
+        MAIN_SURFACE,
+        DockRoot::new(MAIN_ROOT, DockNode::tabs([item(1), item(2)])),
+    )
+    .with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(left_root, DockNode::tabs([item(3)])),
+            180.0,
+        )
+        .with_open(true),
+    );
+    let mut ds =
+        Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default()).unwrap();
+    let tabs_node = ds.item_location(item(1)).unwrap().node;
+    ds.set_item_visibility(item(2), false).unwrap();
+    assert!(!DockAction::SelectTab(tabs_node, TabKey::Item(item(2))).eligible(&ds, None));
+    ds.set_item_visibility(item(2), true).unwrap();
+    assert!(DockAction::SelectTab(tabs_node, TabKey::Item(item(2))).eligible(&ds, None));
+
+    let pre_zoom = ds
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 900.0, 600.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    ds.zoom(MAIN_SURFACE, ZoomTarget::Item(item(1))).unwrap();
+    let nav = FocusNavigator {
+        core: &ds,
+        layout: &pre_zoom,
+    };
+    assert_eq!(
+        nav.resolve(Some(tabs_node), FocusCommand::FocusNextTab),
+        None
+    );
+    assert_eq!(
+        nav.resolve(Some(tabs_node), FocusCommand::FocusPrevTab),
+        None
+    );
+    assert_eq!(
+        nav.resolve(Some(tabs_node), FocusCommand::FocusNextRegion),
+        None
+    );
+    assert_eq!(
+        nav.resolve(Some(tabs_node), FocusCommand::FocusPrevRegion),
+        None
+    );
+
+    // 2. P2: ChromeInputStateMachine sanitizes non-finite/non-positive scroll_step.
+    let mut machine = ChromeInputStateMachine::new(ChromeInputConfig {
+        scroll_step: f64::NAN,
+        ..ChromeInputConfig::default()
+    });
+    let mut chrome = ChromeSurfaceState::default();
+    let ds_narrow = Dockspace::from_layout(
+        DockLayout::single(DockNode::tabs([item(1), item(2), item(3), item(4)])),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let narrow_layout = ds_narrow
+        .solve(
+            MAIN_SURFACE,
+            rect(0.0, 0.0, 220.0, 200.0),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    let narrow_node = narrow_layout.all_tabs().next().unwrap().node;
+    let narrow_header = narrow_layout
+        .tabs(narrow_node)
+        .unwrap()
+        .header_bounds
+        .unwrap();
+    let narrow_strip = dockspace_chrome::TabStripRequest::new(
+        narrow_header,
+        &narrow_layout.tabs(narrow_node).unwrap().members,
+    )
+    .config(dockspace_chrome::TabStripConfig {
+        min_tab_width: 80.0,
+        max_tab_width: 80.0,
+        ..dockspace_chrome::TabStripConfig::default()
+    })
+    .solve(|_| dockspace_chrome::TabMeasurement::new(70.0));
+    let fwd = narrow_strip.scroll_forward.expect("scroll forward button");
+    chrome.set_strip(MAIN_SURFACE, narrow_node, narrow_strip);
+    let stamp = SessionStamp {
+        session: HostSession::default(),
+        instance: SurfaceInstance(MAIN_SURFACE, 1),
+    };
+    let mut intents = Vec::new();
+    let down = PointerSample {
+        point: fwd.center(),
+        now: Duration::from_millis(10),
+    };
+    machine.handle(
+        stamp,
+        &mut chrome,
+        &narrow_layout,
+        dockspace_chrome::SurfaceHitOptions::default(),
+        ChromeEvent::Down(Button::Primary, down, Some(1)),
+        &mut intents,
+    );
+    machine.handle(
+        stamp,
+        &mut chrome,
+        &narrow_layout,
+        dockspace_chrome::SurfaceHitOptions::default(),
+        ChromeEvent::Up(
+            Button::Primary,
+            PointerSample {
+                point: fwd.center(),
+                now: Duration::from_millis(20),
+            },
+        ),
+        &mut intents,
+    );
+    assert!(chrome.scroll_offset(narrow_node) > 0.0);
+
+    // 3. P2: ReconcilePlan::rebuild_effects skips CloseSurface for rebound surfaces and deduplicates.
+    let pop = SurfaceId::const_new::<9>();
+    let gone = SurfaceId::const_new::<10>();
+    let mut ds_pop = Dockspace::from_layout(
+        DockLayout::new([
+            DockSurface::new(
+                MAIN_SURFACE,
+                DockRoot::new(MAIN_ROOT, DockNode::pane(item(1))),
+            ),
+            DockSurface::new(
+                pop,
+                DockRoot::new(RootId::const_new::<90>(), DockNode::pane(item(2))),
+            ),
+        ])
+        .unwrap(),
+        DockPolicy::default(),
+    )
+    .unwrap();
+    let delivered = |title| DeliveredWindow {
+        mount: (),
+        title,
+        title_item: None,
+        placement: None,
+    };
+    let slots = [
+        ExistingWindowSlot {
+            instance: SurfaceInstance(pop, 1),
+            kind: dockspace::SurfaceKind::PopOut,
+            state: WindowSlotState::Ready,
+            handle: delivered(None),
+        },
+        // Duplicate slot for the same rebound pop-out surface.
+        ExistingWindowSlot {
+            instance: SurfaceInstance(pop, 2),
+            kind: dockspace::SurfaceKind::PopOut,
+            state: WindowSlotState::Opening,
+            handle: delivered(None),
+        },
+        // Duplicate vanished slots for `gone`.
+        ExistingWindowSlot {
+            instance: SurfaceInstance(gone, 3),
+            kind: dockspace::SurfaceKind::PopOut,
+            state: WindowSlotState::Ready,
+            handle: delivered(None),
+        },
+        ExistingWindowSlot {
+            instance: SurfaceInstance(gone, 4),
+            kind: dockspace::SurfaceKind::PopOut,
+            state: WindowSlotState::Closing,
+            handle: delivered(None),
+        },
+    ];
+    let plan = ReconcilePlan::diff(&ds_pop, slots);
+    let mut queue = Vec::new();
+    plan.rebuild_effects(&mut ds_pop, &mut queue);
+    assert!(
+        !queue.iter().any(
+            |e| matches!(e, dockspace::DockEffect::CloseSurface { surface } if *surface == pop)
+        ),
+        "rebound surface must not receive CloseSurface from duplicate retired slot"
+    );
+    assert_eq!(
+        queue
+            .iter()
+            .filter(
+                |e| matches!(e, dockspace::DockEffect::CloseSurface { surface } if *surface == gone)
+            )
+            .count(),
+        1,
+        "CloseSurface effects must be deduplicated"
     );
 }

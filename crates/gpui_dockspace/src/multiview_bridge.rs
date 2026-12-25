@@ -362,7 +362,9 @@ impl DockWorkspace {
                 continue;
             };
             slot.frame = None;
-            slot.layout = None;
+            if let Some(prev) = slot.layout.take().and_then(Rc::into_inner) {
+                slot.buffers.recycle_layout(prev);
+            }
             slot.apply_queued = false;
             slot.activate = false;
             slot.pending_focus = None;

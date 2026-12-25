@@ -620,6 +620,8 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         last.gap = 0.0;
     }
     let main_root = surface.main_root.and_then(|id| tree.roots.get(&id));
+    let (has_grid, has_auto_grid) =
+        main_root.map_or((false, false), |root| subtree_grid_flags(tree, root.node));
     let mut measure = MainMeasure {
         tree,
         policy,
@@ -628,19 +630,8 @@ pub(crate) fn solve_edge_dock_budget<'a>(
         root: main_root,
         metrics,
         frozen_grids: &frozen.grids,
-        has_grid: tree
-            .nodes
-            .values()
-            .any(|n| matches!(n.kind, NodeKind::Grid { .. })),
-        has_auto_grid: tree.nodes.values().any(|n| {
-            matches!(
-                n.kind,
-                NodeKind::Grid {
-                    shape: GridShape::Auto,
-                    ..
-                }
-            )
-        }),
+        has_grid,
+        has_auto_grid,
         scratch,
     };
 
@@ -739,6 +730,56 @@ fn negotiate_drawers<'a>(
     }
     measure.demand(fit.partition.main_bounds);
     Ok((fit, min_required_size, auto_collapsed))
+}
+
+fn subtree_grid_flags(tree: &WorkspaceTree, node_id: NodeId) -> (bool, bool) {
+    let Some(node) = tree.nodes.get(&node_id) else {
+        return (false, false);
+    };
+    match &node.kind {
+        NodeKind::Pane { .. } => (false, false),
+        NodeKind::Tabs { children, .. } => {
+            let mut flags = (false, false);
+            for entry in children {
+                if let crate::ids::TabKey::Layout(sub) = entry.key {
+                    let (g, a) = subtree_grid_flags(tree, sub);
+                    flags.0 |= g;
+                    flags.1 |= a;
+                    if flags.0 && flags.1 {
+                        break;
+                    }
+                }
+            }
+            flags
+        }
+        NodeKind::Split { children, .. } => {
+            let mut flags = (false, false);
+            for child in children {
+                let (g, a) = subtree_grid_flags(tree, child.node);
+                flags.0 |= g;
+                flags.1 |= a;
+                if flags.0 && flags.1 {
+                    break;
+                }
+            }
+            flags
+        }
+        NodeKind::Grid {
+            shape, children, ..
+        } => {
+            let mut has_auto = matches!(shape, GridShape::Auto);
+            if !has_auto {
+                for &child in children {
+                    let (_, a) = subtree_grid_flags(tree, child);
+                    if a {
+                        has_auto = true;
+                        break;
+                    }
+                }
+            }
+            (true, has_auto)
+        }
+    }
 }
 
 // Carve in physical directions. Both the static solve and animated frames share this partition.

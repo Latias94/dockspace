@@ -337,8 +337,6 @@ impl<'a> PopupMenuRequest<'a> {
         let mut rows = Vec::with_capacity(count);
         for (row_index, (member_ordinal, member)) in visible.enumerate() {
             let y = viewport.y() + row_index as f64 * row_height - scroll_offset;
-            let bounds =
-                LogicalRect::new(viewport.x(), y, viewport.width(), row_height).unwrap_or(viewport);
             let input = measure(member).normalized();
             let pad = config.row_horizontal_padding;
             let spec = ContentSlotSpec::default()
@@ -346,13 +344,29 @@ impl<'a> PopupMenuRequest<'a> {
                 .with_leading(input.leading_extent, config.leading_slot_spacing)
                 .with_status(input.status_extent, config.status_slot_spacing)
                 .with_trailing(input.trailing_extent, config.trailing_inset);
+            let (bounds, visible_bounds, slots) =
+                if let Ok(rect) = LogicalRect::new(viewport.x(), y, viewport.width(), row_height) {
+                    (
+                        rect,
+                        rect.intersect(viewport),
+                        solve_content_slots(rect, viewport, self.direction, spec),
+                    )
+                } else {
+                    let fallback =
+                        LogicalRect::new(viewport.x(), viewport.y(), 0.0, 0.0).unwrap_or(viewport);
+                    (
+                        fallback,
+                        None,
+                        solve_content_slots(fallback, fallback, self.direction, spec),
+                    )
+                };
             rows.push(SolvedPopupRow {
                 key: member.key,
                 member_ordinal,
                 row_index,
                 bounds,
-                visible_bounds: bounds.intersect(viewport),
-                slots: solve_content_slots(bounds, viewport, self.direction, spec),
+                visible_bounds,
+                slots,
                 closable: input.closable && !member.pinned,
                 selected: member.selected,
                 pinned: member.pinned,
