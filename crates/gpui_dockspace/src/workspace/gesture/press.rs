@@ -8,7 +8,7 @@ use gpui::{App, Context, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Poin
 use super::window_point;
 use crate::element::local_point;
 use crate::multiview_bridge::Stamp;
-use crate::workspace::DockWorkspace;
+use crate::workspace::{DockWorkspace, PanelIdentity};
 
 const SLOP: SlopMetric = SlopMetric::Chebyshev(5.0);
 
@@ -25,12 +25,42 @@ pub(crate) struct TabTarget {
     pub(crate) stamp: Stamp,
     pub(crate) node: NodeId,
     pub(crate) part: TabPressPart,
+    panel: Option<PanelIdentity>,
 }
 
 impl TabTarget {
+    pub(crate) fn new(ws: &DockWorkspace, stamp: Stamp, node: NodeId, part: TabPressPart) -> Self {
+        let key = match part {
+            TabPressPart::Body(key) | TabPressPart::Close(key) | TabPressPart::PopupClose(key) => {
+                Some(key)
+            }
+            TabPressPart::Header(key) => key,
+        };
+        let item = key.and_then(TabKey::item);
+        Self {
+            stamp,
+            node,
+            part,
+            panel: item.and_then(|item| ws.panel_identity(item)),
+        }
+    }
+
+    pub(crate) fn covers(self, ws: &DockWorkspace, item: dockspace::ItemId) -> bool {
+        match self.part {
+            TabPressPart::Body(key) | TabPressPart::Close(key) | TabPressPart::PopupClose(key) => {
+                key.item() == Some(item)
+                    || key
+                        .layout_node()
+                        .is_some_and(|node| ws.contains_item(node, item))
+            }
+            TabPressPart::Header(_) => ws.contains_item(self.node, item),
+        }
+    }
+
     pub(crate) fn accepts_second_click(self, previous: Self) -> bool {
         self.stamp == previous.stamp
             && self.node == previous.node
+            && self.panel == previous.panel
             && (self.part == previous.part
                 // Revealing the selected tab can move its close slot under the pointer.
                 || matches!(
@@ -46,6 +76,9 @@ impl TabTarget {
         let Some(bar) = frame.tabs.iter().find(|bar| bar.node == self.node) else {
             return false;
         };
+        if self != Self::new(ws, self.stamp, self.node, self.part) {
+            return false;
+        }
         match self.part {
             TabPressPart::Body(key) | TabPressPart::Close(key) => {
                 bar.is_tab_visible(&frame.chrome, key) && ws.visible_tab(self.node, key)

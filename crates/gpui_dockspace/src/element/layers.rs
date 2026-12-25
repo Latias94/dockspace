@@ -26,13 +26,15 @@ impl Painter<'_> {
                         clip,
                     );
                 }
-                clip
+                Some(clip)
             } else if cards {
                 self.card(tabs.bounds, clip)
             } else {
-                clip
+                Some(clip)
             };
-            self.tabs(tabs, clip, owner, drawer, overlay);
+            if let Some(clip) = clip {
+                self.tabs(tabs, clip, owner, drawer, overlay);
+            }
         }
         for pane in &tree.panes {
             let Some(pane_clip) = pane.clip_bounds.intersect(clip) else {
@@ -52,11 +54,11 @@ impl Painter<'_> {
                     self.card(pane.layout_bounds, pane_clip)
                 }
             } else {
-                pane_clip
+                Some(pane_clip)
             };
-            if clip.width() <= 0.0 || clip.height() <= 0.0 {
+            let Some(clip) = clip else {
                 continue;
-            }
+            };
             let ws = self.workspace.read(self.cx);
             let element = if ws.windows.reserves_panel(pane.item) {
                 self.skin.render_hint(DockHint::DraggingOut, &self.style)
@@ -150,12 +152,20 @@ impl Painter<'_> {
                 );
             }
             if (hovered || active)
-                && let Some(hit) = splitter.hit_bounds.intersect(clip)
+                && let Some(pill) = splitter.pill_bounds(
+                    if active {
+                        f64::from(self.style.metrics.splitter_pill_active_length)
+                    } else {
+                        f64::from(self.style.metrics.splitter_pill_hover_length)
+                    },
+                    f64::from(self.style.metrics.splitter_pill_thickness),
+                )
+                && let Some(hit) = pill.intersect(clip)
             {
                 self.draw(
                     self.skin
                         .render_splitter(splitter.axis, hovered, active, &self.style),
-                    splitter.hit_bounds,
+                    pill,
                     hit,
                 );
             }
@@ -192,7 +202,7 @@ impl Painter<'_> {
     pub(super) fn drawer(&mut self, dock: &SolvedEdgeDock, layout: &SurfaceLayout) {
         let owner = dock.owner();
         self.drop_plane(dock.bounds, owner, HitboxBehavior::BlockMouse);
-        let clip = if dock.is_island() {
+        if dock.is_island() {
             // Paint the island shadow against the full surface plane so `shadow_lg` is not hard-clipped
             // by `padded_bounds`, while keeping the drawer's child tree clipped inside the island card.
             self.draw(
@@ -201,16 +211,20 @@ impl Painter<'_> {
                 dock.bounds,
                 layout.bounds,
             );
+        }
+        let clip = if dock.is_island() && dock.open {
             card_clip(dock.bounds, layout.padded_bounds)
         } else {
-            dock.bounds
+            Some(dock.bounds)
         };
-        if let Some(tree) = layout.owner_tree(owner) {
+        if let Some(tree) = layout.owner_tree(owner)
+            && let Some(clip) = clip
+        {
             self.tree(tree, clip, owner, Some(dock), layout.overlay.as_ref());
         }
         let strip = dock
             .collapsed_strip_bounds
-            .and_then(|bounds| bounds.intersect(clip))
+            .and_then(|bounds| clip.and_then(|clip| bounds.intersect(clip)))
             .map(|bounds| {
                 SolvedEdgeStrip::solve(
                     bounds,
@@ -250,7 +264,7 @@ impl Painter<'_> {
                 &self.style,
             );
             let strip_button = self.button(
-                format!("drawer-{:?}", dock.side).into(),
+                format!("drawer-{:?}", dock.side),
                 Some(tooltip),
                 content,
                 dock.can_expand(),
@@ -287,6 +301,7 @@ impl Painter<'_> {
         }
         if dock.open
             && strip.is_none()
+            && let Some(clip) = clip
             && !dock.tree.as_ref().is_some_and(|tree| {
                 tree.tabs.iter().any(|tabs| {
                     layout
@@ -330,7 +345,7 @@ impl Painter<'_> {
         );
         self.hitbox(rect, HitboxBehavior::BlockMouse);
         let button = self.pill_button(
-            format!("drawer-mode-{:?}", dock.side).into(),
+            format!("drawer-mode-{:?}", dock.side),
             Some(label),
             div()
                 .size_full()
@@ -361,7 +376,7 @@ impl Painter<'_> {
         );
     }
 
-    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect) -> LogicalRect {
+    fn card(&mut self, bounds: LogicalRect, clip: LogicalRect) -> Option<LogicalRect> {
         self.draw(
             self.skin
                 .render_container_frame(ContainerFrameKind::Card, &self.style),
@@ -511,10 +526,10 @@ impl Painter<'_> {
     }
 }
 
-fn card_clip(bounds: LogicalRect, clip: LogicalRect) -> LogicalRect {
+fn card_clip(bounds: LogicalRect, clip: LogicalRect) -> Option<LogicalRect> {
     bounds
         .inset(dockspace::EdgeInsets::uniform(2.0))
         .ok()
         .and_then(|inner| inner.intersect(clip))
-        .unwrap_or(clip)
+        .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
 }

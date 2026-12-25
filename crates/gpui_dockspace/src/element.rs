@@ -1,6 +1,6 @@
 use dockspace_chrome::{
-    AutoScrollConfig, AutoScrollStep, ChromeSurfaceState, MeasuredTabStrip, SurfaceHitKind,
-    SurfaceHitOptions,
+    AutoScrollConfig, AutoScrollStep, ChromeSurfaceState, MeasuredTabStrip, SolvedSurfaceFallback,
+    SurfaceHitKind, SurfaceHitOptions,
 };
 use dockspace_host::actions::DockAction;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use std::time::Duration;
 use dockspace::{
     ActiveResizeTarget, CloseScope, DragSource, FloatingId, ItemId, LayoutDirection, LogicalPoint,
     LogicalRect, NodeId, SolvedEdgeDock, SolvedFloating, SolvedOverlay, SolvedTabs, SolvedTree,
-    SurfaceHitOwner, SurfaceId, SurfaceLayout, TabKey, TabMemberInfo,
+    SurfaceHitOwner, SurfaceId, SurfaceLayout, TabKey, TabMemberInfo, ZoomTarget,
 };
 use dockspace_chrome::{
     HeaderActionId, HeaderActionSlot, SolvedEdgeStrip, SolvedHeader, SolvedTabItem, SolvedTabStrip,
@@ -98,7 +98,6 @@ pub(crate) struct FrameGeometry {
     pub(crate) focus: FocusHandle,
     pub(crate) tabs: Vec<TabBar>,
     pub(crate) chrome: ChromeSurfaceState,
-    has_tab_header: bool,
     menu_anchors: Vec<(MenuKind, LogicalRect, Hitbox)>,
     floating_grips: Vec<(FloatingId, LogicalRect)>,
     surface: SurfaceId,
@@ -238,7 +237,7 @@ impl FrameGeometry {
 #[derive(Clone, PartialEq)]
 enum Action {
     Dock(DockAction),
-    SurfaceUnzoomFallback(SurfaceId),
+    SurfaceUnzoomFallback(SurfaceId, ZoomTarget),
     ToggleZoom(NodeId),
     Scroll(NodeId, f64, f64),
     Menu(MenuKind, LogicalRect),
@@ -314,44 +313,31 @@ impl Action {
                     let _ = ws.edit(cx, |core| core.set_edge_dock_mode(surface, side, mode));
                 }
             },
-            Self::SurfaceUnzoomFallback(surface) => {
-                if ws.surface_unzoom_fallback_policy()
-                    != crate::SurfaceUnzoomFallbackPolicy::Builtin
-                    || !ws.core.can_unzoom(surface)
-                {
+            Self::SurfaceUnzoomFallback(surface, target) => {
+                if !ws.can_restore_fallback(surface, target) {
                     return;
                 }
-                if ws.surface_unzoom_handler.is_some() {
+                if ws.surface_unzoom_handler.is_none() {
+                    let _ = ws.edit(cx, |core| core.unzoom(surface));
+                } else {
                     let weak = cx.weak_entity();
                     window.defer(cx, move |window, cx| {
                         let Some(workspace) = weak.upgrade() else {
                             return;
                         };
-                        let live = workspace.read_with(cx, |ws, _| {
-                            (session.matches(ws, window)
-                                && ws.surface_unzoom_fallback_policy()
-                                    == crate::SurfaceUnzoomFallbackPolicy::Builtin
-                                && ws.core.can_unzoom(surface))
-                            .then(|| ws.surface_unzoom_handler.clone())
-                        });
-                        if let Some(handler) = live {
-                            if let Some(callback) = handler {
-                                callback(surface, window, cx);
-                            } else {
-                                workspace.update(cx, |ws, cx| {
-                                    if session.matches(ws, window)
-                                        && ws.surface_unzoom_fallback_policy()
-                                            == crate::SurfaceUnzoomFallbackPolicy::Builtin
-                                        && ws.core.can_unzoom(surface)
-                                    {
-                                        let _ = ws.edit(cx, |core| core.unzoom(surface));
-                                    }
-                                });
-                            }
+                        let ws = workspace.read(cx);
+                        if !session.matches(ws, window) || !ws.can_restore_fallback(surface, target)
+                        {
+                            return;
+                        }
+                        if let Some(callback) = ws.surface_unzoom_handler.clone() {
+                            callback(surface, window, cx);
+                        } else {
+                            workspace.update(cx, |ws, cx| {
+                                let _ = ws.edit(cx, |core| core.unzoom(surface));
+                            });
                         }
                     });
-                } else {
-                    let _ = ws.edit(cx, |core| core.unzoom(surface));
                 }
             }
             Self::ToggleZoom(node) => ws.toggle_zoom(stamp.surface, node, cx),
@@ -471,14 +457,11 @@ impl Painter<'_> {
         self.painting.resize.push((control, hitbox));
     }
 
-    fn tab_target(&mut self, node: NodeId, part: TabPressPart, bounds: LogicalRect) {
-        let target = TabTarget {
-            stamp: self.session.stamp,
-            node,
-            part,
-        };
+    fn tab_target(&mut self, node: NodeId, part: TabPressPart, bounds: LogicalRect) -> TabTarget {
+        let target = TabTarget::new(self.workspace.read(self.cx), self.session.stamp, node, part);
         let hitbox = self.hitbox(bounds, HitboxBehavior::Normal);
         self.painting.tab_targets.push((target, hitbox));
+        target
     }
 
     fn fill(&mut self, color: gpui::Hsla, bounds: LogicalRect, clip: LogicalRect) {
@@ -487,7 +470,7 @@ impl Painter<'_> {
         }
     }
 
-    fn compose(&mut self, layout: &SurfaceLayout) {
+    fn compose(&mut self, layout: &SurfaceLayout, fallback: Option<&SolvedSurfaceFallback>) {
         let plane = layout.bounds;
         // Each layer's drop hitbox goes behind its own panes as well as layers drawn above it.
         let dragging = self.workspace.read(self.cx).core.active_drag_source();
@@ -504,7 +487,7 @@ impl Painter<'_> {
                 if dragging != Some(DragSource::Floating(floating.id))
                     && dragging != Some(DragSource::Root(floating.root))
                 {
-                    self.floating(floating, layout.padded_bounds, layout.overlay.as_ref());
+                    self.floating(floating, layout.bounds, layout.overlay.as_ref());
                     self.layer_overlays(layout, layer.owner);
                 }
                 continue;
@@ -531,64 +514,10 @@ impl Painter<'_> {
                     );
                 }
             }
-            self.layer_overlays(layout, SurfaceHitOwner::Main);
-        }
-        let mut buttons = Vec::new();
-        let has_dock_back = {
-            let ws = self.workspace.read(self.cx);
-            if !self.frame.has_tab_header && ws.is_pop_out(self.session.stamp.surface) {
-                buttons.push((
-                    HeaderActionId::DockBack,
-                    (
-                        DockIcon::DockBack,
-                        self.style.labels.dock_back_to_main.clone(),
-                        ws.can_dock_surface_back(self.session.stamp.surface),
-                        Action::Dock(DockAction::DockPopOutBack(self.session.stamp.surface)),
-                    ),
-                ));
-                true
-            } else {
-                false
+            if let Some(fallback) = fallback {
+                self.surface_controls(layout, fallback);
             }
-        };
-        let has_unzoom = layout.surface_unzoom_fallback_bounds().is_some();
-        if has_unzoom {
-            buttons.push((
-                HeaderActionId::Zoom,
-                (
-                    DockIcon::Minimize,
-                    self.style.labels.unzoom.clone(),
-                    true,
-                    Action::SurfaceUnzoomFallback(self.session.stamp.surface),
-                ),
-            ));
-        }
-        if let Some((solved, pill)) = solve_surface_fallback_pill(
-            layout,
-            self.style.metrics.tab_bar_height,
-            has_dock_back,
-            has_unzoom,
-        ) {
-            self.hitbox(pill, HitboxBehavior::BlockMouse);
-            self.draw(
-                div()
-                    .size_full()
-                    .rounded_full()
-                    .bg(self.style.theme.drawers.mode_pill_bg)
-                    .border_1()
-                    .border_color(self.style.theme.drawers.mode_pill_border)
-                    .into_any_element(),
-                pill,
-                layout.main_bounds,
-            );
-            self.header_controls_rounded(
-                &solved,
-                layout.main_bounds,
-                SurfaceHitOwner::Main,
-                buttons,
-                "surface",
-                true,
-            );
+            self.layer_overlays(layout, SurfaceHitOwner::Main);
         }
         if let Some(menu) =
             self.workspace.read(self.cx).menu.clone().filter(|menu| {
@@ -599,83 +528,82 @@ impl Painter<'_> {
         }
         self.overlays(layout);
     }
-}
 
-pub(crate) fn solve_surface_fallback_pill(
-    layout: &SurfaceLayout,
-    tab_bar_height: f32,
-    has_dock_back: bool,
-    has_unzoom: bool,
-) -> Option<(SolvedHeader, LogicalRect)> {
-    if !has_dock_back && !has_unzoom {
-        return None;
-    }
-    let height = f64::from(tab_bar_height)
-        .max(24.0)
-        .min(layout.main_bounds.height());
-    if !(layout.main_bounds.width() > 0.0 && height > 0.0) {
-        return None;
-    }
-    let rect = LogicalRect::new(
-        layout.main_bounds.x(),
-        layout.main_bounds.y(),
-        layout.main_bounds.width(),
-        height,
-    )
-    .ok()?;
-    let count = usize::from(has_dock_back) + usize::from(has_unzoom);
-    let width = (rect.width() / count as f64).clamp(1.0, CONTROL_WIDTH);
-    let mut slots = Vec::with_capacity(count);
-    if has_dock_back {
-        slots.push(dockspace_chrome::HeaderActionSlot::new(
-            HeaderActionId::DockBack,
-            width,
-            1,
-        ));
-    }
-    if has_unzoom {
-        // Restore/Unzoom strictly outranks DockBack when horizontal space only fits one button.
-        slots.push(dockspace_chrome::HeaderActionSlot::new(
-            HeaderActionId::Zoom,
-            width,
-            2,
-        ));
-    }
-    let solved =
-        dockspace_chrome::SolvedHeader::solve(rect, layout.direction, 0.0, 0.0, &[], &slots);
-    let mut pill_bounds: Option<(f64, f64, f64, f64)> = None;
-    for slot in &solved.trailing_actions {
-        if let Some(visible) = slot.bounds.intersect(layout.main_bounds) {
-            pill_bounds = Some(match pill_bounds {
-                Some((min_x, min_y, max_x, max_y)) => (
-                    min_x.min(visible.x()),
-                    min_y.min(visible.y()),
-                    max_x.max(visible.max().x()),
-                    max_y.max(visible.max().y()),
+    fn surface_controls(&mut self, layout: &SurfaceLayout, fallback: &SolvedSurfaceFallback) {
+        let ws = self.workspace.read(self.cx);
+        let style = &self.style;
+        let surface = layout.surface;
+        let mut buttons = Vec::new();
+        if fallback.dock_back_bounds.is_some() {
+            buttons.push((
+                HeaderActionId::DockBack,
+                (
+                    DockIcon::DockBack,
+                    style.labels.dock_back_to_main.clone(),
+                    ws.can_dock_surface_back(surface),
+                    Action::Dock(DockAction::DockPopOutBack(surface)),
                 ),
-                None => (
-                    visible.x(),
-                    visible.y(),
-                    visible.max().x(),
-                    visible.max().y(),
-                ),
-            });
+            ));
         }
+        if fallback.unzoom_bounds.is_some()
+            && let Some(target) = layout.zoomed
+        {
+            buttons.push((
+                HeaderActionId::Zoom,
+                (
+                    DockIcon::Minimize,
+                    style.labels.unzoom.clone(),
+                    true,
+                    Action::SurfaceUnzoomFallback(surface, target),
+                ),
+            ));
+        }
+        self.hitbox(fallback.pill_bounds, HitboxBehavior::BlockMouse);
+        self.draw(
+            div()
+                .size_full()
+                .rounded_full()
+                .bg(self.style.theme.drawers.mode_pill_bg)
+                .border_1()
+                .border_color(self.style.theme.drawers.mode_pill_border)
+                .into_any_element(),
+            fallback.pill_bounds,
+            layout.main_bounds,
+        );
+        self.header_controls_rounded(
+            &fallback.header,
+            layout.main_bounds,
+            SurfaceHitOwner::Main,
+            buttons,
+            "surface",
+            true,
+        );
     }
-    let (min_x, min_y, max_x, max_y) = pill_bounds?;
-    let pill = LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y).ok()?;
-    Some((solved, pill))
 }
 
-pub(crate) fn surface_unzoom_fallback_bounds(
+pub(crate) struct SolvedFrame {
+    pub(crate) layout: Rc<SurfaceLayout>,
+    pub(crate) fallback: Option<SolvedSurfaceFallback>,
+}
+
+pub(crate) fn surface_fallback(
+    ws: &DockWorkspace,
     layout: &SurfaceLayout,
-    tab_bar_height: f32,
-    has_dock_back: bool,
-) -> Option<LogicalRect> {
-    if !layout.needs_surface_unzoom_fallback() {
-        return None;
-    }
-    solve_surface_fallback_pill(layout, tab_bar_height, has_dock_back, true).map(|(_, pill)| pill)
+) -> Option<SolvedSurfaceFallback> {
+    let has_dock_back =
+        ws.is_pop_out(layout.surface) && !layout.has_visible_non_floating_tab_header();
+    let has_unzoom = ws.surface_unzoom_fallback_policy()
+        == crate::SurfaceUnzoomFallbackPolicy::Builtin
+        && layout.needs_surface_unzoom_fallback();
+    let height = f64::from(ws.style.metrics.tab_bar_height).max(24.0);
+    SolvedSurfaceFallback::solve(
+        layout,
+        height,
+        CONTROL_WIDTH,
+        MIN_TITLE_BUTTON_WIDTH,
+        has_dock_back,
+        has_unzoom,
+    )
 }
 
 fn dirty_dot(style: &DockStyle) -> AnyElement {
@@ -774,7 +702,7 @@ impl Element for DockspaceElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Painting {
-        let Some(layout) = self
+        let Some(SolvedFrame { layout, fallback }) = self
             .workspace
             .update(cx, |ws, cx| ws.solve(self.stamp, bounds, window, cx))
         else {
@@ -825,7 +753,6 @@ impl Element for DockspaceElement {
                     surface: self.stamp.surface,
                     tabs: Vec::new(),
                     chrome: ChromeSurfaceState::default(),
-                    has_tab_header: false,
                     menu_anchors: Vec::new(),
                     floating_grips: Vec::new(),
                     planes: Vec::new(),
@@ -833,7 +760,7 @@ impl Element for DockspaceElement {
                     controls: Vec::new(),
                 },
             };
-            painter.compose(&layout);
+            painter.compose(&layout, fallback.as_ref());
             (painter.painting, painter.frame)
         });
         if !session.matches(self.workspace.read(cx), window) {
@@ -887,5 +814,85 @@ impl Element for DockspaceElement {
         if painting.animation {
             window.request_animation_frame();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockspace::{DockLayout, DockNode, DockPolicy, Dockspace, MAIN_SURFACE};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn wave3a_invalid_bounds_and_unreconciled_document_hide_old_geometry(cx: &mut TestAppContext) {
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let make_core = || {
+            Dockspace::from_layout(
+                DockLayout::single(DockNode::central_tabs([a, b])),
+                DockPolicy::default(),
+            )
+            .unwrap()
+        };
+        let workspace = cx.new(|cx| DockWorkspace::new(make_core(), cx));
+        let handle = cx.open_window(size(px(400.), px(300.)), |_, cx| {
+            crate::DockSurfaceView::new(workspace.clone(), cx)
+        });
+        let mut ui = VisualTestContext::from_window(handle.into(), cx);
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            workspace.update(cx, |ws, cx| {
+                let stamp = ws.window_stamp(window).unwrap();
+                assert!(ws.tab_bounds(MAIN_SURFACE, b.into()).is_some());
+                let original = std::mem::replace(&mut ws.core, make_core());
+                assert!(ws.last_layout(MAIN_SURFACE).is_none());
+                assert!(ws.surface_origin(MAIN_SURFACE).is_none());
+                assert!(ws.tab_bounds(MAIN_SURFACE, b.into()).is_none());
+                assert!(!ws.focus_last_tab(MAIN_SURFACE, cx));
+                ws.core = original;
+                assert!(ws.tab_bounds(MAIN_SURFACE, b.into()).is_some());
+                let invalid = Bounds::new(Point::default(), size(px(-1.), px(300.)));
+                assert!(ws.solve(stamp, invalid, window, cx).is_none());
+                assert!(ws.last_layout(MAIN_SURFACE).is_none());
+                assert!(ws.frame(stamp).is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn wave3a_deferred_restore_rechecks_zoom_after_dispatch(cx: &mut TestAppContext) {
+        let a = ItemId::const_new::<1>();
+        let b = ItemId::const_new::<2>();
+        let mut core = Dockspace::from_layout(
+            DockLayout::single(DockNode::central_tabs([a, b])),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        core.zoom(MAIN_SURFACE, ZoomTarget::Item(a)).unwrap();
+        let workspace = cx.new(|cx| DockWorkspace::new(core, cx));
+        let handle = cx.open_window(size(px(400.), px(300.)), |_, cx| {
+            crate::DockSurfaceView::new(workspace.clone(), cx)
+        });
+        let mut ui = VisualTestContext::from_window(handle.into(), cx);
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            workspace.update(cx, |ws, cx| {
+                let stamp = ws.window_stamp(window).unwrap();
+                let session = ws.window_session(stamp);
+                let target = ZoomTarget::Item(a);
+                assert!(ws.can_restore_fallback(MAIN_SURFACE, target));
+                ws.on_surface_unzoom(|_, _, _| panic!("stale restore handler"));
+                let action = Action::SurfaceUnzoomFallback(MAIN_SURFACE, target);
+                action.run(session, ws, window, cx);
+                ws.edit(cx, |core| core.zoom(MAIN_SURFACE, ZoomTarget::Item(b)))
+                    .unwrap();
+                action.run(session, ws, window, cx);
+            });
+        });
+        ui.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.core.zoomed(MAIN_SURFACE)),
+            Some(ZoomTarget::Item(b))
+        );
     }
 }

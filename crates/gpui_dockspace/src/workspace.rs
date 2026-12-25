@@ -23,11 +23,11 @@ use dockspace::{
 };
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, EventEmitter, Pixels, Point, SharedString,
-    Subscription, Task, Window,
+    Subscription, Task, WeakEntity, Window,
 };
 
 use crate::element::{FrameGeometry, Menu, intercept_menu_key};
-use crate::multiview_bridge::{Stamp, WindowRegistry, relative_pop_out};
+use crate::multiview_bridge::{Stamp, WindowRegistry, WindowSlot, relative_pop_out};
 use crate::{
     AnyDockPanel, DefaultGpuiDockSkin, DesiredPlacement, DockChromeMetrics, DockChromeSkin,
     DockPanel, DockSkinLabels, DockStyle, DockStylePatch, DockTheme, DockThemePatch,
@@ -79,6 +79,13 @@ impl LayoutMetrics for Metrics<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PanelIdentity {
+    item: ItemId,
+    generation: u64,
+    entity: Option<gpui::EntityId>,
+}
+
 #[derive(Default)]
 struct TabScroll {
     offset: f64,
@@ -90,6 +97,7 @@ struct TabScroll {
 /// Subscribe to [`DockEvent`] to observe layout edits and recorded native viewport changes.
 /// Use [`Self::edit`] for core operations without a dedicated GPUI method.
 pub struct DockWorkspace {
+    weak: WeakEntity<Self>,
     pub(crate) core: Dockspace,
     pub(crate) session: SessionState,
     pub(crate) gestures: GestureCoordinator,
@@ -165,6 +173,7 @@ impl DockWorkspace {
         core.config_mut().floating_title_height = f64::from(style.metrics.floating_title_height);
         core.emit_open_pop_out_effects();
         let workspace = Self {
+            weak: cx.weak_entity(),
             windows: WindowRegistry::new(core.primary_surface()),
             session: SessionState::new(&core),
             gestures: GestureCoordinator::default(),
@@ -349,6 +358,31 @@ impl DockWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn contains_item(&self, node: NodeId, item: ItemId) -> bool {
+        self.core
+            .any_in_scope(CloseScope::Node(node), |id| id == item)
+            .unwrap_or(false)
+    }
+
+    fn invalidate_panel_input(&mut self, item: ItemId, cx: &mut Context<Self>) {
+        if self
+            .press
+            .captured()
+            .into_iter()
+            .chain(self.press.last_click())
+            .any(|press| press.tab.is_some_and(|tab| tab.covers(self, item)))
+        {
+            self.press.cancel();
+        }
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.covers(self, item))
+        {
+            self.clear_menu(cx);
+        }
+    }
+
     /// Registers a panel at its stable layout item ID.
     pub fn register_panel<P: DockPanel>(
         &mut self,
@@ -369,19 +403,20 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) {
         let entity = panel.view().entity_id();
+        let previous = self.panels.get(&item).map(|old| old.view().entity_id());
         let mut renewed = false;
+        if previous != Some(entity) {
+            self.invalidate_panel_input(item, cx);
+            if previous.is_some() {
+                renewed = self.core.renew_item_instance(item);
+            }
+        }
         if let Some(moved_from) = self.panels.iter().find_map(|(&id, current)| {
             (id != item && current.view().entity_id() == entity).then_some(id)
         }) {
+            self.invalidate_panel_input(moved_from, cx);
             self.panels.remove(&moved_from);
             renewed |= self.core.renew_item_instance(moved_from);
-        }
-        if self
-            .panels
-            .get(&item)
-            .is_some_and(|existing| existing.view().entity_id() != entity)
-        {
-            renewed |= self.core.renew_item_instance(item);
         }
         self.panel_observations
             .retain(|item, _| self.panels.contains_key(item));
@@ -405,6 +440,7 @@ impl DockWorkspace {
         let panel = self.panels.remove(&item);
         self.panel_observations.remove(&item);
         if panel.is_some() {
+            self.invalidate_panel_input(item, cx);
             self.refresh_derived_titles(cx);
             self.core.renew_item_instance(item);
             if self.cancel_stale_primary_close() {
@@ -455,10 +491,7 @@ impl DockWorkspace {
             self.core.config_mut().floating_title_height =
                 f64::from(self.style.metrics.floating_title_height);
             for slot in self.windows.slots.values_mut() {
-                if let Some(prev) = slot.layout.take().and_then(Rc::into_inner) {
-                    slot.buffers.recycle_layout(prev);
-                }
-                slot.frame = None;
+                slot.clear_geometry();
             }
             self.flush_effects(cx);
         } else {
@@ -624,41 +657,47 @@ impl DockWorkspace {
         self.desktop_sampler.is_some() || crate::multiview_bridge::native_tear_off(window)
     }
 
+    fn live_slot(&self, surface: SurfaceId) -> Option<&WindowSlot> {
+        if !self.session.is_current(&self.core) {
+            return None;
+        }
+        self.windows
+            .slots
+            .get(&surface)
+            .filter(|slot| !slot.closing())
+    }
+
     /// Returns the newest successfully solved frame for an open, non-closing surface in the
     /// current workspace session.
     pub fn last_layout(&self, surface: SurfaceId) -> Option<&SurfaceLayout> {
-        if !self.session.is_current(&self.core) {
-            return None;
-        }
-        let slot = self.windows.slots.get(&surface)?;
-        if slot.closing() {
-            return None;
-        }
-        slot.layout.as_deref()
+        self.live_slot(surface)?.layout.as_deref()
     }
 
-    /// Returns the latest window-local origin of the mounted surface element, if open.
+    /// Returns the window-local origin published with the latest solved layout, even during prepaint.
     #[must_use]
     pub fn surface_origin(&self, surface: SurfaceId) -> Option<gpui::Point<Pixels>> {
-        if !self.session.is_current(&self.core) {
-            return None;
-        }
-        let slot = self.windows.slots.get(&surface)?;
-        if slot.closing() {
-            return None;
-        }
-        Some(slot.frame.as_ref()?.bounds.origin)
+        let slot = self.live_slot(surface)?;
+        slot.layout.as_ref().map(|_| slot.origin)
     }
 
-    /// Returns the window-space bounds occupied by the built-in headerless Unzoom fallback pill
+    pub(crate) fn can_restore_fallback(&self, surface: SurfaceId, target: ZoomTarget) -> bool {
+        self.surface_unzoom_fallback_policy == SurfaceUnzoomFallbackPolicy::Builtin
+            && self.core.zoomed(surface) == Some(target)
+            && self.core.can_unzoom(surface)
+            && self.last_layout(surface).is_some_and(|layout| {
+                layout.zoomed == Some(target)
+                    && layout.needs_surface_unzoom_fallback()
+                    && layout.surface_unzoom_fallback_bounds().is_some()
+            })
+    }
+
+    /// Returns the window-space bounds of the built-in Restore button, excluding Dock Back,
     /// for `surface`, if mounted in the current solved frame.
     #[must_use]
     pub fn surface_unzoom_fallback_bounds(&self, surface: SurfaceId) -> Option<Bounds<Pixels>> {
-        let origin = self.surface_origin(surface)?;
-        let rect = self
-            .last_layout(surface)?
-            .surface_unzoom_fallback_bounds()?;
-        Some(crate::element::bounds_at(rect, origin))
+        let slot = self.live_slot(surface)?;
+        let rect = slot.layout.as_ref()?.surface_unzoom_fallback_bounds()?;
+        Some(crate::element::bounds_at(rect, slot.origin))
     }
 
     /// Returns the pane or tab container that owns docking commands on this surface.
@@ -696,7 +735,7 @@ impl DockWorkspace {
 
     /// Returns current visible tab bounds in window coordinates, including clipping and scrolling.
     pub fn tab_bounds(&self, surface: SurfaceId, key: TabKey) -> Option<Bounds<Pixels>> {
-        let frame = self.windows.slots.get(&surface)?.frame.as_ref()?;
+        let frame = self.live_slot(surface)?.frame.as_ref()?;
         frame.tabs.iter().find_map(|bar| {
             frame
                 .chrome
@@ -893,6 +932,9 @@ impl DockWorkspace {
     }
 
     /// Requests a close against current panel and core policy.
+    ///
+    /// This reads panel entities synchronously. Inside a panel's own update or `cx.listener`,
+    /// use [`Self::defer_request_close`] or defer the call until the panel borrow ends.
     pub fn request_close(
         &mut self,
         scope: CloseScope,
@@ -900,6 +942,48 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<CloseOutcome, DockError> {
         self.close_scope(scope, CloseAuthority::Explicit, window, cx)
+    }
+
+    /// Defers a close until the current GPUI entity update has ended.
+    ///
+    /// The request is discarded when the document, window slot, item generation, or registered
+    /// panel entity has changed before dispatch. Close policy and panel hooks are then evaluated
+    /// again by [`Self::request_close`].
+    pub fn defer_request_close(&self, scope: CloseScope, window: &mut Window, cx: &mut App) {
+        let Some(stamp) = self.window_stamp(window) else {
+            return;
+        };
+        let Some(snapshot) = self.close_members(scope) else {
+            return;
+        };
+        let session = self.window_session(stamp);
+        let weak = self.weak.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                if session.matches(ws, window)
+                    && ws.close_members(scope).as_ref() == Some(&snapshot)
+                {
+                    let _ = ws.request_close(scope, window, cx);
+                }
+            });
+        });
+    }
+
+    fn close_members(&self, scope: CloseScope) -> Option<Vec<PanelIdentity>> {
+        self.core
+            .close_scope_items(scope)
+            .ok()?
+            .into_iter()
+            .map(|item| self.panel_identity(item))
+            .collect()
+    }
+
+    pub(crate) fn panel_identity(&self, item: ItemId) -> Option<PanelIdentity> {
+        Some(PanelIdentity {
+            item,
+            generation: self.core.item_generation(item)?,
+            entity: self.panels.get(&item).map(|panel| panel.view().entity_id()),
+        })
     }
 
     pub(crate) fn interactive_close(
@@ -1207,7 +1291,7 @@ impl DockWorkspace {
         bounds: Bounds<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Rc<SurfaceLayout>> {
+    ) -> Option<crate::element::SolvedFrame> {
         self.clear_ended_external_drag(stamp, cx);
         let slot = self.windows.get(stamp)?;
         if slot.closing() || slot.handle != Some(window.window_handle()) {
@@ -1227,32 +1311,22 @@ impl DockWorkspace {
             f64::from(bounds.size.width),
             f64::from(bounds.size.height),
         )
-        .ok()?;
-        let Some(mut layout) = self.solve_layout(stamp, rect, cx) else {
-            if let Some(slot) = self.windows.get_mut(stamp) {
-                slot.frame = None;
-            }
+        .ok()
+        .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0);
+        let Some(mut layout) = rect.and_then(|rect| self.solve_layout(stamp, rect, cx)) else {
+            self.windows.get_mut(stamp)?.clear_geometry();
             return None;
         };
-        let fallback_bounds = match self.surface_unzoom_fallback_policy {
-            SurfaceUnzoomFallbackPolicy::Builtin => {
-                let has_dock_back = self.is_pop_out(stamp.surface)
-                    && layout
-                        .all_tabs()
-                        .all(|tabs| !layout.has_visible_tab_header(tabs.node));
-                crate::element::surface_unzoom_fallback_bounds(
-                    &layout,
-                    self.style.metrics.tab_bar_height,
-                    has_dock_back,
-                )
-            }
-            SurfaceUnzoomFallbackPolicy::HostManaged => None,
-        };
-        layout.set_surface_unzoom_fallback_bounds(fallback_bounds);
+        let fallback = crate::element::surface_fallback(self, &layout);
+        layout.set_surface_unzoom_fallback_bounds(
+            fallback.as_ref().and_then(|pill| pill.unzoom_bounds),
+        );
         self.reconcile_focus(&layout);
         let layout = Rc::new(layout);
-        self.windows.get_mut(stamp)?.layout = Some(Rc::clone(&layout));
-        Some(layout)
+        let slot = self.windows.get_mut(stamp)?;
+        slot.origin = bounds.origin;
+        slot.layout = Some(Rc::clone(&layout));
+        Some(crate::element::SolvedFrame { layout, fallback })
     }
 
     fn solve_layout(&mut self, stamp: Stamp, rect: LogicalRect, cx: &App) -> Option<SurfaceLayout> {

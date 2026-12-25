@@ -71,9 +71,6 @@ impl Painter<'_> {
         let Some(header_clip) = header.intersect(clip) else {
             return;
         };
-        if !matches!(owner, SurfaceHitOwner::Floating(_)) {
-            self.frame.has_tab_header = true;
-        }
         self.draw(self.skin.render_tab_bar(&self.style), header, header_clip);
         let ws = self.workspace.read(self.cx);
         let focused = self.focused_node == Some(tabs.node);
@@ -508,11 +505,11 @@ impl Painter<'_> {
             },
             &self.style,
         );
-        self.tab_target(node, TabPressPart::Body(key), visible);
+        let target = self.tab_target(node, TabPressPart::Body(key), visible);
         let open_menu = self.workspace.clone();
         let middle = self.workspace.clone();
         let element = div()
-            .id(SharedString::from(format!("tab-{node:?}-{key:?}")))
+            .id(self.chrome_id(format_args!("tab-{node:?}-{key:?}")))
             .size_full()
             .overflow_hidden()
             .opacity(opacity)
@@ -539,11 +536,6 @@ impl Painter<'_> {
                         {
                             return false;
                         }
-                        let target = TabTarget {
-                            stamp,
-                            node,
-                            part: TabPressPart::Body(key),
-                        };
                         if !target.is_live(ws, window) || !ws.middle_tab(target, event.position, cx)
                         {
                             return false;
@@ -674,7 +666,7 @@ impl Painter<'_> {
             }
             self.tab_target(node, TabPressPart::Close(key), clip);
             self.button(
-                format!("tab-slot-{node:?}-{key:?}").into(),
+                format!("tab-slot-{node:?}-{key:?}"),
                 Some(self.style.labels.close.clone()),
                 self.skin.render_control(DockIcon::Close, true, &self.style),
                 true,

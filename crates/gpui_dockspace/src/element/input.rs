@@ -267,7 +267,9 @@ fn finish_tab_press(
     window: &mut Window,
     cx: &mut Context<DockWorkspace>,
 ) {
-    let TabTarget { stamp, node, part } = target;
+    let TabTarget {
+        stamp, node, part, ..
+    } = target;
     if let TabPressPart::Close(key) | TabPressPart::PopupClose(key) = part
         && !double_click
     {

@@ -116,6 +116,20 @@ pub(super) fn solve_title(
 }
 
 impl Painter<'_> {
+    // GPUI retains pending mouse-down state by element ID across redraws. A physical
+    // window can survive several documents with identical root and floating IDs.
+    pub(super) fn chrome_id(&self, local: impl std::fmt::Display) -> SharedString {
+        let stamp = self.session.identity();
+        format!(
+            "dock-{:?}-{}-{}-{}-{local}",
+            self.workspace.entity_id(),
+            stamp.session.generation(),
+            stamp.instance.0.get(),
+            stamp.instance.1
+        )
+        .into()
+    }
+
     pub(super) fn header_controls(
         &mut self,
         solved: &SolvedHeader,
@@ -171,7 +185,7 @@ impl Painter<'_> {
         if let Some((rect, clip)) = control_bounds(bounds, clip) {
             self.draw(
                 div()
-                    .id(SharedString::from(id))
+                    .id(self.chrome_id(id))
                     .size_full()
                     .overflow_hidden()
                     .child(element)
@@ -207,9 +221,14 @@ impl Painter<'_> {
                 self.frame.menu_anchors.push((kind, clip, hit));
                 action = Action::Menu(kind, clip);
             }
+            let id = if let Action::SurfaceUnzoomFallback(_, target) = action {
+                format!("{id}-{target:?}")
+            } else {
+                id
+            };
             let el = if rounded_pill {
                 self.pill_button(
-                    id.into(),
+                    id,
                     Some(label),
                     self.skin.render_control(icon, enabled, &self.style),
                     enabled,
@@ -217,7 +236,7 @@ impl Painter<'_> {
                 )
             } else {
                 self.button(
-                    id.into(),
+                    id,
                     Some(label),
                     self.skin.render_control(icon, enabled, &self.style),
                     enabled,
@@ -230,21 +249,16 @@ impl Painter<'_> {
 
     // Close slots capture presses before GPUI's bubbling active-state handler runs.
     pub(super) fn tab_pressed(&self, node: NodeId, part: TabPressPart) -> bool {
-        self.workspace
-            .read(self.cx)
-            .press
+        let ws = self.workspace.read(self.cx);
+        ws.press
             .captured()
             .and_then(|press| press.tab)
-            == Some(TabTarget {
-                stamp: self.session.stamp,
-                node,
-                part,
-            })
+            .is_some_and(|target| target == TabTarget::new(ws, self.session.stamp, node, part))
     }
 
     pub(super) fn button(
         &self,
-        id: SharedString,
+        id: impl std::fmt::Display,
         label: Option<SharedString>,
         element: AnyElement,
         enabled: bool,
@@ -252,14 +266,28 @@ impl Painter<'_> {
     ) -> AnyElement {
         let ws = self.workspace.clone();
         let session = self.session;
+        // Keyboard activation also reaches GPUI's click handler without a pointer capture.
+        let tab = match action {
+            Action::Dock(DockAction::CloseTab(node, key)) => Some(TabTarget::new(
+                ws.read(self.cx),
+                session.stamp,
+                node,
+                TabPressPart::Close(key),
+            )),
+            _ => None,
+        };
         self.click_button_styled(id, label, element, enabled, false, move |window, cx| {
-            ws.update(cx, |ws, cx| action.run(session, ws, window, cx));
+            ws.update(cx, |ws, cx| {
+                if tab.is_none_or(|target| target.is_live(ws, window)) {
+                    action.run(session, ws, window, cx);
+                }
+            });
         })
     }
 
     pub(super) fn pill_button(
         &self,
-        id: SharedString,
+        id: impl std::fmt::Display,
         label: Option<SharedString>,
         element: AnyElement,
         enabled: bool,
@@ -274,7 +302,7 @@ impl Painter<'_> {
 
     pub(super) fn click_button(
         &self,
-        id: SharedString,
+        id: impl std::fmt::Display,
         label: Option<SharedString>,
         element: AnyElement,
         enabled: bool,
@@ -285,7 +313,7 @@ impl Painter<'_> {
 
     fn click_button_styled(
         &self,
-        id: SharedString,
+        id: impl std::fmt::Display,
         label: Option<SharedString>,
         element: AnyElement,
         enabled: bool,
@@ -295,7 +323,7 @@ impl Painter<'_> {
         let style = self.style.clone();
         let ring = style.theme.surfaces.focus_ring;
         let mut control = div()
-            .id(id)
+            .id(self.chrome_id(id))
             .role(Role::Button)
             .size_full()
             .overflow_hidden()

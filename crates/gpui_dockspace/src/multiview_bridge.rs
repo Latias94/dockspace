@@ -129,6 +129,7 @@ pub(crate) struct WindowSlot {
     pub(crate) frame: Option<FrameGeometry>,
     pub(crate) buffers: dockspace::SolveBuffers,
     pub(crate) layout: Option<Rc<SurfaceLayout>>,
+    pub(crate) origin: gpui::Point<gpui::Pixels>,
     placement: PlacementSync,
     // Public revisions span all windows. PlacementSync revisions are per slot.
     version: u64,
@@ -146,6 +147,13 @@ pub(crate) struct WindowSlot {
 }
 
 impl WindowSlot {
+    pub(crate) fn clear_geometry(&mut self) {
+        self.frame = None;
+        if let Some(layout) = self.layout.take().and_then(Rc::into_inner) {
+            self.buffers.recycle_layout(layout);
+        }
+    }
+
     pub(crate) fn closing(&self) -> bool {
         self.state == WindowSlotState::Closing
     }
@@ -178,6 +186,7 @@ impl WindowSlot {
             frame: None,
             buffers: dockspace::SolveBuffers::default(),
             layout: None,
+            origin: gpui::Point::default(),
             placement: PlacementSync::default(),
             version: 0,
             applied_version: None,
@@ -361,10 +370,7 @@ impl DockWorkspace {
             let Some(slot) = self.windows.slots.get_mut(&surface) else {
                 continue;
             };
-            slot.frame = None;
-            if let Some(prev) = slot.layout.take().and_then(Rc::into_inner) {
-                slot.buffers.recycle_layout(prev);
-            }
+            slot.clear_geometry();
             slot.apply_queued = false;
             slot.activate = false;
             slot.pending_focus = None;

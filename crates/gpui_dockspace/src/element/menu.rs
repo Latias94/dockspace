@@ -60,6 +60,18 @@ pub(crate) struct Menu {
 }
 
 impl Menu {
+    pub(crate) fn covers(&self, ws: &DockWorkspace, item: ItemId) -> bool {
+        match self.kind {
+            MenuKind::Tabs(node) | MenuKind::Actions(node, _) | MenuKind::Context(node, _) => {
+                ws.contains_item(node, item)
+            }
+            MenuKind::Floating(id) | MenuKind::FloatingGrip(id) => ws
+                .core
+                .floating_root(self.session.stamp.surface, id)
+                .is_some_and(|root| ws.core.items_in_root(root).contains(&item)),
+        }
+    }
+
     pub(super) fn open(
         session: WindowSession,
         kind: MenuKind,
@@ -659,7 +671,7 @@ impl Painter<'_> {
         ));
         self.draw(
             div()
-                .id("dock-menu-focus")
+                .id(self.chrome_id("menu-focus"))
                 .track_focus(&menu.focus)
                 .size_full()
                 .child(self.skin.render_popup(&self.style))
@@ -773,7 +785,7 @@ impl Painter<'_> {
                     Command::Dock(Action::Dock(DockAction::SelectTab(node, key)))
                         if self.tab_pressed(node, super::TabPressPart::PopupClose(key)));
                 let close = self.click_button(
-                    format!("{group}-close").into(),
+                    format!("{group}-close"),
                     None,
                     self.skin.render_control(DockIcon::Close, true, &style),
                     true,

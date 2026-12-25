@@ -94,16 +94,7 @@ impl DockWorkspace {
         surface: SurfaceId,
         out: &mut dockspace_host::a11y::A11yTree,
     ) -> bool {
-        if !self.session.is_current(&self.core) {
-            out.clear();
-            return false;
-        }
-        let Some(slot) = self
-            .windows
-            .slots
-            .get(&surface)
-            .filter(|slot| !slot.closing())
-        else {
+        let Some(slot) = self.live_slot(surface) else {
             out.clear();
             return false;
         };
@@ -154,12 +145,7 @@ impl DockWorkspace {
         command: FocusCommand,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(layout) = self
-            .windows
-            .slots
-            .get(&surface)
-            .and_then(|slot| slot.layout.clone())
-        else {
+        let Some(layout) = self.live_slot(surface).and_then(|slot| slot.layout.clone()) else {
             return false;
         };
         let focused = self

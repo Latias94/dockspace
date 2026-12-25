@@ -456,7 +456,7 @@ pub trait DockChromeSkin: 'static {
             .into_any_element()
     }
 
-    /// Renders a splitter hairline in draw bounds or its interactive pill in hit bounds.
+    /// Renders a splitter hairline in draw bounds or its interactive pill in the solved grip bounds.
     fn render_splitter(
         &self,
         axis: Axis,

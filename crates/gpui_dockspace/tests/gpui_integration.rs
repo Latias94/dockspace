@@ -40,6 +40,8 @@ mod sessions;
 mod theming;
 #[path = "gpui_integration/wave2.rs"]
 mod wave2;
+#[path = "gpui_integration/wave3a.rs"]
+mod wave3a;
 #[path = "gpui_integration/wave6.rs"]
 mod wave6;
 
