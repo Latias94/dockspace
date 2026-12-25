@@ -1,8 +1,8 @@
 //! Resolve already-authorized shortcuts. The adapter owns editor, modal and popup priority.
 use crate::actions::DockAction;
 use dockspace::{
-    CloseScope, Dockspace, FloatingId, NodeId, SplitterAdjustment, SplitterId, SurfaceHitOwner,
-    SurfaceLayout, ZoomTarget,
+    CloseScope, Dockspace, FloatingId, LayoutDirection, NodeId, SplitterAdjustment, SplitterId,
+    SurfaceHitOwner, SurfaceLayout, ZoomTarget,
 };
 
 /// Keyboard commands after toolkit routing.
@@ -68,35 +68,88 @@ impl FocusNavigator<'_> {
     /// Resolve explicit focus without redirecting an occluded shortcut. With no focus use core ordering.
     pub fn target(&self, focused: Option<NodeId>) -> Option<NodeId> {
         let l = self.layout;
-        if let Some(ZoomTarget::Item(item)) = l.zoomed {
+        let zoom = self.core.zoomed(l.surface);
+        if let Some(ZoomTarget::Item(item)) = zoom {
             return l
                 .pane(item)
                 .filter(|_| l.is_pane_focusable(item))
                 .map(|p| p.node);
         }
-        match focused {
+        // The core's frame resolver redirects every candidate to a presented item zoom.
+        // Once that zoom ends the snapshot has no information about the restored tabs.
+        if matches!(l.zoomed, Some(ZoomTarget::Item(_))) {
+            return None;
+        }
+        let node = match focused {
             Some(n) => self.core.resolve_focus_target(l, n),
             None => self.core.first_focusable(l),
+        }?;
+        if zoom.is_some() && zoom != l.zoomed {
+            let active = if l.tabs(node).is_some() {
+                self.core.focusable_tabs_nodes(l.surface).contains(&node)
+            } else {
+                // ItemLocation.active accounts for both root and node zoom ancestry.
+                l.all_panes().any(|pane| {
+                    pane.node == node
+                        && self.core.item_location(pane.item).is_some_and(|loc| {
+                            loc.surface == l.surface && loc.node == node && loc.active
+                        })
+                })
+            };
+            if !active {
+                return None;
+            }
         }
+        Some(node)
     }
 
     /// Resolve a command without executing it.
     pub fn resolve(&self, focused: Option<NodeId>, command: FocusCommand) -> Option<FocusIntent> {
         let l = self.layout;
+        let zoom = self.core.zoomed(l.surface);
+        let eligible = |action: DockAction| {
+            action
+                .eligible(self.core, Some(l))
+                .then_some(FocusIntent::Action(action))
+        };
+        if command == FocusCommand::CloseFocused
+            && let Some(ZoomTarget::Item(item)) = zoom
+        {
+            let loc = self.core.item_location(item)?;
+            if loc.surface != l.surface
+                || !loc.visible
+                || (l.zoomed == zoom && !l.is_pane_focusable(item))
+            {
+                return None;
+            }
+            return eligible(DockAction::Close(CloseScope::Item(item)));
+        }
         match command {
+            FocusCommand::ToggleZoom if self.core.can_unzoom(l.surface) => {
+                Some(FocusIntent::Action(DockAction::Unzoom(l.surface)))
+            }
             FocusCommand::Cancel => Some(FocusIntent::Cancel),
+            // A splitter is authorized by its presented geometry. A zoom change
+            // invalidates that geometry until the next solve.
+            FocusCommand::AdjustSplitter(..) if zoom != l.zoomed => None,
             FocusCommand::AdjustSplitter(id, by) => l
                 .all_splitters()
                 .any(|s| s.id == id && s.operable)
                 .then_some(FocusIntent::Adjust(id, by)),
             FocusCommand::FocusNextTab | FocusCommand::FocusPrevTab => {
-                if matches!(
-                    self.core.zoomed(l.surface).or(l.zoomed),
-                    Some(ZoomTarget::Item(_))
-                ) {
+                if matches!(zoom, Some(ZoomTarget::Item(_))) {
                     return None;
                 }
-                let node = self.core.cyclable_tabs_node(l, self.target(focused)?)?;
+                let target = self.target(focused)?;
+                let node = self.core.cyclable_tabs_node(l, target)?;
+                // Cycling may promote the target to an enclosing group outside the zoom.
+                if target != node
+                    && zoom.is_some()
+                    && zoom != l.zoomed
+                    && !self.core.focusable_tabs_nodes(l.surface).contains(&node)
+                {
+                    return None;
+                }
                 Some(FocusIntent::Cycle(
                     node,
                     if command == FocusCommand::FocusNextTab {
@@ -110,33 +163,33 @@ impl FocusNavigator<'_> {
             | FocusCommand::FocusTabRight
             | FocusCommand::FocusFirstTab
             | FocusCommand::FocusLastTab => {
-                if matches!(
-                    self.core.zoomed(l.surface).or(l.zoomed),
-                    Some(ZoomTarget::Item(_))
-                ) {
+                if matches!(zoom, Some(ZoomTarget::Item(_))) {
                     return None;
                 }
                 let node = self.target(focused)?;
                 let tabs = l.tabs(node)?;
-                let current = self.core.selected_tab(node).or(tabs.selected)?;
-                let next = match command {
-                    FocusCommand::FocusTabLeft => {
-                        tabs.visual_adjacent_visible_key(current, -1, l.direction)?
-                    }
-                    FocusCommand::FocusTabRight => {
-                        tabs.visual_adjacent_visible_key(current, 1, l.direction)?
-                    }
-                    FocusCommand::FocusFirstTab => tabs.first_visible_key()?,
-                    FocusCommand::FocusLastTab => tabs.last_visible_key()?,
-                    _ => unreachable!(),
+                let current = self.core.selected_tab(node)?;
+                let selectable = |member: &&dockspace::TabMemberInfo| {
+                    member.visible && self.core.can_select_tab(node, member.key)
                 };
-                if next == current {
-                    return None;
-                }
-                let action = DockAction::SelectTab(node, next);
-                action
-                    .eligible(self.core, Some(l))
-                    .then_some(FocusIntent::Action(action))
+                let members = &tabs.members;
+                let next = match command {
+                    FocusCommand::FocusFirstTab => members.iter().find(selectable),
+                    FocusCommand::FocusLastTab => members.iter().rfind(selectable),
+                    _ => {
+                        let index = members.iter().position(|m| m.visible && m.key == current)?;
+                        let mut others = members[index + 1..].iter().chain(&members[..index]);
+                        if (command == FocusCommand::FocusTabLeft)
+                            == (l.direction == LayoutDirection::Ltr)
+                        {
+                            others.rfind(selectable)
+                        } else {
+                            others.find(selectable)
+                        }
+                    }
+                }?
+                .key;
+                (next != current).then_some(FocusIntent::Action(DockAction::SelectTab(node, next)))
             }
             FocusCommand::FocusNextRegion | FocusCommand::FocusPrevRegion => {
                 if self.core.can_unzoom(l.surface) {
@@ -146,9 +199,9 @@ impl FocusNavigator<'_> {
                 if regions.len() <= 1 {
                     return None;
                 }
-                let current_owner = self
-                    .target(focused)
+                let current_owner = focused
                     .and_then(|node| l.layer_for_node(node))
+                    .or_else(|| self.target(None).and_then(|node| l.layer_for_node(node)))
                     .map(|layer| layer.owner);
                 let current_index = current_owner
                     .and_then(|owner| regions.iter().position(|region| region.owner == owner));
@@ -176,24 +229,17 @@ impl FocusNavigator<'_> {
                         .map(|p| p.item)
                 };
                 let action = if command == FocusCommand::ToggleZoom {
-                    if self.core.can_unzoom(l.surface) {
-                        DockAction::Unzoom(l.surface)
-                    } else if l.tabs(node).is_some() {
+                    if l.tabs(node).is_some() {
                         DockAction::Zoom(l.surface, ZoomTarget::Node(node))
                     } else {
                         DockAction::Zoom(l.surface, ZoomTarget::Item(item()?))
                     }
-                } else if let Some(ZoomTarget::Item(id)) = self.core.zoomed(l.surface).or(l.zoomed)
-                {
-                    DockAction::Close(CloseScope::Item(id))
                 } else if l.tabs(node).is_some() {
                     DockAction::CloseTab(node, self.core.selected_tab(node)?)
                 } else {
                     DockAction::Close(CloseScope::Item(item()?))
                 };
-                action
-                    .eligible(self.core, Some(l))
-                    .then_some(FocusIntent::Action(action))
+                eligible(action)
             }
         }
     }

@@ -421,7 +421,7 @@ impl SolvedPopupRow {
     /// Visible close button hit area.
     #[must_use]
     pub fn close_bounds(&self) -> Option<LogicalRect> {
-        self.close_slot().and_then(|s| s.visible_bounds)
+        self.close_slot().as_ref().and_then(SolvedSlot::hit_bounds)
     }
 }
 

@@ -6,6 +6,7 @@ use dockspace::{
 use dockspace_chrome::*;
 
 mod popup;
+mod presentation;
 mod projection;
 mod strip;
 mod surface;

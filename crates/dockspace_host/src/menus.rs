@@ -294,17 +294,18 @@ pub fn build_menu(
             let rows: Vec<_> = solved_tabs
                 .visible_members()
                 .map(|member| {
+                    let enabled = core.can_select_tab(tabs, member.key);
                     let closable = core.can_close_tab(tabs, member.key)
                         && policy.can_close_scope(core, member.key.close_scope());
                     MenuItem {
                         role: MenuItemRole::SelectTab {
                             key: member.key,
-                            selected: member.selected,
+                            selected: core.selected_tab(tabs) == Some(member.key),
                             closable,
-                            pinned: member.pinned,
+                            pinned: core.is_tab_pinned(tabs, member.key),
                         },
                         action: DockAction::SelectTab(tabs, member.key),
-                        enabled: true,
+                        enabled,
                     }
                 })
                 .collect();
@@ -416,7 +417,10 @@ pub fn build_menu(
             let solved_tabs = layout.tabs(node);
             let source = if let Some(tabs) = solved_tabs {
                 let present = tabs.members.iter().any(|member| {
-                    member.key == key && member.visible && (!is_panel_actions || member.selected)
+                    member.key == key
+                        && member.visible
+                        && core.can_select_tab(node, key)
+                        && (!is_panel_actions || core.selected_tab(node) == Some(key))
                 });
                 if !present {
                     return sections;

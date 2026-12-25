@@ -20,17 +20,16 @@ pub enum GesturePhase {
 /// Tracks external ownership even between valid samples. Internal gestures live in the core.
 #[derive(Clone, Debug, Default)]
 pub struct GestureCoordinator {
-    external: Cell<Option<CoreBinding>>,
+    external: Cell<Option<(CoreBinding, u64)>>,
 }
 
 impl GestureCoordinator {
     /// Reads live core ownership, retiring external input on reset or takeover.
     pub fn phase(&self, core: &Dockspace) -> GesturePhase {
         if core.has_active_gesture()
-            || self
-                .external
-                .get()
-                .is_some_and(|binding| binding != CoreBinding::capture(core))
+            || self.external.get().is_some_and(|(binding, generation)| {
+                binding != CoreBinding::capture(core) || generation != core.gesture_generation()
+            })
         {
             self.external.set(None);
         }
@@ -53,7 +52,10 @@ impl GestureCoordinator {
     /// Takes ownership for external input, cancelling any prior gesture.
     pub fn begin_external_drag(&mut self, core: &mut Dockspace) {
         core.cancel_all_gestures();
-        self.external.set(Some(CoreBinding::capture(core)));
+        self.external.set(Some((
+            CoreBinding::capture(core),
+            core.gesture_generation(),
+        )));
     }
 
     /// Releases external ownership and clears its overlay without disturbing internal gestures.

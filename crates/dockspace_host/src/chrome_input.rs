@@ -186,6 +186,14 @@ impl ChromeInputStateMachine {
         out: &mut Vec<ChromeIntent<'a>>,
     ) {
         use ChromeIntent as I;
+        if stamp.instance.0 == layout.surface
+            && state.popup().is_some()
+            && state.popup_for(layout).is_none()
+        {
+            state.close_popup();
+            self.press.cancel();
+            out.push(I::Redraw);
+        }
         let ctx = PressContext {
             stamp,
             popup: Some(state.navigation().popup_id()),
@@ -262,7 +270,7 @@ impl ChromeInputStateMachine {
                 if let Hit::Junction(j) = hit.kind
                     && self.arms != j.arms
                 {
-                    switched_junction = self.press.last_click() == Some(&Target::Junction(j.root));
+                    switched_junction = self.press.last_click().is_some();
                     self.press.cancel();
                     self.arms.clone_from(&j.arms);
                 }
@@ -286,7 +294,7 @@ impl ChromeInputStateMachine {
                     _ => target,
                 };
                 // Force an independent capture for controls with no double-click action or
-                // after switching between distinct junctions inside the same root.
+                // when changing targets required resetting the stored junction arms.
                 let count = if switched_junction {
                     Some(1)
                 } else {
@@ -311,14 +319,19 @@ impl ChromeInputStateMachine {
             }
             ChromeEvent::Up(button, p) => {
                 let hit = state.hit_test(layout, p.point, options);
-                if let Hit::Junction(j) = hit.kind
-                    && self.arms != j.arms
-                {
-                    self.press.cancel();
-                    return;
-                }
-                self.press
-                    .release(ctx, Target::at(hit.kind).as_ref(), button, p)
+                let release_target = match hit.kind {
+                    Hit::Junction(j) if self.arms != j.arms => None,
+                    // Selection can scroll the close slot under the initial press before Up.
+                    Hit::TabStrip(n, Strip::TabClose(k))
+                        if button == Button::Primary
+                            && self.press.captured()
+                                == Some(&Target::Strip(n, Strip::TabBody(k))) =>
+                    {
+                        self.press.captured().copied()
+                    }
+                    _ => Target::at(hit.kind),
+                };
+                self.press.release(ctx, release_target.as_ref(), button, p)
             }
         };
         let junction = |root| {
@@ -333,7 +346,11 @@ impl ChromeInputStateMachine {
                     out.push(I::BeginJunction(j, start));
                 }
             }
-            PressOutcome::Drag(t, start) => out.push(I::BeginDrag(t, start)),
+            PressOutcome::Drag(t, start) => {
+                if target_is_present(layout, t) {
+                    out.push(I::BeginDrag(t, start));
+                }
+            }
             PressOutcome::Middle(
                 Target::Strip(n, Strip::TabBody(k) | Strip::TabClose(k)) | Target::Row(n, k, _),
             ) => out.push(I::Close(n, k)),
@@ -354,8 +371,11 @@ impl ChromeInputStateMachine {
                     out.push(I::Close(n, k));
                 }
                 Target::Row(n, k, false) => {
-                    state.close_popup();
-                    out.push(I::Select(n, k));
+                    let selected = state
+                        .popup()
+                        .and_then(|p| p.menu.row(k))
+                        .is_some_and(|row| row.selected);
+                    Self::select_row(state, n, k, selected, out);
                 }
                 Target::Strip(n, Strip::OverflowMenu) => out.push(I::OpenPopup(n)),
                 Target::Strip(n, dir @ (Strip::ScrollBackward | Strip::ScrollForward)) => {
@@ -388,6 +408,21 @@ impl ChromeInputStateMachine {
         }
     }
 
+    fn select_row(
+        state: &mut ChromeSurfaceState,
+        node: NodeId,
+        key: TabKey,
+        selected: bool,
+        out: &mut Vec<ChromeIntent<'_>>,
+    ) {
+        state.close_popup();
+        out.push(ChromeIntent::Select(node, key));
+        // Re-selecting a row leaves the core version unchanged.
+        if selected {
+            out.push(ChromeIntent::Redraw);
+        }
+    }
+
     fn navigate(state: &mut ChromeSurfaceState, key: PopupKey, out: &mut Vec<ChromeIntent<'_>>) {
         let Some(popup) = state.popup() else {
             return;
@@ -409,8 +444,7 @@ impl ChromeInputStateMachine {
             PopupKey::Last => last,
             PopupKey::Accept => {
                 if let Some(i) = current {
-                    out.push(ChromeIntent::Select(popup.node, rows[i].key));
-                    state.close_popup();
+                    Self::select_row(state, popup.node, rows[i].key, rows[i].selected, out);
                 }
                 return;
             }
@@ -424,5 +458,35 @@ impl ChromeInputStateMachine {
             nav.scroll_to(offset, max);
         }
         out.push(ChromeIntent::Redraw);
+    }
+}
+
+fn target_is_present(layout: &SurfaceLayout, target: Target) -> bool {
+    match target {
+        Target::Strip(node, Strip::TabBody(key)) => layout.tabs(node).is_some_and(|tabs| {
+            layout.has_visible_tab_header(node)
+                && tabs.visible_members().any(|member| member.key == key)
+        }),
+        Target::Strip(node, Strip::EmptySpace) => layout.has_visible_tab_header(node),
+        Target::Title(id) => layout
+            .floating(id)
+            .and_then(dockspace::SolvedFloating::visible_title_bounds)
+            .is_some(),
+        Target::FloatEdge(id, edge) => layout.floating(id).is_some_and(|frame| {
+            frame.resize_edges.iter().any(|slot| {
+                slot.edge == edge
+                    && slot.operable
+                    && slot.hit_bounds.intersect(layout.bounds).is_some()
+            })
+        }),
+        Target::DockEdge(side) => layout.edge_docks.iter().any(|dock| {
+            dock.side == side
+                && dock.resize_handle.is_some()
+                && (dock.open || (dock.collapsible && dock.can_expand()))
+        }),
+        Target::Splitter(id) => layout
+            .all_splitters()
+            .any(|splitter| splitter.id == id && splitter.operable),
+        _ => false,
     }
 }

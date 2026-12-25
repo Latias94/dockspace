@@ -187,6 +187,14 @@ impl<H> ReconcilePlan<DeliveredWindow<'_, H>> {
     pub fn rebuild_effects(&self, core: &mut Dockspace, queue: &mut Vec<DockEffect>) {
         let mut focus = core.drain_effects();
         retain_focus_effects(core, &mut focus);
+        focus.retain(|effect| match *effect {
+            DockEffect::FocusItem { surface, .. } | DockEffect::ActivateSurface { surface } => {
+                surface == core.primary_surface()
+                    || self.open.contains(&surface)
+                    || self.rebind.iter().any(|slot| slot.instance.0 == surface)
+            }
+            _ => false,
+        });
         queue.clear();
         let mut closed = BTreeSet::new();
         for (slot, _) in &self.retire {
@@ -235,7 +243,7 @@ pub fn retain_focus_effects(core: &Dockspace, effects: &mut Vec<DockEffect>) {
     effects.retain(|e| match *e {
         DockEffect::FocusItem { surface, item } => core
             .item_location(item)
-            .is_some_and(|loc| loc.visible && loc.surface == surface),
+            .is_some_and(|loc| loc.visible && loc.active && loc.surface == surface),
         DockEffect::ActivateSurface { surface } => core.surface_kind(surface).is_some(),
         _ => false,
     });

@@ -121,6 +121,7 @@ fn raise_passes_through_to_original_title_and_pane() {
 fn popup(layout: &SurfaceLayout) -> OverflowPopup {
     let tabs = &layout.main.as_ref().unwrap().tabs[0];
     let menu = PopupMenuRequest::new(tabs.header_bounds.unwrap(), layout.bounds, &tabs.members)
+        .direction(layout.direction)
         .solve_with(|_| PopupRowMeasurement {
             closable: true,
             trailing_extent: 18.,
@@ -543,4 +544,218 @@ fn round3_hover_excluded_root_slop_zero_synthetic_double_click_and_junction_swit
         [],
         "native double-click count on a DIFFERENT junction must not trigger EqualizeJunction"
     );
+}
+
+fn frame_in(core: &Dockspace, dir: LayoutDirection) -> SurfaceLayout {
+    core.solve(MAIN_SURFACE, bounds(), dir, &DefaultMetrics)
+        .unwrap()
+}
+
+#[test]
+fn stationary_release_after_scroll_preserves_only_matching_body_history() {
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let layout = frame_in(&model(), dir);
+        let tabs = layout.all_tabs().next().unwrap();
+        let n = tabs.node;
+        let solve = |offset| {
+            SolvedTabStrip::solve(
+                tabs.header_bounds.unwrap(),
+                &tabs.members,
+                offset,
+                dir,
+                TabStripConfig {
+                    min_tab_width: 260.,
+                    max_tab_width: 260.,
+                    ..Default::default()
+                },
+                |_| true,
+                |_| 240.,
+            )
+        };
+        let scrolled = solve(40.);
+        let p = scrolled.tabs[0].close_bounds().unwrap().center();
+        for count in [None, Some(2)] {
+            let mut s = Stream::new(&layout);
+            s.state.set_strip(MAIN_SURFACE, n, solve(0.));
+            assert_eq!(s.send(down(p)), [Intent::Select(n, key(1))]);
+            s.state.set_strip(MAIN_SURFACE, n, scrolled.clone());
+            assert_eq!(s.send(up(p)), []);
+            assert_eq!(
+                s.send(Event::Down(Button::Primary, at(p), count)),
+                [Intent::Zoom(n, key(1))]
+            );
+            assert_eq!(s.send(up(p)), []);
+        }
+        for invalidate_popup in [true, false] {
+            let mut s = Stream::new(&layout);
+            s.state.set_strip(MAIN_SURFACE, n, solve(0.));
+            let start = if invalidate_popup {
+                p
+            } else {
+                point(p.x() + 8., p.y())
+            };
+            assert_eq!(s.send(down(start)), [Intent::Select(n, key(1))]);
+            if invalidate_popup {
+                s.state.open_popup(popup(&layout));
+                s.state.close_popup();
+            }
+            s.state.set_strip(MAIN_SURFACE, n, scrolled.clone());
+            s.send(up(p));
+            assert_eq!(s.send(Event::Down(Button::Primary, at(p), None)), []);
+            assert_eq!(s.send(up(p)), [Intent::Close(n, key(1))]);
+        }
+    }
+}
+
+#[test]
+fn junction_native_count_and_unrelated_releases_respect_click_history() {
+    let grid = DockNode::grid(
+        GridShape::Fixed {
+            rows: 2.try_into().unwrap(),
+            columns: 2.try_into().unwrap(),
+        },
+        (1..=4).map(|n| DockNode::tabs([item(n), item(n + 4)])),
+    )
+    .unwrap();
+    let core = Dockspace::from_layout(DockLayout::single(grid), DockPolicy::default()).unwrap();
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let frame = frame_in(&core, dir);
+        let j = frame.all_junctions().next().unwrap();
+        let jp = j.hit_bounds.center();
+        let n = core.item_location(item(1)).unwrap().node;
+        let mut s = Stream::new(&frame);
+        let p = s.state.strip(n).unwrap().tabs[0].visible_bounds.center();
+        let pane = frame.pane(item(1)).unwrap().clip_bounds.center();
+        for first in [p, pane] {
+            let mut clicks = Stream::new(&frame);
+            assert_ne!(clicks.send(down(first)), []);
+            clicks.send(up(first));
+            assert_eq!(clicks.send(double(jp)), []);
+            clicks.send(up(jp));
+            assert_eq!(clicks.send(double(jp)), [Intent::EqualizeJunction(&j.id)]);
+        }
+        assert_eq!(s.send(down(p)), [Intent::Select(n, key(1))]);
+        assert_eq!(s.send(Event::Up(Button::Middle, at(jp))), []);
+        assert_eq!(s.send(up(p)), []);
+        assert_eq!(s.send(up(jp)), []);
+        assert_eq!(
+            s.send(Event::Down(Button::Primary, at(p), None)),
+            [Intent::Zoom(n, key(1))]
+        );
+        assert_eq!(s.send(double(jp)), [Intent::EqualizeJunction(&j.id)]);
+    }
+}
+
+#[test]
+fn popup_reselection_redraws_and_hidden_owners_cancel_pending_input() {
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut core = model();
+        let before = frame_in(&core, dir);
+        let menu = popup(&before);
+        let n = menu.node;
+        let p = menu.menu.rows[0].bounds.center();
+        let other = menu.menu.rows[1].bounds.center();
+        let mut s = Stream::new(&before);
+        for event in [up(p), Event::Popup(PopupKey::Accept)] {
+            s.state.open_popup(menu.clone());
+            if event == up(p) {
+                s.send(down(p));
+            }
+            assert_eq!(s.send(event), [Intent::Select(n, key(1)), Intent::Redraw]);
+            assert!(s.state.popup().is_none());
+        }
+        s.state.open_popup(menu.clone());
+        s.send(down(other));
+        assert_eq!(s.send(up(other)), [Intent::Select(n, key(2))]);
+        core.zoom(MAIN_SURFACE, ZoomTarget::Item(item(1))).unwrap();
+        let after = frame_in(&core, dir);
+        let mut stale = Stream::new(&after);
+        stale.state.open_popup(menu.clone());
+        assert_eq!(
+            stale.send(down(after.bounds.center())),
+            [Intent::Redraw, Intent::Invoke(Target::Pane(item(1)))]
+        );
+        for event in [up(p), Event::Popup(PopupKey::Accept), Event::Move(p)] {
+            let mut s = Stream::new(&before);
+            s.state.open_popup(menu.clone());
+            s.send(down(p));
+            s.layout = &after;
+            assert_eq!(s.send(event), [Intent::Redraw]);
+            assert!(s.state.popup().is_none());
+            s.layout = &before;
+            assert_eq!(s.send(up(p)), []);
+        }
+    }
+}
+
+#[test]
+fn pending_drag_revalidates_the_source_without_retesting_the_destination() {
+    let split = DockNode::equal_split(
+        Axis::Horizontal,
+        [DockNode::tabs([item(1), item(2)]), DockNode::pane(item(3))],
+    )
+    .unwrap();
+    let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, split)).with_edge_dock(
+        EdgeDockSpec::new(
+            DockSide::Left,
+            DockRoot::new(RootId::const_new::<3>(), DockNode::tabs([item(4)])),
+            160.,
+        ),
+    );
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut core = Dockspace::from_layout(
+            DockLayout::new([surface.clone()]).unwrap(),
+            DockPolicy::default(),
+        )
+        .unwrap();
+        let id = core
+            .add_floating_item(
+                item(5),
+                MAIN_SURFACE,
+                LogicalRect::new(190., 110., 180., 140.).unwrap(),
+                None,
+            )
+            .unwrap();
+        let frame = frame_in(&core, dir);
+        let n = core.item_location(item(1)).unwrap().node;
+        let tab = Stream::new(&frame).state.strip(n).unwrap().tabs[0]
+            .visible_bounds
+            .center();
+        let f = frame.floating(id).unwrap();
+        let title = f.title_bounds.center();
+        let edge = point(f.outer_bounds.x() + 1., f.content_bounds.center().y());
+        let dock = frame.edge_docks[0].resize_handle.unwrap().center();
+        let split = frame.all_splitters().next().unwrap();
+        let divider = split.hit_bounds.center();
+        core.policy_mut().allow_resizing = false;
+        let locked = frame_in(&core, dir);
+        core.set_item_visibility(item(1), false).unwrap();
+        let hidden = frame_in(&core, dir);
+        core.zoom(MAIN_SURFACE, ZoomTarget::Item(item(3))).unwrap();
+        let zoomed = frame_in(&core, dir);
+        let destination = Event::Move(point(910., 650.));
+        for (p, target) in [
+            (tab, Target::Strip(n, TabStripHit::TabBody(key(1)))),
+            (title, Target::Title(id)),
+            (edge, Target::FloatEdge(id, f.resize_edge_at(edge).unwrap())),
+            (dock, Target::DockEdge(DockSide::Left)),
+            (divider, Target::Splitter(split.id)),
+        ] {
+            let mut stream = Stream::new(&frame);
+            stream.send(down(p));
+            assert_eq!(stream.send(destination), [Intent::BeginDrag(target, p)]);
+            let second = match target {
+                Target::Strip(..) => Some(&hidden),
+                Target::Title(_) => None,
+                _ => Some(&locked),
+            };
+            for invalid in std::iter::once(&zoomed).chain(second) {
+                stream.send(down(p));
+                stream.layout = invalid;
+                assert_eq!(stream.send(destination), [], "{target:?}");
+                stream.layout = &frame;
+                assert_eq!(stream.send(destination), []);
+            }
+        }
+    }
 }

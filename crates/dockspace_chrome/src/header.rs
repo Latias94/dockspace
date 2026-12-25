@@ -341,6 +341,78 @@ impl SolvedHeader {
     }
 }
 
+/// Priority-budgeted Restore and Dock Back controls for a headerless zoomed surface.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SolvedSurfaceFallback {
+    /// Underlying priority-budgeted header layout in the top-trailing corner.
+    pub header: SolvedHeader,
+    /// Combined visible pill rectangle spanning all retained buttons, clamped to `main_bounds`.
+    pub pill_bounds: LogicalRect,
+    /// Visible bounds of the Zoom / Restore action alone, if retained.
+    pub unzoom_bounds: Option<LogicalRect>,
+    /// Visible bounds of the `DockBack` action alone, if retained.
+    pub dock_back_bounds: Option<LogicalRect>,
+}
+
+impl SolvedSurfaceFallback {
+    /// Places the controls in the top trailing corner of the main area.
+    /// Restore takes precedence when two minimum-width buttons cannot fit.
+    /// Pass only the returned unzoom bounds to the surface fallback hit test.
+    #[must_use]
+    pub fn solve(
+        layout: &dockspace::SurfaceLayout,
+        height: f64,
+        button_width: f64,
+        min_button_width: f64,
+        has_dock_back: bool,
+        has_unzoom: bool,
+    ) -> Option<Self> {
+        let main = layout.main_bounds;
+        if (!has_dock_back && !has_unzoom) || main.width() <= 0.0 || main.height() <= 0.0 {
+            return None;
+        }
+        let height = nonnegative_finite(height).min(main.height());
+        let button_width = nonnegative_finite(button_width);
+        if height <= 0.0 || button_width <= 0.0 {
+            return None;
+        }
+        let count = if has_dock_back && has_unzoom {
+            2.0
+        } else {
+            1.0
+        };
+        let width = (button_width * count).min(main.width());
+        let x = match layout.direction {
+            LayoutDirection::Ltr => main.max().x() - width,
+            LayoutDirection::Rtl => main.x(),
+        };
+        let rect = LogicalRect::new(x, main.y(), width, height).ok()?;
+        let min_width = nonnegative_finite(min_button_width)
+            .min(button_width)
+            .min(rect.width());
+        let slot_width = (rect.width() / count).clamp(min_width, button_width);
+        let width_for = |enabled| if enabled { slot_width } else { 0.0 };
+        let slots = [
+            HeaderActionSlot::new(HeaderActionId::DockBack, width_for(has_dock_back), 1),
+            HeaderActionSlot::new(HeaderActionId::Zoom, width_for(has_unzoom), 2),
+        ];
+        let header = SolvedHeader::solve(rect, layout.direction, 0.0, 0.0, &[], &slots);
+        let unzoom_bounds = header.visible_action_bounds(HeaderActionId::Zoom, main);
+        let dock_back_bounds = header.visible_action_bounds(HeaderActionId::DockBack, main);
+        let pill_bounds = [unzoom_bounds, dock_back_bounds]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| horizontal_slice(a, a.x().min(b.x()), a.max().x().max(b.max().x())))?;
+        Some(Self {
+            header,
+            pill_bounds,
+            unzoom_bounds,
+            dock_back_bounds,
+        })
+    }
+}
+
 /// Action at a point in a collapsed edge strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeStripHit {

@@ -576,15 +576,20 @@ impl A11yTree {
         self.nodes.push(root_node);
         self.root = Some(0);
         let mut root_children = ChildAppender::new(0);
-        let open_popup_node = chrome.and_then(|c| c.popup()).map(|p| p.node);
+        let popup = chrome.and_then(|c| c.popup_for(layout));
+        let open_popup_node = popup.map(|p| p.node);
+        let occluded_in_surface = |bounds: LogicalRect, owner| {
+            bounds
+                .intersect(layout.bounds)
+                .is_none_or(|visible| layout.is_rect_fully_occluded_by_upper_layers(visible, owner))
+        };
         let mut overflow_trigger_idx: Option<usize> = None;
 
         // 1. Main work-area region.
         if layout.main.is_some()
             || (layout.main_bounds.width() > 0.0 && layout.main_bounds.height() > 0.0)
         {
-            let occluded = layout
-                .is_rect_fully_occluded_by_upper_layers(layout.main_bounds, SurfaceHitOwner::Main);
+            let occluded = occluded_in_surface(layout.main_bounds, SurfaceHitOwner::Main);
             let mut region = A11yNode::new(
                 A11yIdentity::Region(SurfaceHitOwner::Main),
                 A11yRole::Region,
@@ -611,7 +616,7 @@ impl A11yTree {
         // 2. Edge dock regions (docked and island drawers, plus collapsed strips and handles).
         for dock in &layout.edge_docks {
             let owner = dock.owner();
-            let occluded = layout.is_rect_fully_occluded_by_upper_layers(dock.bounds, owner);
+            let occluded = occluded_in_surface(dock.bounds, owner);
             let mut region = A11yNode::new(
                 A11yIdentity::Region(owner),
                 A11yRole::Region,
@@ -624,8 +629,7 @@ impl A11yTree {
             let mut children = ChildAppender::new(region_idx);
 
             if let Some(strip_bounds) = dock.collapsed_strip_bounds {
-                let strip_occluded =
-                    layout.is_rect_fully_occluded_by_upper_layers(strip_bounds, owner);
+                let strip_occluded = occluded_in_surface(strip_bounds, owner);
                 let mut strip_node = A11yNode::new(
                     A11yIdentity::EdgeDockCollapsedStrip(dock.side),
                     A11yRole::Button,
@@ -641,8 +645,7 @@ impl A11yTree {
             }
 
             if let Some(handle_bounds) = dock.resize_handle {
-                let handle_occluded =
-                    layout.is_rect_fully_occluded_by_upper_layers(handle_bounds, owner);
+                let handle_occluded = occluded_in_surface(handle_bounds, owner);
                 let disabled = !core.policy().allow_resizing
                     || dock.auto_collapsed
                     || (!dock.open
@@ -700,7 +703,7 @@ impl A11yTree {
         // 3. Contained floating regions in Z-order.
         for frame in &layout.contained {
             let owner = SurfaceHitOwner::Floating(frame.id);
-            let occluded = layout.is_rect_fully_occluded_by_upper_layers(frame.clip_bounds, owner);
+            let occluded = occluded_in_surface(frame.clip_bounds, owner);
             let mut region = A11yNode::new(
                 A11yIdentity::Region(owner),
                 A11yRole::Region,
@@ -749,7 +752,7 @@ impl A11yTree {
                 layout,
                 chrome,
                 owner,
-                frame.clip_bounds,
+                frame.content_bounds.clamp_to(frame.clip_bounds),
                 &frame.tree,
                 &mut children,
                 open_popup_node,
@@ -758,10 +761,7 @@ impl A11yTree {
         }
 
         // 4. Open overflow tab-list popup menu (if any).
-        if let Some(chrome) = chrome
-            && let Some(popup) = chrome.popup()
-            && layout.tabs(popup.node).is_some()
-        {
+        if let (Some(chrome), Some(popup)) = (chrome, popup) {
             let mut popup_node = A11yNode::new(
                 A11yIdentity::PopupMenu(popup.node),
                 A11yRole::Menu,
@@ -843,69 +843,80 @@ impl A11yTree {
                 let mut tablist_children = ChildAppender::new(tablist_idx);
 
                 let set_size = tabs.visible_members().count();
-                let child_occluded = |bounds: LogicalRect| {
-                    header_occluded
-                        || bounds.intersect(visible_header).is_none_or(|vis| {
+                let project_bounds = |bounds: LogicalRect| {
+                    let visible = bounds.intersect(visible_header);
+                    let occluded = header_occluded
+                        || visible.is_none_or(|vis| {
                             layout.is_rect_fully_occluded_by_upper_layers(vis, owner)
-                        })
+                        });
+                    (visible.unwrap_or(bounds), occluded)
                 };
                 let strip = chrome.and_then(|c| c.strip(tabs.node));
                 if let Some(strip) = strip {
                     for action in &strip.leading_actions {
-                        let occluded = child_occluded(action.bounds);
+                        let (bounds, occluded) = project_bounds(action.bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::HeaderAction(
                                 A11yActionOwner::TabStrip(tabs.node),
                                 action.id,
                             ),
                             A11yRole::Button,
-                            action.bounds,
+                            bounds,
                             A11yLabelHint::HeaderAction(action.id),
                         );
                         node.state.focusable = !occluded;
                         node.state.occluded = occluded;
                         tablist_children.push(&mut self.nodes, node);
                     }
+                }
 
-                    for tab in &strip.tabs {
-                        let occluded = child_occluded(tab.visible_bounds);
-                        let pos = tabs
-                            .visible_members()
-                            .position(|m| m.key == tab.key)
-                            .map(|idx| (idx + 1, set_size));
-                        let mut tab_node = A11yNode::new(
-                            A11yIdentity::Tab(tabs.node, tab.key),
-                            A11yRole::Tab,
-                            tab.visible_bounds,
-                            A11yLabelHint::Tab(tabs.node, tab.key),
-                        );
-                        tab_node.position = pos;
-                        tab_node.state.selected = tab.selected;
-                        tab_node.state.pinned = tab.pinned;
-                        tab_node.state.focusable = !occluded;
-                        tab_node.state.occluded = occluded;
-                        let tab_idx = tablist_children.push(&mut self.nodes, tab_node);
-                        if tab.selected {
-                            selected_tab_idx = Some(tab_idx);
-                        }
-                        if let Some(close_bounds) = tab.close_bounds() {
-                            let close_occluded = !visible_header.contains(close_bounds.center())
-                                || child_occluded(close_bounds);
-                            let mut close_node = A11yNode::new(
-                                A11yIdentity::TabCloseButton(tabs.node, tab.key),
-                                A11yRole::Button,
-                                close_bounds,
-                                A11yLabelHint::CloseTab(tabs.node, tab.key),
-                            );
-                            close_node.state.focusable = !close_occluded;
-                            close_node.state.occluded = close_occluded;
-                            let mut tab_children = ChildAppender::new(tab_idx);
-                            tab_children.push(&mut self.nodes, close_node);
-                        }
+                // The strip retains model order in either direction. Only consume a solved
+                // tab when its member is reached, keeping offscreen identities in the arena.
+                let mut solved = strip.into_iter().flat_map(|s| &s.tabs).peekable();
+                for (idx, member) in tabs.visible_members().enumerate() {
+                    let tab = solved.next_if(|tab| tab.key == member.key);
+                    let (bounds, occluded) = match tab {
+                        Some(tab) => project_bounds(tab.visible_bounds),
+                        None if strip.is_some() => (visible_header, true),
+                        None => project_bounds(visible_header),
+                    };
+                    let mut tab_node = A11yNode::new(
+                        A11yIdentity::Tab(tabs.node, member.key),
+                        A11yRole::Tab,
+                        bounds,
+                        A11yLabelHint::Tab(tabs.node, member.key),
+                    );
+                    tab_node.position = Some((idx + 1, set_size));
+                    tab_node.state.selected = member.selected;
+                    tab_node.state.pinned = member.pinned;
+                    tab_node.state.focusable = !occluded;
+                    tab_node.state.occluded = occluded;
+                    let tab_idx = tablist_children.push(&mut self.nodes, tab_node);
+                    if member.selected {
+                        selected_tab_idx = Some(tab_idx);
                     }
+                    if let Some(slot) = tab.and_then(crate::SolvedTabItem::close_slot)
+                        && let Some(close_bounds) = slot.clipped_to(visible_header)
+                    {
+                        let close_occluded = header_occluded
+                            || !slot.is_center_visible_in(visible_header)
+                            || layout.is_rect_fully_occluded_by_upper_layers(close_bounds, owner);
+                        let mut close_node = A11yNode::new(
+                            A11yIdentity::TabCloseButton(tabs.node, member.key),
+                            A11yRole::Button,
+                            close_bounds,
+                            A11yLabelHint::CloseTab(tabs.node, member.key),
+                        );
+                        close_node.state.focusable = !close_occluded;
+                        close_node.state.occluded = close_occluded;
+                        let mut tab_children = ChildAppender::new(tab_idx);
+                        tab_children.push(&mut self.nodes, close_node);
+                    }
+                }
 
+                if let Some(strip) = strip {
                     if let Some(bounds) = strip.scroll_backward {
-                        let occluded = child_occluded(bounds);
+                        let (bounds, occluded) = project_bounds(bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::StripControl(tabs.node, StripControlKind::ScrollBackward),
                             A11yRole::Button,
@@ -919,7 +930,7 @@ impl A11yTree {
                     }
 
                     if let Some(bounds) = strip.scroll_forward {
-                        let occluded = child_occluded(bounds);
+                        let (bounds, occluded) = project_bounds(bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::StripControl(tabs.node, StripControlKind::ScrollForward),
                             A11yRole::Button,
@@ -933,7 +944,7 @@ impl A11yTree {
                     }
 
                     if let Some(bounds) = strip.overflow_menu {
-                        let occluded = child_occluded(bounds);
+                        let (bounds, occluded) = project_bounds(bounds);
                         let expanded = open_popup_node == Some(tabs.node);
                         let mut node = A11yNode::new(
                             A11yIdentity::StripControl(tabs.node, StripControlKind::OverflowMenu),
@@ -951,38 +962,19 @@ impl A11yTree {
                     }
 
                     for action in &strip.trailing_actions {
-                        let occluded = child_occluded(action.bounds);
+                        let (bounds, occluded) = project_bounds(action.bounds);
                         let mut node = A11yNode::new(
                             A11yIdentity::HeaderAction(
                                 A11yActionOwner::TabStrip(tabs.node),
                                 action.id,
                             ),
                             A11yRole::Button,
-                            action.bounds,
+                            bounds,
                             A11yLabelHint::HeaderAction(action.id),
                         );
                         node.state.focusable = !occluded;
                         node.state.occluded = occluded;
                         tablist_children.push(&mut self.nodes, node);
-                    }
-                } else {
-                    let fallback_occluded = child_occluded(visible_header);
-                    for (idx, member) in tabs.visible_members().enumerate() {
-                        let mut tab_node = A11yNode::new(
-                            A11yIdentity::Tab(tabs.node, member.key),
-                            A11yRole::Tab,
-                            visible_header,
-                            A11yLabelHint::Tab(tabs.node, member.key),
-                        );
-                        tab_node.position = Some((idx + 1, set_size));
-                        tab_node.state.selected = member.selected;
-                        tab_node.state.pinned = member.pinned;
-                        tab_node.state.focusable = !fallback_occluded;
-                        tab_node.state.occluded = fallback_occluded;
-                        let tab_idx = tablist_children.push(&mut self.nodes, tab_node);
-                        if member.selected {
-                            selected_tab_idx = Some(tab_idx);
-                        }
                     }
                 }
 

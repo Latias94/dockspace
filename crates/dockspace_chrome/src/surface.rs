@@ -120,6 +120,14 @@ pub struct ChromeSurfaceState {
     dock_actions: BTreeMap<RootId, ActionBucket>,
 }
 
+impl ActionBucket {
+    fn register(&mut self, action: SolvedHeaderAction) {
+        self.items.retain(|(existing, _)| *existing != action.id);
+        self.items.push((action.id, action.bounds));
+        self.stale = false;
+    }
+}
+
 impl ChromeSurfaceState {
     /// Retained scroll position, including temporarily hidden nodes.
     pub fn scroll_offset(&self, node: NodeId) -> f64 {
@@ -201,6 +209,10 @@ impl ChromeSurfaceState {
 
     /// Starts a new menu generation and highlights its selected or first row.
     pub fn open_popup(&mut self, popup: OverflowPopup) {
+        if !popup_is_usable(popup.frame, &popup.menu) {
+            self.close_popup();
+            return;
+        }
         let rows = &popup.menu.rows;
         self.navigation.open(
             rows.iter()
@@ -215,13 +227,9 @@ impl ChromeSurfaceState {
 
     /// Replaces the presented geometry after scrolling or resizing, retaining identity.
     ///
-    /// Closes the popup when navigation is no longer open or `menu` has no rows.
+    /// Closes the popup when navigation is closed or the frame, viewport or row list is empty.
     pub fn update_popup(&mut self, frame: LogicalRect, menu: SolvedPopupMenu) {
-        if !self.navigation.is_open() {
-            self.popup = None;
-            return;
-        }
-        if menu.rows.is_empty() {
+        if !self.navigation.is_open() || !popup_is_usable(frame, &menu) {
             self.close_popup();
             return;
         }
@@ -251,6 +259,13 @@ impl ChromeSurfaceState {
         self.popup.as_ref().filter(|_| self.navigation.is_open())
     }
 
+    /// Returns the popup only while its owning tab container is presented.
+    #[must_use]
+    pub fn popup_for<'a>(&'a self, layout: &SurfaceLayout) -> Option<&'a OverflowPopup> {
+        self.popup()
+            .filter(|popup| layout.tabs(popup.node).is_some())
+    }
+
     /// Retained popup navigation, including its generation.
     pub const fn navigation(&self) -> &PopupNavigation<TabKey> {
         &self.navigation
@@ -272,16 +287,15 @@ impl ChromeSurfaceState {
 
     /// Registers a title button in paint order.
     pub fn register_floating_action(&mut self, id: FloatingId, action: SolvedHeaderAction) {
-        let bucket = self.floating_actions.entry(id).or_default();
-        bucket.items.push((action.id, action.bounds));
-        bucket.stale = false;
+        self.floating_actions
+            .entry(id)
+            .or_default()
+            .register(action);
     }
 
     /// Registers a drawer control in paint order, including a fallback pill or strip toggle.
     pub fn register_edge_dock_action(&mut self, root: RootId, action: SolvedHeaderAction) {
-        let bucket = self.dock_actions.entry(root).or_default();
-        bucket.items.push((action.id, action.bounds));
-        bucket.stale = false;
+        self.dock_actions.entry(root).or_default().register(action);
     }
 
     /// Returns registered title actions for `id` in paint order.
@@ -313,7 +327,7 @@ impl ChromeSurfaceState {
         if options.modal_blocked {
             return SurfaceHit::new(Hit::Blocked, None);
         }
-        if let Some(popup) = self.popup() {
+        if let Some(popup) = self.popup_for(layout) {
             let kind = if popup.frame.contains(point) {
                 match popup.menu.hit_test(point) {
                     Some(PopupMenuHit::RowBody(key)) => Hit::PopupRow(popup.node, key),
@@ -381,14 +395,16 @@ impl ChromeSurfaceState {
                 if dock.open && dock.bounds.contains(point) {
                     return interior(Hit::EdgeDockBackground(dock.side));
                 }
-            } else if layer.bounds.contains(point) {
+            } else {
                 if layout
                     .surface_unzoom_fallback_bounds()
                     .is_some_and(|r| r.contains(point))
                 {
                     return hit(Hit::Blocked);
                 }
-                return interior(Hit::EmptyArea);
+                if layer.bounds.contains(point) {
+                    return interior(Hit::EmptyArea);
+                }
             }
         }
         SurfaceHit::new(Hit::Outside, None)
@@ -403,7 +419,7 @@ impl ChromeSurfaceState {
         point: LogicalPoint,
         options: SurfaceHitOptions,
     ) -> bool {
-        if options.modal_blocked || self.popup().is_some() {
+        if options.modal_blocked || self.popup_for(layout).is_some() {
             return false;
         }
         let Some(rect) = layout.surface_unzoom_fallback_bounds() else {
@@ -425,7 +441,7 @@ impl ChromeSurfaceState {
             return Some(SurfaceHitKind::EdgeDockAction(dock.side, id));
         }
         dock.resize_handle
-            .filter(|r| r.contains(point))
+            .filter(|r| r.contains(point) && (dock.open || (dock.collapsible && dock.can_expand())))
             .map(|_| SurfaceHitKind::EdgeDockResize(dock.side))
     }
 
@@ -467,6 +483,14 @@ impl ChromeSurfaceState {
             .find(|p| p.clip_bounds.contains(point))
             .map(|p| Hit::Pane(p.item))
     }
+}
+
+fn popup_is_usable(frame: LogicalRect, menu: &SolvedPopupMenu) -> bool {
+    !menu.rows.is_empty()
+        && frame.width() > 0.0
+        && frame.height() > 0.0
+        && menu.viewport.width() > 0.0
+        && menu.viewport.height() > 0.0
 }
 
 fn clear_buckets<K: Ord>(buckets: &mut BTreeMap<K, ActionBucket>) {

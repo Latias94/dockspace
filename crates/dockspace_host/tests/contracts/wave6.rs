@@ -1762,12 +1762,8 @@ fn host_integration_guide_blueprints_compile_and_execute() {
     );
 }
 
-#[cfg(feature = "chrome")]
 #[test]
-fn deep_audit_select_tab_focus_live_zoom_scroll_step_and_rebuild_effects() {
-    use dockspace_chrome::ChromeSurfaceState;
-    use dockspace_host::prelude::*;
-    use std::time::Duration;
+fn select_tab_and_focus_respect_live_visibility_and_zoom() {
     let rect = |x, y, w, h| LogicalRect::new(x, y, w, h).unwrap();
     // 1. P1-7 & P2: DockAction::SelectTab rejects hidden tab; FocusNavigator respects live zoom
     //    even against a pre-zoom solved layout snapshot.
@@ -1821,7 +1817,15 @@ fn deep_audit_select_tab_focus_live_zoom_scroll_step_and_rebuild_effects() {
         nav.resolve(Some(tabs_node), FocusCommand::FocusPrevRegion),
         None
     );
+}
 
+#[cfg(feature = "chrome")]
+#[test]
+fn invalid_scroll_step_uses_default() {
+    use dockspace_chrome::ChromeSurfaceState;
+    use dockspace_host::prelude::*;
+    use std::time::Duration;
+    let rect = |x, y, w, h| LogicalRect::new(x, y, w, h).unwrap();
     // 2. P2: ChromeInputStateMachine sanitizes non-finite/non-positive scroll_step.
     let mut machine = ChromeInputStateMachine::new(ChromeInputConfig {
         scroll_step: f64::NAN,
@@ -1891,7 +1895,11 @@ fn deep_audit_select_tab_focus_live_zoom_scroll_step_and_rebuild_effects() {
         &mut intents,
     );
     assert!(chrome.scroll_offset(narrow_node) > 0.0);
+}
 
+#[test]
+fn rebuild_effects_preserves_rebound_and_deduplicates_retired_surfaces() {
+    use dockspace_host::prelude::*;
     // 3. P2: ReconcilePlan::rebuild_effects skips CloseSurface for rebound surfaces and deduplicates.
     let pop = SurfaceId::const_new::<9>();
     let gone = SurfaceId::const_new::<10>();
@@ -1963,4 +1971,355 @@ fn deep_audit_select_tab_focus_live_zoom_scroll_step_and_rebuild_effects() {
         1,
         "CloseSurface effects must be deduplicated"
     );
+}
+
+#[test]
+fn external_ownership_expires_even_if_the_entire_internal_drag_was_unobserved() {
+    use dockspace_host::gesture::{GestureCoordinator, GesturePhase};
+    let mut core = model();
+    let tabs = core.item_location(item(1)).unwrap().node;
+    let mut gestures = GestureCoordinator::default();
+    gestures.begin_external_drag(&mut core);
+    core.begin_drag(
+        DragSource::Tab { tabs, key: key(1) },
+        LogicalPoint::ZERO,
+        None,
+    )
+    .unwrap();
+    assert!(core.cancel_drag());
+    assert_eq!(gestures.phase(&core), GesturePhase::Idle);
+    assert!(!gestures.end_external_drag(&mut core));
+}
+
+#[test]
+fn live_selection_hiding_and_pinning_override_presented_tab_metadata() {
+    use FocusCommand::*;
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut core = model();
+        let layout = solve_in(&core, MAIN_SURFACE, dir);
+        let node = core.item_location(item(1)).unwrap().node;
+        let (forward, backward) = if dir == LayoutDirection::Ltr {
+            (FocusTabRight, FocusTabLeft)
+        } else {
+            (FocusTabLeft, FocusTabRight)
+        };
+        let navigate = |core: &Dockspace, cmd| {
+            FocusNavigator {
+                core,
+                layout: &layout,
+            }
+            .resolve(Some(node), cmd)
+        };
+        let select = |i| Some(FocusIntent::Action(DockAction::SelectTab(node, key(i))));
+        core.set_item_visibility(item(2), false).unwrap();
+        assert_eq!(navigate(&core, forward), select(3));
+        core.select_tab(node, key(3)).unwrap();
+        assert_eq!(navigate(&core, backward), select(1));
+        core.pin_tab(node, key(3)).unwrap();
+        let menu = |core: &Dockspace, target, disabled_policy| {
+            build_menu(
+                core,
+                &layout,
+                target,
+                MenuOptions {
+                    disabled_policy,
+                    ..Default::default()
+                },
+                &DefaultMenuHostPolicy,
+            )
+        };
+        for policy in [DisabledPolicy::OmitDisabled, DisabledPolicy::ShowDisabled] {
+            let sections = menu(&core, MenuTarget::TabList { tabs: node }, policy);
+            let [MenuSection::TabList(rows)] = sections.as_slice() else {
+                panic!("expected tab list")
+            };
+            assert_eq!(
+                rows.iter()
+                    .find(|m| m.action == DockAction::SelectTab(node, key(2)))
+                    .map(|m| m.enabled),
+                (policy == DisabledPolicy::ShowDisabled).then_some(false)
+            );
+            for row in rows {
+                let MenuItemRole::SelectTab {
+                    key: k,
+                    selected,
+                    pinned,
+                    ..
+                } = row.role
+                else {
+                    panic!()
+                };
+                assert_eq!((selected, pinned), (k == key(3), k == key(3)));
+            }
+            let panel = |i| {
+                menu(
+                    &core,
+                    MenuTarget::PanelActions { node, key: key(i) },
+                    policy,
+                )
+            };
+            let context = |i| {
+                menu(
+                    &core,
+                    MenuTarget::TabContext {
+                        tabs: node,
+                        key: key(i),
+                    },
+                    policy,
+                )
+            };
+            assert_eq!(panel(1), []);
+            assert_ne!(panel(3), []);
+            assert_ne!(context(1), []);
+            assert_eq!(context(2), []);
+        }
+        core.set_item_visibility(item(1), false).unwrap();
+        core.set_item_visibility(item(5), false).unwrap();
+        assert_eq!(navigate(&core, FocusLastTab), select(4));
+        core.select_tab(node, key(4)).unwrap();
+        assert_eq!(navigate(&core, FocusFirstTab), select(3));
+        assert_eq!(navigate(&core, forward), select(3));
+    }
+}
+
+#[test]
+fn zoom_routes_commands_by_live_scope_even_with_an_older_frame() {
+    use FocusCommand::*;
+    let tab_commands = [
+        FocusNextTab,
+        FocusPrevTab,
+        FocusTabLeft,
+        FocusTabRight,
+        FocusFirstTab,
+        FocusLastTab,
+    ];
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let split = DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([item(1), item(2)]), DockNode::pane(item(3))],
+        )
+        .unwrap();
+        let drawer = RootId::const_new::<9>();
+        let surface = DockSurface::new(MAIN_SURFACE, DockRoot::new(MAIN_ROOT, split))
+            .with_edge_dock(
+                EdgeDockSpec::new(
+                    DockSide::Left,
+                    DockRoot::new(drawer, DockNode::tabs([item(4), item(5)])),
+                    180.,
+                )
+                .with_open(true),
+            );
+        let mut core =
+            Dockspace::from_layout(DockLayout::new([surface]).unwrap(), DockPolicy::default())
+                .unwrap();
+        let before = solve_in(&core, MAIN_SURFACE, dir);
+        let main = core.item_location(item(1)).unwrap().node;
+        let bare = core.item_location(item(3)).unwrap().node;
+        let side = core.item_location(item(4)).unwrap().node;
+        let restore = Some(FocusIntent::Action(DockAction::Unzoom(MAIN_SURFACE)));
+        let split = before.all_splitters().next().unwrap().id;
+        let adjust = AdjustSplitter(split, SplitterAdjustment::Maximum);
+        for zoom in [ZoomTarget::Node(side), ZoomTarget::Root(drawer)] {
+            core.zoom(MAIN_SURFACE, zoom).unwrap();
+            let frame = solve_in(&core, MAIN_SURFACE, dir);
+            for layout in [&before, &frame] {
+                let nav = FocusNavigator {
+                    core: &core,
+                    layout,
+                };
+                assert_eq!(nav.resolve(Some(main), ToggleZoom), restore);
+                assert_eq!(nav.resolve(Some(main), adjust), None);
+                for cmd in tab_commands.into_iter().chain([CloseFocused]) {
+                    assert_eq!(nav.resolve(Some(main), cmd), None, "{cmd:?}");
+                }
+                assert_eq!(nav.resolve(Some(bare), CloseFocused), None);
+                assert_eq!(
+                    nav.resolve(Some(side), FocusNextTab),
+                    Some(FocusIntent::Cycle(side, 1))
+                );
+                assert_eq!(
+                    nav.resolve(Some(side), CloseFocused),
+                    Some(FocusIntent::Action(DockAction::CloseTab(side, key(4))))
+                );
+            }
+            core.unzoom(MAIN_SURFACE).unwrap();
+        }
+        for zoom in [ZoomTarget::Root(MAIN_ROOT), ZoomTarget::Node(bare)] {
+            core.zoom(MAIN_SURFACE, zoom).unwrap();
+            let nav = FocusNavigator {
+                core: &core,
+                layout: &before,
+            };
+            assert_eq!(
+                nav.resolve(Some(bare), CloseFocused),
+                Some(FocusIntent::Action(DockAction::Close(CloseScope::Item(
+                    item(3)
+                ))))
+            );
+            assert_eq!(nav.resolve(Some(side), CloseFocused), None);
+            core.unzoom(MAIN_SURFACE).unwrap();
+        }
+        core.zoom(MAIN_SURFACE, ZoomTarget::Item(item(1))).unwrap();
+        let zoomed = solve_in(&core, MAIN_SURFACE, dir);
+        for layout in [&before, &zoomed] {
+            let nav = FocusNavigator {
+                core: &core,
+                layout,
+            };
+            for cmd in tab_commands {
+                assert_eq!(nav.resolve(Some(side), cmd), None);
+            }
+            assert_eq!(
+                nav.resolve(Some(side), CloseFocused),
+                Some(FocusIntent::Action(DockAction::Close(CloseScope::Item(
+                    item(1)
+                ))))
+            );
+        }
+        let empty = core
+            .solve(
+                MAIN_SURFACE,
+                LogicalRect::new(0., 0., 0., 0.).unwrap(),
+                dir,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        let nav = FocusNavigator {
+            core: &core,
+            layout: &empty,
+        };
+        assert_eq!(nav.resolve(Some(side), CloseFocused), None);
+        assert_eq!(nav.resolve(Some(side), ToggleZoom), restore);
+        core.unzoom(MAIN_SURFACE).unwrap();
+        core.select_tab(main, key(2)).unwrap();
+        let nav = FocusNavigator {
+            core: &core,
+            layout: &zoomed,
+        };
+        assert_eq!(nav.resolve(Some(side), CloseFocused), None);
+        assert_eq!(nav.resolve(Some(main), CloseFocused), None);
+    }
+}
+
+#[test]
+fn reverse_region_cycle_moves_past_a_just_raised_frame() {
+    for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+        let mut core = model();
+        let r = LogicalRect::new(80., 90., 280., 200.).unwrap();
+        let back = core
+            .add_floating_item(item(8), MAIN_SURFACE, r, None)
+            .unwrap();
+        core.add_floating_item(item(9), MAIN_SURFACE, r, None)
+            .unwrap();
+        let frame = solve_in(&core, MAIN_SURFACE, dir);
+        assert!(!frame.is_pane_focusable(item(8)));
+        assert!(core.bring_floating_to_front(MAIN_SURFACE, back).unwrap());
+        let focused = core.item_location(item(8)).unwrap().node;
+        let nav = FocusNavigator {
+            core: &core,
+            layout: &frame,
+        };
+        assert!(matches!(
+            nav.resolve(Some(focused), FocusCommand::FocusPrevRegion),
+            Some(FocusIntent::FocusRegion {
+                owner: SurfaceHitOwner::Main,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn rebuild_effects_only_focus_active_items_on_surviving_or_reopened_surfaces() {
+    use dockspace_host::session::*;
+    for state in [
+        WindowSlotState::Ready,
+        WindowSlotState::Closing,
+        WindowSlotState::Opening,
+    ] {
+        let mut core = model();
+        core.activate_item(item(1)).unwrap();
+        core.activate_item(item(2)).unwrap();
+        core.activate_item(item(6)).unwrap();
+        let slot = ExistingWindowSlot {
+            instance: SurfaceInstance(CHILD, 1),
+            kind: SurfaceKind::PopOut,
+            state,
+            handle: DeliveredWindow {
+                mount: (),
+                title: None,
+                title_item: None,
+                placement: None,
+            },
+        };
+        let mut plan = ReconcilePlan::diff(&core, [slot]);
+        if state == WindowSlotState::Closing {
+            plan.open.clear();
+        }
+        let mut queue = Vec::new();
+        plan.rebuild_effects(&mut core, &mut queue);
+        let focus = |surface, n| DockEffect::FocusItem {
+            surface,
+            item: item(n),
+        };
+        assert!(!queue.contains(&focus(MAIN_SURFACE, 1)));
+        assert!(queue.contains(&focus(MAIN_SURFACE, 2)));
+        assert_eq!(
+            queue.contains(&DockEffect::CloseSurface { surface: CHILD }),
+            state != WindowSlotState::Ready
+        );
+        assert_eq!(
+            queue.contains(&focus(CHILD, 6)),
+            state != WindowSlotState::Closing
+        );
+        if state == WindowSlotState::Opening {
+            let open = queue
+                .iter()
+                .position(|e| matches!(e, DockEffect::OpenSurface { surface: CHILD, .. }))
+                .unwrap();
+            assert!(open < queue.iter().position(|e| *e == focus(CHILD, 6)).unwrap());
+        }
+    }
+}
+
+#[cfg(feature = "multiview")]
+#[test]
+fn tear_off_activation_obeys_the_final_window_plan() {
+    use dockspace_host::session::*;
+    let mut core = model();
+    let tabs = core.item_location(item(1)).unwrap().node;
+    core.begin_drag(
+        DragSource::Tab { tabs, key: key(1) },
+        LogicalPoint::ZERO,
+        Some((300., 200.)),
+    )
+    .unwrap();
+    let mut update = DragUpdate::local(
+        MAIN_SURFACE,
+        LogicalPoint::ZERO,
+        bounds(),
+        LayoutDirection::Ltr,
+        std::time::Duration::ZERO,
+    );
+    update.desktop = Some(DesktopDragInput {
+        cursor: PhysicalPoint::new(-120., 80.).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: Vec::new(),
+        viewports: Vec::new(),
+    });
+    core.update_drag(&update, &DefaultMetrics).unwrap();
+    let DragCommitOutcome::PoppedOut(surface) = core.commit_drag().unwrap() else {
+        panic!("expected pop-out")
+    };
+    let mut queue = Vec::new();
+    let mut plan = ReconcilePlan::<DeliveredWindow<'_, ()>>::diff(&core, []);
+    let activate = DockEffect::ActivateSurface { surface };
+    plan.rebuild_effects(&mut core.clone(), &mut queue);
+    assert!(queue.contains(&activate));
+    plan.open.retain(|&id| id != surface);
+    plan.rebuild_effects(&mut core, &mut queue);
+    assert!(!queue.contains(&activate));
 }

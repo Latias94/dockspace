@@ -77,7 +77,7 @@ mod visual;
 pub use config::{TabStripConfig, TabStripConfigPatch};
 pub use header::{
     EdgeStripHit, HeaderActionId, HeaderActionSlot, SolvedEdgeStrip, SolvedHeader,
-    SolvedHeaderAction,
+    SolvedHeaderAction, SolvedSurfaceFallback,
 };
 use header::{HeaderBand, horizontal_slice};
 pub use labels::DockLabels;
