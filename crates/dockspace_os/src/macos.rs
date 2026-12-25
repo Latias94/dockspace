@@ -122,6 +122,9 @@ pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalP
     let primary_height = primary_screen_height(&NSScreen::screens(mtm))?;
     let view = extract_ns_view(handle, mtm)?;
     let window = view.window()?;
+    if window.isMiniaturized() {
+        return None;
+    }
     let in_window = view.convertRect_toView(view.bounds(), None);
     let in_screen = window.convertRectToScreen(in_window);
     appkit_rect_top_left(rect_components(in_screen), primary_height)

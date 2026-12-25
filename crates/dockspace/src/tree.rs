@@ -10,7 +10,7 @@ use crate::model::{
     RootAllocation, SurfaceKind, TabDecl, ViewportPlacement, ZoomTarget,
 };
 
-mod grid;
+pub(crate) mod grid;
 mod mutations;
 mod normalize;
 mod queries;
@@ -210,6 +210,7 @@ impl WorkspaceTree {
                     ));
                 }
                 dock_decl.validate()?;
+                let clamped_size = dock_decl.clamped_size();
                 max_external_id = max_external_id.max(dock_decl.root.id.get());
                 let root_id = tree.insert_root_decl(dock_decl.root, &mut seen_items)?;
                 edge_docks.insert(
@@ -221,7 +222,7 @@ impl WorkspaceTree {
                         root: root_id,
                         open: dock_decl.open,
                         collapsible: dock_decl.collapsible,
-                        size: dock_decl.size.max(dock_decl.min_size),
+                        size: clamped_size,
                         min_size: dock_decl.min_size,
                         max_size: dock_decl.max_size,
                         collapsed_strip_extent: dock_decl.collapsed_strip_extent,

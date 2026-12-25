@@ -121,6 +121,13 @@ enum FuzzOp {
     DockBackToPrimary(u8),
     DockFloatingBack(u8),
     SplitTab(SourcePick, u8),
+    Pin(u8, bool),
+    ZoomMember(u8, u8),
+    Transaction(u8, bool, bool),
+    BeginDrag(SourcePick),
+    BeginResize(u8),
+    Pointer(u16, u16),
+    Finish(bool),
 }
 
 fn zone_from_u8(v: u8) -> DropZone {
@@ -501,9 +508,21 @@ fuzz_target!(|input: FuzzInput| {
         }
     }
 
-    let compare = DockNode::equal_split(Axis::Horizontal, compare_items.map(DockNode::pane))
-        .unwrap()
-        .named_tab("Compare Split");
+    let compare = if input.initial_items & 0x80 == 0 {
+        DockNode::equal_split(Axis::Horizontal, compare_items.map(DockNode::pane))
+    } else {
+        let shape = if input.initial_items & 0x40 == 0 {
+            GridShape::Auto
+        } else {
+            GridShape::Fixed {
+                rows: 1.try_into().unwrap(),
+                columns: 2.try_into().unwrap(),
+            }
+        };
+        DockNode::grid(shape, compare_items.map(DockNode::pane))
+    }
+    .unwrap()
+    .named_tab("Compare");
     let central = DockNode::central_composed_tabs([initial_vec[0].into(), compare]);
     let root = if initial_vec.len() >= 2 {
         DockNode::equal_split(
@@ -554,6 +573,97 @@ fuzz_target!(|input: FuzzInput| {
         let items = ds.all_items();
 
         match op {
+            FuzzOp::Pin(i, pinned) => {
+                if let Some(item) = pick(&items, i)
+                    && let Some(loc) = ds.item_location(item)
+                    && ds.set_tab_pinned(loc.node, item.into(), pinned).is_ok()
+                {
+                    assert_eq!(ds.is_tab_pinned(loc.node, item.into()), pinned);
+                }
+            }
+            FuzzOp::ZoomMember(i, kind) => {
+                if let Some(item) = pick(&items, i)
+                    && let Some(loc) = ds.item_location(item)
+                {
+                    let _ = match kind % 3 {
+                        0 => ds.zoom(loc.surface, ZoomTarget::Root(loc.root)),
+                        1 => ds.zoom(loc.surface, ZoomTarget::Item(item)),
+                        _ => ds.zoom_tab(loc.surface, loc.node, item.into()),
+                    };
+                }
+            }
+            FuzzOp::Transaction(i, commit, undo) => {
+                if let Some(item) = pick(&items, i) {
+                    let mut history = LayoutHistory::with_initial(2, &ds);
+                    let before = ds.to_layout();
+                    let result = ds.try_transaction(|stage| {
+                        stage.set_item_visibility(item, !stage.is_item_open(item))?;
+                        assert!(history.record(stage));
+                        if undo {
+                            assert!(history.apply_undo(stage)?);
+                        }
+                        if commit {
+                            Ok(())
+                        } else {
+                            Err(DockError::InvalidMove("rollback"))
+                        }
+                    });
+                    if result.is_err() {
+                        assert_eq!(before, ds.to_layout());
+                        assert_eq!(history.len(), 1);
+                    }
+                    assert_eq!(history.current(), Some(&ds.to_layout()));
+                }
+            }
+            FuzzOp::BeginDrag(source) => {
+                if let Some((_, src)) = pick_source(&ds, &items, source, bounds, dir) {
+                    let _ = ds.begin_drag(src, LogicalPoint::ZERO, None);
+                }
+            }
+            FuzzOp::BeginResize(i) => {
+                let layout = ds.solve(MAIN_SURFACE, bounds, dir, &m).unwrap();
+                let arms: Vec<_> = layout
+                    .all_splitters()
+                    .filter(|s| s.operable)
+                    .copied()
+                    .collect();
+                if let Some(arm) = pick(&arms, i) {
+                    let _ = ds.begin_splitter_resize(
+                        MAIN_SURFACE,
+                        arm.id,
+                        arm.hit_bounds.center(),
+                        bounds,
+                        dir,
+                        &m,
+                    );
+                } else if let Some(fl) = layout.contained.first() {
+                    let _ = ds.begin_floating_move(MAIN_SURFACE, fl.id, fl.title_bounds.center());
+                }
+            }
+            FuzzOp::Pointer(x, y) => {
+                let pt = LogicalPoint::new(f64::from(x % 1100), f64::from(y % 720)).unwrap();
+                if ds.is_dragging() {
+                    let _ =
+                        ds.update_drag(&DragUpdate::local(MAIN_SURFACE, pt, bounds, dir, now), &m);
+                } else if ds.active_resize_target().is_some() {
+                    let before = ds.to_layout();
+                    let _ = ds.update_resize(pt, &m);
+                    assert_eq!(before, ds.to_layout());
+                }
+            }
+            FuzzOp::Finish(commit) => {
+                if !commit {
+                    let before = ds.to_layout();
+                    ds.cancel_all_gestures();
+                    assert_eq!(before, ds.to_layout());
+                } else if let Some(src) = ds.active_drag_source() {
+                    allow_explicit_pane(&ds, src, &mut allowed_bare);
+                    let _ = ds.commit_drag();
+                } else {
+                    let _ = ds.commit_resize();
+                }
+                assert!(!ds.has_active_gesture());
+            }
             FuzzOp::Activate(i) if !items.is_empty() => {
                 let _ = ds.activate_item(items[usize::from(i) % items.len()]);
             }
@@ -1048,10 +1158,32 @@ fuzz_target!(|input: FuzzInput| {
                 } else {
                     None
                 };
-                let _ = ds.update_external_drag(MAIN_SURFACE, pt, bounds, dir, tab_slot, &m, now);
-                let _ = ds.poll_timers(now + Duration::from_secs(1));
-                let _ = commit;
-                let _ = ds.clear_external_drag();
+                let mut update = DragUpdate::local(MAIN_SURFACE, pt, bounds, dir, now);
+                update.tab_slot = tab_slot;
+                let preview = ds.update_external_drag_sample(&update, &m).unwrap();
+                assert_eq!(
+                    preview.target,
+                    ds.resolve_external_drop(&update, &m).unwrap().target
+                );
+                if commit {
+                    let _ = ds.poll_timers(now + Duration::from_secs(1));
+                }
+                let released = ds.clear_external_drag();
+                if !commit {
+                    assert_eq!(released, preview.target);
+                }
+                if let Some(target) = released {
+                    assert_eq!(target.surface, MAIN_SURFACE);
+                    if let Some(node) = target.node {
+                        assert_eq!(ds.node_location(node).unwrap().0, target.surface);
+                        if let Some(index) = target.tab_index {
+                            assert!(index <= ds.tabs_members(node).unwrap().len());
+                        }
+                    } else {
+                        assert_eq!(ds.main_root(target.surface), target.root);
+                    }
+                }
+                assert!(!ds.has_external_drag());
             }
             FuzzOp::FloatSource(source) if items.len() > 1 => {
                 if let Some((MAIN_SURFACE, src)) = pick_source(&ds, &items, source, bounds, dir) {
@@ -1070,9 +1202,9 @@ fuzz_target!(|input: FuzzInput| {
                 if let Ok(solved) = ds.solve(MAIN_SURFACE, bounds, dir, &m)
                     && !solved.contained.is_empty()
                 {
-                    let before = ds.to_layout();
                     let fl = &solved.contained[usize::from(idx) % solved.contained.len()];
                     let _ = ds.bring_floating_to_front(MAIN_SURFACE, fl.id);
+                    let before = ds.to_layout();
                     let start = fl.title_bounds.center();
                     let started = if resize {
                         let re = ResizeEdge::ALL[usize::from(edge) % ResizeEdge::ALL.len()];
@@ -1092,9 +1224,7 @@ fuzz_target!(|input: FuzzInput| {
                             let _ = ds.commit_resize();
                         } else {
                             assert!(ds.cancel_resize());
-                            // Note: `bring_floating_to_front` already mutated Z-order before resize started;
-                            // `cancel_resize` restores exact bounds of the floating window!
-                            let _ = before;
+                            assert_eq!(ds.to_layout(), before);
                         }
                     }
                 }

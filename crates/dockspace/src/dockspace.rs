@@ -85,9 +85,9 @@ impl std::ops::BitOr for RevisionChanges {
 }
 
 pub(crate) type TxGate = Arc<AtomicU8>;
-const STAGED: u8 = 0;
-const COMMITTED: u8 = 1;
-const ABORTED: u8 = 2;
+pub(crate) const STAGED: u8 = 0;
+pub(crate) const COMMITTED: u8 = 1;
+pub(crate) const ABORTED: u8 = 2;
 
 struct TxCommitGuard(TxGate);
 
@@ -128,6 +128,7 @@ pub struct Dockspace {
     instance_id: WorkspaceInstanceId,
     staged_fallback_id: WorkspaceInstanceId,
     reset_generation: u64,
+    gesture_generation: u64,
     pub(crate) tx_gates: Vec<TxGate>,
     revision: WorkspaceRevision,
     tree: WorkspaceTree,
@@ -195,6 +196,7 @@ impl Dockspace {
             instance_id,
             staged_fallback_id: instance_id,
             reset_generation: self.reset_generation,
+            gesture_generation: self.gesture_generation,
             tx_gates,
             revision: self.revision,
             tree: self.tree.clone(),
@@ -248,6 +250,19 @@ impl Dockspace {
         self.reset_generation
     }
 
+    /// Returns the monotonic generation of internal drag and resize gestures.
+    ///
+    /// Starts at zero and advances on each successful gesture start and layout reset or
+    /// replacement. A gesture that ends between two observations still advances the count.
+    #[must_use]
+    pub const fn gesture_generation(&self) -> u64 {
+        self.gesture_generation
+    }
+
+    pub(crate) fn bump_gesture_generation(&mut self) {
+        self.gesture_generation = self.gesture_generation.saturating_add(1);
+    }
+
     /// Creates a new workspace from a declarative [`DockLayout`] and [`DockPolicy`].
     pub fn from_layout(layout: DockLayout, policy: DockPolicy) -> Result<Self, DockError> {
         Self::from_layout_with_config(layout, policy, LayoutConfig::default())
@@ -265,6 +280,7 @@ impl Dockspace {
             instance_id,
             staged_fallback_id: instance_id,
             reset_generation: 1,
+            gesture_generation: 0,
             tx_gates: Vec::new(),
             revision: WorkspaceRevision {
                 version: 1,
@@ -401,6 +417,11 @@ impl Dockspace {
         {
             staged.tx_gates.pop();
             guard.commit();
+        } else {
+            staged.gesture_generation = staged
+                .gesture_generation
+                .max(self.gesture_generation)
+                .saturating_add(1);
         }
         *self = staged;
         Ok(value)
@@ -557,6 +578,13 @@ impl Dockspace {
     #[must_use]
     pub fn item_location(&self, item: ItemId) -> Option<ItemLocation> {
         self.tree.item_location(item)
+    }
+
+    /// Returns the generation of the current instance of `item`, including hidden items.
+    /// Compare within a workspace to detect [`Self::renew_item_instance`] or reinsertion.
+    #[must_use]
+    pub fn item_generation(&self, item: ItemId) -> Option<u64> {
+        self.tree.item_generation(item)
     }
 
     /// Returns whether `item` is present in the workspace and currently visible (not hidden).
@@ -823,7 +851,7 @@ impl Dockspace {
                             _ => None,
                         });
                 self.record_frame(&layout, &buffers.heights, &mut buffers.scratch.drag);
-                self.motion.animate(
+                if let Err(error) = self.motion.animate(
                     &mut layout,
                     &self.tree,
                     &self.policy,
@@ -833,7 +861,10 @@ impl Dockspace {
                     direct,
                     drop_preview_scope,
                     &mut buffers.scratch,
-                )?;
+                ) {
+                    buffers.scratch.park(layout);
+                    return Err(error);
+                }
                 Ok(layout)
             });
         if solved.is_err() {
@@ -943,6 +974,19 @@ impl Dockspace {
             .retain(|_, surface| surface.kind != SurfaceKind::Provisional);
         self.close.discard_stale(&staged, &self.policy);
         self.tree = staged;
+        let invalid: Vec<_> = self
+            .tree
+            .surfaces
+            .values()
+            .filter_map(|s| {
+                s.zoomed
+                    .filter(|&target| !self.zoom_target_permitted(s.id, target))
+                    .map(|_| s.id)
+            })
+            .collect();
+        for surface in invalid {
+            self.clear_zoom(surface);
+        }
         self.prune_floating_title_heights();
     }
 

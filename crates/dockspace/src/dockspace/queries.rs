@@ -431,21 +431,69 @@ impl Dockspace {
             })
     }
 
+    fn live_focus_node(&self, layout: &SurfaceLayout, root: crate::RootId, node: NodeId) -> bool {
+        if self.node_location(node) != Some((layout.surface, root)) {
+            return false;
+        }
+        let surface = &self.tree.surfaces[&layout.surface];
+        let start = match surface.zoomed {
+            Some(ZoomTarget::Item(item)) => {
+                return self
+                    .item_location(item)
+                    .is_some_and(|loc| loc.node == node && loc.active);
+            }
+            Some(ZoomTarget::Node(id)) => id,
+            Some(ZoomTarget::Root(id)) => {
+                if id != root {
+                    return false;
+                }
+                self.tree.roots[&root].node
+            }
+            None => {
+                if surface
+                    .edge_docks
+                    .values()
+                    .any(|d| d.root == root && !d.open)
+                {
+                    return false;
+                }
+                self.tree.roots[&root].node
+            }
+        };
+        self.tree.is_node_active_in_root(start, node) && self.tree.is_node_visible(node)
+    }
+
     fn first_focusable_in_tree(&self, layout: &SurfaceLayout, tree: &SolvedTree) -> Option<NodeId> {
         if let Some(ZoomTarget::Item(item)) = layout.zoomed {
             return layout
                 .pane(item)
-                .filter(|_| layout.is_pane_focusable(item))
+                .filter(|p| {
+                    self.live_focus_node(layout, p.root, p.node) && layout.is_pane_focusable(item)
+                })
                 .map(|p| p.node);
         }
         tree.tabs
             .iter()
-            .find(|t| t.is_central && layout.tabs_focusable(t))
-            .or_else(|| tree.tabs.iter().find(|t| layout.tabs_focusable(t)))
+            .find(|t| {
+                t.is_central
+                    && self.live_focus_node(layout, t.root, t.node)
+                    && self.selected_tab(t.node) == t.selected
+                    && layout.tabs_focusable(t)
+            })
+            .or_else(|| {
+                tree.tabs.iter().find(|t| {
+                    self.live_focus_node(layout, t.root, t.node)
+                        && self.selected_tab(t.node) == t.selected
+                        && layout.tabs_focusable(t)
+                })
+            })
             .map(|t| t.node)
             .or_else(|| {
                 tree.panes
                     .iter()
+                    .filter(|p| {
+                        p.tabs_node.is_none() && self.live_focus_node(layout, p.root, p.node)
+                    })
                     .find_map(|p| self.resolve_focus_target(layout, p.node))
             })
     }
@@ -470,6 +518,9 @@ impl Dockspace {
         let Some(live_surface) = self.tree.surfaces.get(&layout.surface) else {
             return;
         };
+        if layout.zoomed != live_surface.zoomed {
+            return;
+        }
         if layout.zoomed.is_some() {
             if let Some(main) = &layout.main
                 && let Some(focus_node) = self.first_focusable_in_tree(layout, main)
@@ -545,7 +596,7 @@ impl Dockspace {
                 layout.main_bounds,
                 SurfaceHitOwner::Main,
             )
-            && let Some(focus_node) = Self::first_focusable_in_tree_live(
+            && let Some(focus_node) = self.first_focusable_in_tree_live(
                 layout,
                 live_contained,
                 SurfaceHitOwner::Main,
@@ -568,7 +619,7 @@ impl Dockspace {
                 continue;
             }
             if let Some(tree) = &dock.tree
-                && let Some(focus_node) = Self::first_focusable_in_tree_live(
+                && let Some(focus_node) = self.first_focusable_in_tree_live(
                     layout,
                     live_contained,
                     owner,
@@ -592,7 +643,7 @@ impl Dockspace {
             if Self::is_rect_occluded_live(layout, live_contained, frame.clip_bounds, owner) {
                 continue;
             }
-            if let Some(focus_node) = Self::first_focusable_in_tree_live(
+            if let Some(focus_node) = self.first_focusable_in_tree_live(
                 layout,
                 live_contained,
                 owner,
@@ -673,6 +724,7 @@ impl Dockspace {
     }
 
     fn first_focusable_in_tree_live(
+        &self,
         layout: &SurfaceLayout,
         live_contained: &[crate::tree::ContainedFloating],
         owner: SurfaceHitOwner,
@@ -680,16 +732,13 @@ impl Dockspace {
         tree: &crate::SolvedTree,
     ) -> Option<NodeId> {
         let tabs_focusable = |tabs: &crate::SolvedTabs| {
-            tabs.selected.is_some()
-                && (tabs.header_clip_bounds.is_some_and(|header| {
-                    Self::rect_visible_live(layout, live_contained, owner, owner_clip, header)
-                }) || Self::rect_visible_live(
-                    layout,
-                    live_contained,
-                    owner,
-                    owner_clip,
-                    tabs.content_clip,
-                ))
+            let visible =
+                |rect| Self::rect_visible_live(layout, live_contained, owner, owner_clip, rect);
+            self.live_focus_node(layout, tabs.root, tabs.node)
+                && tabs.selected.is_some()
+                && self.selected_tab(tabs.node) == tabs.selected
+                && (tabs.header_clip_bounds.is_some_and(visible)
+                    || layout.tabs_content_clip(tabs).is_some_and(visible))
         };
         tree.tabs
             .iter()
@@ -697,22 +746,25 @@ impl Dockspace {
             .or_else(|| tree.tabs.iter().find(|tabs| tabs_focusable(tabs)))
             .map(|tabs| tabs.node)
             .or_else(|| {
-                tree.panes.iter().find_map(|pane| match pane.tabs_node {
-                    Some(node) => tree
-                        .tabs
-                        .iter()
-                        .find(|t| t.node == node)
-                        .is_some_and(&tabs_focusable)
-                        .then_some(node),
-                    None => Self::rect_visible_live(
-                        layout,
-                        live_contained,
-                        owner,
-                        owner_clip,
-                        pane.clip_bounds,
-                    )
-                    .then_some(pane.node),
-                })
+                tree.panes
+                    .iter()
+                    .filter(|p| self.live_focus_node(layout, p.root, p.node))
+                    .find_map(|pane| match pane.tabs_node {
+                        Some(node) => tree
+                            .tabs
+                            .iter()
+                            .find(|t| t.node == node)
+                            .is_some_and(&tabs_focusable)
+                            .then_some(node),
+                        None => Self::rect_visible_live(
+                            layout,
+                            live_contained,
+                            owner,
+                            owner_clip,
+                            pane.clip_bounds,
+                        )
+                        .then_some(pane.node),
+                    })
             })
     }
 

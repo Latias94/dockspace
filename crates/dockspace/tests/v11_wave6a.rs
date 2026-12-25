@@ -2340,3 +2340,6 @@ fn deep_audit_zoom_ssot_pinned_close_fallback_and_resize_hygiene() {
     assert!(ds_resize.is_edge_dock_open(S, DockSide::Left));
     assert!(!ds_resize.is_resizing());
 }
+
+#[path = "v11_wave6a/remediation.rs"]
+mod remediation;

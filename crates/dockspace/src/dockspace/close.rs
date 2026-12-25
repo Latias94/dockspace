@@ -229,19 +229,6 @@ impl Dockspace {
     /// The primary surface and its main root are persistent. Use a surface close batch
     /// for application shutdown. Items requiring confirmation are eligible.
     pub fn can_close_scope(&self, scope: CloseScope) -> Result<(), DockError> {
-        if let CloseScope::Item(item) = scope {
-            return self.can_close_item(item);
-        }
-        if let CloseScope::Surface(surface) = scope {
-            self.tree.persistent_surface(surface)?;
-        }
-        if scope == CloseScope::Surface(self.primary_surface())
-            || matches!(scope, CloseScope::Root(root) if self.main_root(self.primary_surface()) == Some(root))
-        {
-            return Err(DockError::PolicyRejected(
-                "cannot close the primary surface or its main root",
-            ));
-        }
         self.tree.preflight_close(&self.policy, scope)
     }
 

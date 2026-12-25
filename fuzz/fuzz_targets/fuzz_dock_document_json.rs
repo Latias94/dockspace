@@ -2,12 +2,48 @@
 
 use std::collections::BTreeSet;
 
+use dockspace::persistence::SavedNode;
 use dockspace::{
     DefaultMetrics, DockDocument, DockLayout, DockNode, DockPolicy, Dockspace, ExternalKey, ItemId,
     ItemKeyMap, LayoutDirection, LogicalRect, MAIN_SURFACE, SolvedTree, SurfaceKind,
     UnknownKeyPolicy,
 };
 use libfuzzer_sys::fuzz_target;
+
+// Re-normalizing fractional shares may move the last bit. Compare weights separately
+// from the exact structure (including tab order, selected indices and pinned prefixes).
+fn assert_canonical(mut left: DockDocument, mut right: DockDocument) {
+    fn shares(a: &mut Vec<f64>, b: &mut Vec<f64>) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.drain(..).zip(b.drain(..)) {
+            assert!((x - y).abs() <= 1e-8 * x.max(y) + f64::from_bits(1));
+        }
+    }
+    for (a, b) in left.nodes.iter_mut().zip(&mut right.nodes) {
+        match (a, b) {
+            (SavedNode::Split { weights: x, .. }, SavedNode::Split { weights: y, .. }) => {
+                shares(x, y)
+            }
+            (
+                SavedNode::Grid {
+                    row_weights: r,
+                    col_weights: c,
+                    ..
+                },
+                SavedNode::Grid {
+                    row_weights: s,
+                    col_weights: d,
+                    ..
+                },
+            ) => {
+                shares(r, s);
+                shares(c, d);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(left, right);
+}
 
 fn assert_tree_valid(tree: &SolvedTree, clip: LogicalRect) {
     let eps = 1e-3;
@@ -135,16 +171,48 @@ fuzz_target!(|data: &[u8]| {
                 )
                 .expect("fresh workspace");
                 let mut restored_keys = keys.clone();
-                // The first load already applied its unknown-key policy. All saved keys are known
-                // here so this load must preserve that exact visibility and structure.
+                // Temporary placeholders are intentionally absent from hidden_keys.
                 restored
-                    .load_document(document, &mut restored_keys, |_| true)
+                    .load_document_with_policy(document, &mut restored_keys, policy, |k| {
+                        matches!(k.as_str(), "a" | "b" | "c")
+                    })
                     .expect("reload saved doc");
                 assert_eq!(restored.all_items(), all);
                 let expected = ds.to_layout();
                 let actual = restored.to_layout();
                 assert_eq!(actual.hidden_items, expected.hidden_items);
-                assert_eq!(actual.surfaces, expected.surfaces);
+                assert_eq!(
+                    actual.placeholder_hidden_items,
+                    expected.placeholder_hidden_items
+                );
+                assert_canonical(
+                    saved,
+                    restored.save_document(&restored_keys, Some(1)).unwrap(),
+                );
+                let bounds = LogicalRect::new(0., 0., 1280., 760.).unwrap();
+                for sid in ds.surfaces() {
+                    let first = ds.solve(sid, bounds, LayoutDirection::Ltr, &m).unwrap();
+                    let second = restored
+                        .solve(sid, bounds, LayoutDirection::Ltr, &m)
+                        .unwrap();
+                    assert_eq!(first.all_panes().count(), second.all_panes().count());
+                    for (a, b) in first.all_panes().zip(second.all_panes()) {
+                        assert_eq!(a.item, b.item);
+                        for (x, y) in [
+                            (a.clip_bounds, b.clip_bounds),
+                            (a.layout_bounds, b.layout_bounds),
+                        ] {
+                            for (p, q) in [
+                                (x.x(), y.x()),
+                                (x.y(), y.y()),
+                                (x.width(), y.width()),
+                                (x.height(), y.height()),
+                            ] {
+                                assert!((p - q).abs() <= 1e-4 + 1e-8 * p.abs().max(q.abs()));
+                            }
+                        }
+                    }
+                }
             } else {
                 // Atomic rollback guarantee on every rejected document!
                 assert_eq!(ds.to_layout(), before_layout);

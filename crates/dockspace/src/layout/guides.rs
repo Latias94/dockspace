@@ -49,7 +49,15 @@ pub(crate) fn build_local_drop_guides(
     zones: LocalDropZones,
     mut buttons: Vec<DropGuideButton>,
 ) -> DropGuideCluster {
+    buttons.clear();
     let visible = node_bounds.clamp_to(surface_bounds);
+    if visible.width() <= 0.0 || visible.height() <= 0.0 {
+        return DropGuideCluster {
+            scope: GuideClusterScope::LocalNode(node),
+            root: Some(root),
+            buttons,
+        };
+    }
     let usable = if let Some(clearance) = outer_clearance {
         let Some(usable) = visible
             .intersect(clearance)
@@ -85,17 +93,17 @@ pub(crate) fn build_local_drop_guides(
     let center = usable.center();
     let half = btn * 0.5;
     let mk_clamped = |cx: f64, cy: f64| {
-        let w = btn.min(usable.width().max(1.0));
-        let h = btn.min(usable.height().max(1.0));
+        let w = btn.min(usable.width());
+        let h = btn.min(usable.height());
         let x = (cx - w * 0.5).clamp(usable.x(), (usable.max().x() - w).max(usable.x()));
         let y = (cy - h * 0.5).clamp(usable.y(), (usable.max().y() - h).max(usable.y()));
         LogicalRect::new(x, y, w, h).unwrap_or(usable)
     };
     let fits_inside = |rect: LogicalRect| {
-        rect.x() >= usable.x() - 0.5
-            && rect.y() >= usable.y() - 0.5
-            && rect.max().x() <= usable.max().x() + 0.5
-            && rect.max().y() <= usable.max().y() + 0.5
+        rect.x() >= usable.x()
+            && rect.y() >= usable.y()
+            && rect.max().x() <= usable.max().x()
+            && rect.max().y() <= usable.max().y()
     };
     let preview = |zone: DropZone| compute_zone_preview(node_bounds, zone, direction);
 
@@ -104,7 +112,6 @@ pub(crate) fn build_local_drop_guides(
         LayoutDirection::Rtl => (center.x() + step, center.x() - step),
     };
 
-    buttons.clear();
     buttons.push(DropGuideButton {
         zone: DropZone::Center,
         physical_side: None,

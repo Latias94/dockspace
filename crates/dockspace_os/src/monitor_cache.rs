@@ -16,6 +16,14 @@ pub enum MonitorProbeResult {
 }
 
 impl MonitorProbeResult {
+    fn validated(self) -> Self {
+        match self {
+            Self::Available(monitors) if monitors.is_empty() => Self::Empty,
+            Self::Available(monitors) if !monitors.iter().all(valid_monitor) => Self::Unavailable,
+            result => result,
+        }
+    }
+
     pub(crate) fn into_monitors(self) -> Vec<MonitorWorkArea> {
         match self {
             Self::Available(monitors) => monitors,
@@ -93,20 +101,17 @@ impl MonitorCache {
             .into_monitors()
     }
 
-    /// Probes outside the lock on expiry using the platform clock, or returns
-    /// [`MonitorProbeResult::Unavailable`] on `wasm32` where `std::time::Instant::now` is
-    /// unavailable.
+    /// Browser wasm has no standard monotonic clock. Validate each probe without caching.
     #[must_use]
-    pub fn get_or_refresh_now(
+    pub(crate) fn get_or_refresh_now(
         &self,
         probe: impl FnOnce() -> MonitorProbeResult,
     ) -> MonitorProbeResult {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
         {
-            let _ = probe;
-            MonitorProbeResult::Unavailable
+            probe().validated()
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
         {
             self.get_or_refresh_with(Instant::now(), probe)
         }
@@ -134,13 +139,12 @@ impl MonitorCache {
                 .expect("refresh sequence exhausted");
             (state.epoch, state.refresh_seq)
         };
-        let result = probe();
+        let result = probe().validated();
         let mut state = self.lock();
         // A later refresh or explicit invalidation wins over a slow probe.
         let failure = match result {
             _ if state.epoch != epoch => Unavailable,
-            Available(monitors) if monitors.is_empty() => Empty,
-            Available(monitors) if monitors.iter().all(valid_monitor) => {
+            Available(monitors) => {
                 if state
                     .snapshot
                     .as_ref()
@@ -156,7 +160,7 @@ impl MonitorCache {
                 Unavailable
             }
             Empty => Empty,
-            Available(_) | Unavailable => Unavailable,
+            Unavailable => Unavailable,
         };
         state
             .snapshot
@@ -189,6 +193,27 @@ mod tests {
             ScaleFactor::ONE,
             true,
         )])
+    }
+
+    #[test]
+    fn custom_probe_uses_ttl_only_with_a_platform_clock() {
+        let cache = MonitorCache::with_ttl(Duration::from_secs(60));
+        assert_eq!(cache.get_or_refresh_now(|| sample(0.)), Unavailable);
+        assert_eq!(cache.get_or_refresh_now(|| sample(100.)), sample(100.));
+        let refreshed = cache.get_or_refresh_now(|| sample(200.));
+        if cfg!(all(target_arch = "wasm32", not(target_os = "wasi"))) {
+            assert_eq!(refreshed, sample(200.));
+        } else {
+            assert_eq!(refreshed, sample(100.));
+        }
+    }
+
+    #[test]
+    fn uncached_probe_validation_preserves_empty_and_rejects_invalid_areas() {
+        assert_eq!(sample(100.).validated(), sample(100.));
+        assert_eq!(sample(0.).validated(), Unavailable);
+        assert_eq!(Available(vec![]).validated(), Empty);
+        assert_eq!(Unavailable.validated(), Unavailable);
     }
 
     #[test]

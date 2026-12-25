@@ -36,8 +36,8 @@ pub(super) fn solve_root_tree(
     frozen_grids: Option<&BTreeMap<NodeId, ResolvedGridShape>>,
     overflowed: &mut bool,
     scratch: &mut SolverScratch,
-    mut solved: SolvedTree,
-) -> Result<SolvedTree, DockError> {
+    solved: &mut SolvedTree,
+) -> Result<(), DockError> {
     let shapes = &mut scratch.root_shapes;
     shapes.clear();
     shapes.extend(frozen_grids.unwrap_or(&solved.grid_shapes));
@@ -47,7 +47,7 @@ pub(super) fn solve_root_tree(
     let memo = &mut scratch.root_memo;
     memo.clear();
     let work = &mut scratch.work;
-    work.begin(&mut solved, bounds);
+    work.begin(solved, bounds);
     premeasure_node(
         tree,
         policy,
@@ -74,12 +74,12 @@ pub(super) fn solve_root_tree(
         shapes,
         memo,
         false,
-        &mut solved,
+        solved,
         overflowed,
         work,
     )?;
-    work.finish(&mut solved, config);
-    Ok(solved)
+    work.finish(solved, config);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -98,7 +98,7 @@ pub(super) fn solve_floating(
     metrics: &dyn LayoutMetrics,
     frozen_grids: Option<&BTreeMap<NodeId, ResolvedGridShape>>,
     scratch: &mut SolverScratch,
-    previous: (Option<String>, SolvedTree),
+    previous: &mut (Option<String>, SolvedTree),
 ) -> Result<(SolvedFloating, f64), DockError> {
     let raw_title_h = metrics.floating_title_height(
         FloatingChromeQuery {
@@ -133,9 +133,9 @@ pub(super) fn solve_floating(
     let content_bounds = inner.inset_top(title_h)?;
     let chrome = RootChrome::new(surface, root).with_floating_title_bar(title_bounds, clip);
     let mut overflowed = false;
-    let (mut title, old) = previous;
+    let (title, old) = previous;
     title.clone_from(&root.title);
-    let solved = solve_root_tree(
+    solve_root_tree(
         tree,
         policy,
         config,
@@ -150,6 +150,7 @@ pub(super) fn solve_floating(
         scratch,
         old,
     )?;
+    let solved = std::mem::take(old);
     let title_target = match tree.nodes.get(&root.node).map(|node| &node.kind) {
         Some(NodeKind::Pane { item }) => Some(FloatingTitleTarget::Pane(*item)),
         Some(NodeKind::Tabs { .. }) => solved.tabs.first().and_then(|tabs| {
@@ -170,7 +171,7 @@ pub(super) fn solve_floating(
             z_order,
             is_frontmost,
             title_target,
-            title,
+            title: title.take(),
             outer_bounds: outer,
             clip_bounds: clip,
             title_bounds,
@@ -244,7 +245,8 @@ pub(super) fn build_solved_edge_dock(
             let index = slots.iter().position(|(side, _)| *side == dock.side)?;
             Some(slots.swap_remove(index).1)
         });
-        Some(solve_root_tree(
+        let mut old = previous.unwrap_or_default();
+        if let Err(error) = solve_root_tree(
             tree,
             policy,
             config,
@@ -257,8 +259,12 @@ pub(super) fn build_solved_edge_dock(
             Some(frozen_grids),
             overflowed,
             scratch,
-            previous.unwrap_or_default(),
-        )?)
+            &mut old,
+        ) {
+            scratch.hidden_drawers.push((dock.side, old));
+            return Err(error);
+        }
+        Some(old)
     } else {
         // The static target is closed, but animation may still paint its tree this frame.
         if let Some(previous) = previous {
@@ -470,7 +476,9 @@ pub(super) fn solve_node(
                             }),
                         }
                 });
-            let can_zoom = policy.can_zoom_node(tree, node_id);
+            let measured = &memo[&node_id];
+            let can_zoom =
+                policy.allow_zoom && measured.active_has_items && measured.active_zoomable;
             out.tabs.push(SolvedTabs {
                 node: node_id,
                 root: root_id,

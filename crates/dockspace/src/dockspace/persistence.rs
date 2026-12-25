@@ -56,6 +56,7 @@ impl Dockspace {
             )
         });
         // Gesture cancellation exclusively closes any active provisional ghost surface once.
+        self.bump_gesture_generation();
         self.cancel_all_gestures();
         self.last_surface_bounds.clear();
         self.last_floating_title_heights.clear();

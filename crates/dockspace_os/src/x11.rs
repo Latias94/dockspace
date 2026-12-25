@@ -712,6 +712,10 @@ impl X11Display {
     #[must_use]
     pub fn window_client_origin(&self, handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
         self.with_window(handle, |x11, _, window, geom| {
+            let attrs = x11.conn.get_window_attributes(window)?.reply()?;
+            if window_state(&x11.conn, window, attrs.map_state)? == NativeWindowState::Minimized {
+                return Ok(None);
+            }
             client_origin(&x11.conn, window, geom.root)
         })
         .flatten()

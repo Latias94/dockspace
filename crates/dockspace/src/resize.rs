@@ -438,7 +438,7 @@ pub(crate) fn apply_junction_delta(
     frozen: &FrozenLayout,
     snapshot: &mut BTreeMap<NodeId, SavedNodeWeights>,
     scratch: &mut ResizeScratch,
-) -> Result<bool, DockError> {
+) -> Result<Option<bool>, DockError> {
     if !policy.allow_resizing {
         return Err(DockError::PolicyRejected("resizing is disabled"));
     }
@@ -452,6 +452,12 @@ pub(crate) fn apply_junction_delta(
         metrics,
         frozen,
     )?;
+    if !layout
+        .all_junctions()
+        .any(|j| &j.id == junction && j.operable)
+    {
+        return Ok(None);
+    }
     let tracks = &mut scratch.tracks;
     let mut ranges = [(f64::NEG_INFINITY, f64::INFINITY); 2];
     for &arm in &junction.arms {
@@ -460,7 +466,7 @@ pub(crate) fn apply_junction_delta(
             .find(|s| s.id == arm)
             .ok_or(DockError::UnknownSplitter(arm))?;
         if !solved.operable {
-            return Ok(false);
+            return Ok(None);
         }
         let (lo, hi) = tracks.feasible(tree, layout, arm, config.resize_propagation)?;
         let range = &mut ranges[usize::from(solved.axis == Axis::Vertical)];
@@ -497,7 +503,7 @@ pub(crate) fn apply_junction_delta(
             }
         }
     }
-    Ok(any)
+    Ok(Some(any))
 }
 
 /// Applies a displacement `delta_px` (in logical axis coordinates, already sign-adjusted for RTL) to one `SplitterId`,

@@ -482,9 +482,10 @@ impl DockPolicy {
     /// Returns whether `item` allows zooming its container.
     #[must_use]
     pub fn can_zoom_item(&self, item: ItemId) -> bool {
-        if !self.allow_zoom {
-            return false;
-        }
+        self.allow_zoom && self.item_zoomable(item)
+    }
+
+    pub(crate) fn item_zoomable(&self, item: ItemId) -> bool {
         if let Some(rule) = self.item_rules.get(&item) {
             if let Some(zoomable) = rule.zoomable {
                 return zoomable;
@@ -500,14 +501,15 @@ impl DockPolicy {
     }
 
     pub(crate) fn can_zoom_node(&self, tree: &WorkspaceTree, node: NodeId) -> bool {
-        if !self.allow_zoom {
-            return false;
-        }
+        self.allow_zoom && self.node_zoomable(tree, node)
+    }
+
+    pub(crate) fn node_zoomable(&self, tree: &WorkspaceTree, node: NodeId) -> bool {
         let mut nonempty = false;
         let allowed = tree
             .visit_active_node(node, &mut |item| {
                 nonempty = true;
-                if self.can_zoom_item(item) {
+                if self.item_zoomable(item) {
                     std::ops::ControlFlow::Continue(())
                 } else {
                     std::ops::ControlFlow::Break(())

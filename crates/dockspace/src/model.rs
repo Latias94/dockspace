@@ -400,6 +400,18 @@ impl EdgeDockSpec {
     pub const fn with_limits(mut self, min_size: f64, max_size: Option<f64>) -> Self {
         self.min_size = min_size;
         self.max_size = max_size;
+        // Keep invalid inputs intact for validate(), including non-finite extents.
+        if self.size.is_finite()
+            && self.size >= 0.0
+            && min_size.is_finite()
+            && min_size >= 0.0
+            && match max_size {
+                Some(max) => max.is_finite() && max >= min_size,
+                None => true,
+            }
+        {
+            self.size = self.clamped_size();
+        }
         self
     }
 
@@ -433,6 +445,19 @@ impl EdgeDockSpec {
             return Err(DockError::InvalidLayout("invalid edge dock size limits"));
         }
         Ok(())
+    }
+
+    /// Returns the size clamped to the drawer minimum and optional maximum.
+    #[must_use]
+    pub const fn clamped_size(&self) -> f64 {
+        Self::clamp_extent(self.size, self.min_size, self.max_size)
+    }
+
+    pub(crate) const fn clamp_extent(size: f64, min: f64, max: Option<f64>) -> f64 {
+        match max {
+            Some(limit) => size.clamp(min, limit),
+            None => size.max(min),
+        }
     }
 }
 
@@ -864,10 +889,7 @@ impl DockLayout {
         dock.max_size = policy.max_size;
         dock.collapsed_strip_extent = policy.collapsed_strip_extent;
         dock.auto_collapse_below_main_min = policy.auto_collapse_below_main_min;
-        dock.size = dock.size.max(policy.min_size);
-        if let Some(max_size) = policy.max_size {
-            dock.size = dock.size.min(max_size);
-        }
+        dock.size = dock.clamped_size();
         if !policy.collapsible {
             dock.open = true;
         }

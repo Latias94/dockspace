@@ -309,6 +309,10 @@ fn rect_contains(outer: RECT, inner: RECT) -> bool {
 
 pub(crate) fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
     let hwnd = extract_hwnd(handle)?;
+    // SAFETY: IsIconic inspects the borrowed HWND without taking ownership.
+    if unsafe { IsIconic(hwnd) != 0 } {
+        return None;
+    }
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: `pt` is a valid mutable `POINT`; `ClientToScreen` returns 0 if `hwnd` is invalid.
     let ok = unsafe { ClientToScreen(hwnd, &raw mut pt) };
@@ -328,9 +332,10 @@ pub(crate) fn move_window(
     let Some(hwnd) = extract_hwnd(handle) else {
         return false;
     };
-    // SAFETY: `IsWindowVisible` and `IsIconic` safely inspect `hwnd`.
+    // A hidden window can still have a composed frame. Reject stale DWM rectangles in measure.
+    // SAFETY: IsIconic inspects the borrowed HWND.
     let insets = unsafe {
-        if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+        if IsIconic(hwnd) == 0 {
             raw_window_rect(hwnd)
                 .and_then(|outer| DwmFrameInsets::measure(outer, dwm_extended_frame_rect(hwnd)?))
         } else {
@@ -897,6 +902,25 @@ mod tests {
     }
 
     #[test]
+    fn thread_awareness_and_physical_coordinate_contract() {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
+            GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
+        };
+        // SAFETY: both queries read the calling thread's current DPI context.
+        let awareness =
+            unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+        assert!(matches!(
+            awareness,
+            DPI_AWARENESS_PER_MONITOR_AWARE | DPI_AWARENESS_SYSTEM_AWARE | DPI_AWARENESS_UNAWARE
+        ));
+        eprintln!(
+            "Per-monitor physical coordinates available on test thread: {}",
+            awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+        );
+    }
+
+    #[test]
     fn win32_capabilities_and_monitors_work() {
         let caps = capabilities();
         assert!(caps.supports_live_tear_off());
@@ -1146,6 +1170,37 @@ mod tests {
     }
 
     #[test]
+    fn hidden_placement_uses_available_frame_insets() {
+        let Some(window) = TestWindow::with_style(0, WS_OVERLAPPEDWINDOW, 130, 100, 420, 300)
+        else {
+            eprintln!("Skipping hidden placement test without a desktop");
+            return;
+        };
+        let outer = raw_window_rect(window.0).unwrap();
+        let insets = dwm_extended_frame_rect(window.0)
+            .and_then(|frame| DwmFrameInsets::measure(outer, frame));
+        let target = PhysicalRect::new(220., 170., 480., 340.).unwrap();
+        let expected = outer_window_position(target.min(), Some(target.size()), insets);
+        assert!(move_window(
+            window.handle(),
+            target.min(),
+            Some(target.size())
+        ));
+        let actual = raw_window_rect(window.0).unwrap();
+        assert_eq!(
+            (
+                actual.left,
+                actual.top,
+                actual.right - actual.left,
+                actual.bottom - actual.top
+            ),
+            expected
+        );
+        // SAFETY: The test owns this HWND for the entire call.
+        assert_eq!(unsafe { IsWindowVisible(window.0) }, 0);
+    }
+
+    #[test]
     fn position_and_snapshot_round_trip_an_asymmetric_visible_frame() {
         let target = PhysicalRect::new(-800.0, 120.0, 600.0, 400.0).unwrap();
         let outer = RECT {
@@ -1309,6 +1364,7 @@ mod tests {
             None,
             "minimized Win32 window must NOT return (-32000, -32000) bounds"
         );
+        assert!(window_client_origin(guard.handle()).is_none());
         let placement = window_placement(guard.handle()).expect("placement on minimized hwnd");
         assert_eq!(placement.state, NativeWindowState::Minimized);
         assert!(!placement.desktop_coordinates_are_logical);

@@ -178,6 +178,7 @@ impl Dockspace {
             return Err(DockError::PolicyRejected("splitter is not operable"));
         }
         self.cancel_all_gestures();
+        self.bump_gesture_generation();
         self.active_resize = Some(ActiveResize::Splitter {
             surface,
             splitter,
@@ -224,6 +225,7 @@ impl Dockspace {
             return Err(DockError::PolicyRejected("junction is not operable"));
         }
         self.cancel_all_gestures();
+        self.bump_gesture_generation();
         self.active_resize = Some(ActiveResize::Junction {
             surface,
             junction,
@@ -271,6 +273,7 @@ impl Dockspace {
             .find(|d| d.side == side)
             .map_or(initial_stored_size, |d| d.bounds.axis_extent(side.axis()));
         self.cancel_all_gestures();
+        self.bump_gesture_generation();
         self.active_resize = Some(ActiveResize::EdgeDock {
             surface,
             side,
@@ -306,6 +309,7 @@ impl Dockspace {
             self.displayed_floating_bounds_for(surface, floating, initial_bounds)?;
         self.cancel_all_gestures();
         self.bring_floating_to_front(surface, floating)?;
+        self.bump_gesture_generation();
         self.active_resize = Some(ActiveResize::FloatingMove {
             surface,
             floating,
@@ -338,6 +342,7 @@ impl Dockspace {
             self.displayed_floating_bounds_for(surface, floating, initial_bounds)?;
         self.cancel_all_gestures();
         self.bring_floating_to_front(surface, floating)?;
+        self.bump_gesture_generation();
         self.active_resize = Some(ActiveResize::FloatingResize {
             surface,
             floating,
@@ -445,7 +450,7 @@ impl Dockspace {
                     dx_raw
                 };
                 let dy = pointer.y() - origin.y();
-                apply_junction_delta(
+                match apply_junction_delta(
                     &mut self.tree,
                     &self.policy,
                     &self.config,
@@ -459,7 +464,17 @@ impl Dockspace {
                     frozen,
                     initial_weights,
                     scratch,
-                )
+                ) {
+                    // Initial weights were already restored before solving the junction.
+                    Ok(None) => {
+                        self.discard_drop_target(*surface);
+                        #[cfg(feature = "motion")]
+                        self.settle_surface_motion(*surface);
+                        return Ok(false);
+                    }
+                    Ok(Some(changed)) => Ok(changed),
+                    Err(error) => Err(error),
+                }
             }
             ActiveResize::EdgeDock {
                 surface,

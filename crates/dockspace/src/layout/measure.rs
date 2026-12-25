@@ -27,18 +27,22 @@ pub(crate) struct RootChrome {
 
 impl RootChrome {
     pub(crate) fn new(surface: &Surface, root: &Root) -> Self {
+        // A surface owns each root exactly once. Checking the main root and at most four
+        // edge docks avoids scanning the whole floating stack for each floating frame.
+        let edge_dock = surface
+            .edge_docks
+            .values()
+            .find(|dock| dock.root == root.id)
+            .map(|d| d.side);
         Self {
             surface: surface.id,
             root: root.id,
             root_node: root.node,
             is_floating: surface.zoomed.is_none()
-                && surface.contained.iter().any(|frame| frame.root == root.id),
+                && surface.main_root != Some(root.id)
+                && edge_dock.is_none(),
             has_floating_title_bar: false,
-            edge_dock: surface
-                .edge_docks
-                .values()
-                .find(|dock| dock.root == root.id)
-                .map(|d| d.side),
+            edge_dock,
             zoom: surface.zoomed,
         }
     }
@@ -132,7 +136,7 @@ pub(crate) struct ResolvedBounds {
 }
 
 impl ResolvedBounds {
-    fn pane(sizing: PaneSizing, floor: LogicalSize) -> Self {
+    pub(super) fn pane(sizing: PaneSizing, floor: LogicalSize) -> Self {
         let width = sizing.width();
         let height = sizing.height();
         let min = |size: crate::AxisSizing, floor: f64| {
@@ -149,7 +153,7 @@ impl ResolvedBounds {
         }
     }
 
-    fn with_insets(self, insets: ChromeInsets) -> Self {
+    pub(super) fn with_insets(self, insets: ChromeInsets) -> Self {
         let w = |extent: f64| (extent + insets.horizontal()).min(f64::MAX);
         let h = |extent: f64| (extent + insets.vertical()).min(f64::MAX);
         Self {
@@ -319,6 +323,8 @@ pub(super) fn precompute_grid_shapes(
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct NodeMemo {
+    pub(super) active_has_items: bool,
+    pub(super) active_zoomable: bool,
     pub(super) visible: bool,
     pub(super) has_central: bool,
     pub(super) has_items: bool,
@@ -354,6 +360,8 @@ pub(super) fn premeasure_node(
     let Some(node) = tree.nodes.get(&node_id) else {
         let entry = NodeMemo {
             visible: false,
+            active_has_items: false,
+            active_zoomable: true,
             has_central: false,
             has_items: false,
             has_pinned: false,
@@ -368,6 +376,8 @@ pub(super) fn premeasure_node(
     let entry = match &node.kind {
         NodeKind::Pane { item } if tree.is_item_hidden(*item) => NodeMemo {
             visible: false,
+            active_has_items: false,
+            active_zoomable: true,
             has_central: false,
             has_items: true,
             has_pinned: false,
@@ -381,6 +391,8 @@ pub(super) fn premeasure_node(
             );
             NodeMemo {
                 visible: true,
+                active_has_items: true,
+                active_zoomable: policy.item_zoomable(*item),
                 has_central: false,
                 has_items: true,
                 has_pinned: false,
@@ -471,9 +483,19 @@ pub(super) fn premeasure_node(
                     pref_h: None,
                 },
             };
+            let (active_has_items, active_zoomable) = match active_key {
+                Some(TabKey::Item(item)) => (true, policy.item_zoomable(item)),
+                Some(TabKey::Layout(sub)) => {
+                    let m = memo[&sub];
+                    (m.active_has_items, m.active_zoomable)
+                }
+                None => (false, true),
+            };
             NodeMemo {
                 visible,
                 has_central,
+                active_has_items,
+                active_zoomable,
                 has_items,
                 has_pinned,
                 all_items_closable,
@@ -484,6 +506,8 @@ pub(super) fn premeasure_node(
             let mut visible_children = 0usize;
             let mut has_central = false;
             let mut has_items = false;
+            let mut active_has_items = false;
+            let mut active_zoomable = true;
             let mut has_pinned = false;
             let mut all_items_closable = true;
             let mut sum_main_min = 0.0_f64;
@@ -507,6 +531,8 @@ pub(super) fn premeasure_node(
                 );
                 has_central |= m.has_central;
                 has_items |= m.has_items;
+                active_has_items |= m.active_has_items;
+                active_zoomable &= m.active_zoomable;
                 has_pinned |= m.has_pinned;
                 all_items_closable &= m.all_items_closable;
                 if !m.visible {
@@ -570,6 +596,8 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible: visible_children > 0,
                 has_central,
+                active_has_items,
+                active_zoomable,
                 has_items,
                 has_pinned,
                 all_items_closable,
@@ -589,6 +617,8 @@ pub(super) fn premeasure_node(
             let mut any_visible = false;
             let mut has_central = false;
             let mut has_items = false;
+            let mut active_has_items = false;
+            let mut active_zoomable = true;
             let mut has_pinned = false;
             let mut all_items_closable = true;
 
@@ -608,6 +638,8 @@ pub(super) fn premeasure_node(
                 );
                 has_central |= m.has_central;
                 has_items |= m.has_items;
+                active_has_items |= m.active_has_items;
+                active_zoomable &= m.active_zoomable;
                 has_pinned |= m.has_pinned;
                 all_items_closable &= m.all_items_closable;
                 if !m.visible {
@@ -643,6 +675,8 @@ pub(super) fn premeasure_node(
             NodeMemo {
                 visible: any_visible,
                 has_central,
+                active_has_items,
+                active_zoomable,
                 has_items,
                 has_pinned,
                 all_items_closable,

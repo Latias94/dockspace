@@ -374,9 +374,26 @@ fn ordered(component: &'static str, minimum: f64, maximum: f64) -> Result<(), Ge
 /// A point in renderer-independent logical coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawPoint"))]
 pub struct LogicalPoint {
     x: f64,
     y: f64,
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+struct RawPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawPoint> for LogicalPoint {
+    type Error = GeometryError;
+
+    fn try_from(raw: RawPoint) -> Result<Self, Self::Error> {
+        Self::new(raw.x, raw.y)
+    }
 }
 
 impl LogicalPoint {
@@ -744,9 +761,19 @@ impl LogicalRect {
 /// A point in desktop physical-pixel coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawPoint"))]
 pub struct PhysicalPoint {
     x: f64,
     y: f64,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawPoint> for PhysicalPoint {
+    type Error = GeometryError;
+
+    fn try_from(raw: RawPoint) -> Result<Self, Self::Error> {
+        Self::new(raw.x, raw.y)
+    }
 }
 
 impl PhysicalPoint {

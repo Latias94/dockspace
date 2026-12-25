@@ -86,6 +86,7 @@ impl Dockspace {
         let drag_id = next_identifier(&self.next_drag_id)
             .ok_or(DockError::InvalidLayout("drag identifier space exhausted"))?;
         self.cancel_all_gestures();
+        self.bump_gesture_generation();
         // Settle in-flight motion so drag hit-testing and painted geometry agree.
         #[cfg(feature = "motion")]
         self.settle_surface_motion(source_surface);
@@ -905,7 +906,12 @@ impl Dockspace {
         let staged = self.stage_source_move_into_node(source, node, zone, index, merge_tabs)?;
         let exit_zoom = match self.zoomed(surface) {
             Some(ZoomTarget::Item(_)) => true,
-            Some(ZoomTarget::Node(target)) => target == node && zone != DropZone::Center,
+            Some(ZoomTarget::Node(target)) => {
+                target == node
+                    && (zone != DropZone::Center
+                        || !staged.zoom_target_is_valid(surface, ZoomTarget::Node(target))
+                        || matches!(self.tree.nodes[&target].kind, NodeKind::Pane { .. }))
+            }
             _ => false,
         };
         let changes = if exit_zoom {

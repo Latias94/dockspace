@@ -108,7 +108,7 @@ impl SurfaceLayout {
         self.zoomed.is_some()
             && self
                 .all_tabs()
-                .all(|tabs| !self.has_visible_tab_header(tabs.node))
+                .all(|tabs| !self.tab_header_visible_ref(tabs, None))
     }
 
     /// Canonical top-trailing (RTL-aware) corner rectangle inside [`Self::main_bounds`] for a
@@ -294,6 +294,36 @@ impl SurfaceLayout {
 }
 
 impl SolvedSplitter {
+    /// Returns a centered visual grip rectangle clamped inside the pointer hit bounds.
+    #[must_use]
+    pub fn pill_bounds(&self, length: f64, thickness: f64) -> Option<LogicalRect> {
+        if !(length.is_finite()
+            && thickness.is_finite()
+            && length > 0.0
+            && thickness > 0.0
+            && self.hit_bounds.width() > 0.0
+            && self.hit_bounds.height() > 0.0)
+        {
+            return None;
+        }
+        let center = self.draw_bounds.center();
+        let (width, height) = match self.axis {
+            crate::Axis::Horizontal => (thickness, length),
+            crate::Axis::Vertical => (length, thickness),
+        };
+        let width = width.min(self.hit_bounds.width());
+        let height = height.min(self.hit_bounds.height());
+        let x = (center.x() - width * 0.5).clamp(
+            self.hit_bounds.x(),
+            (self.hit_bounds.max().x() - width).max(self.hit_bounds.x()),
+        );
+        let y = (center.y() - height * 0.5).clamp(
+            self.hit_bounds.y(),
+            (self.hit_bounds.max().y() - height).max(self.hit_bounds.y()),
+        );
+        LogicalRect::new(x, y, width, height).ok()
+    }
+
     /// Visual divider rectangle expressed relative to [`Self::hit_bounds`]'s top-left origin.
     ///
     /// Returns `None` when [`Self::draw_bounds`] has zero width or height. Skins whose splitter

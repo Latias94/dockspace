@@ -144,6 +144,10 @@ impl LayoutMetrics for Cached<'_> {
 pub(crate) struct SolverScratch {
     #[cfg(feature = "motion")]
     pub(super) animation: super::animation::AnimationScratch,
+    // Zoom can replace the entire main tree, including its BTreeMap nodes.
+    // Keep the two presentations separate so both retain their nested storage.
+    pub(super) parked: [Option<SurfaceLayout>; 2],
+    pub(super) floating_indices: FastMap<FloatingId, usize>,
     pub(super) hidden_drawers: Vec<(super::DockSide, SolvedTree)>,
     pub(crate) drag: crate::interaction::DragScratch,
     pub(super) main_memo: FastMap<NodeId, NodeMemo>,
@@ -153,6 +157,13 @@ pub(crate) struct SolverScratch {
     pub(super) work: TreeScratch,
     pub(super) ranges: Vec<(edge_docks::Sample, edge_docks::Sample)>,
     pub(super) samples: Vec<(NodeId, ResolvedGridShape)>,
+}
+
+impl SolverScratch {
+    pub(crate) fn park(&mut self, frame: SurfaceLayout) {
+        let slot = usize::from(frame.zoomed.is_some());
+        self.parked[slot] = Some(frame);
+    }
 }
 
 #[derive(Default)]

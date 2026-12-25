@@ -754,17 +754,9 @@ impl DockDocument {
                     &mut placeholder_hidden_items,
                 )? {
                     edge_docks.push(EdgeDockSpec {
-                        mode: dock.mode,
-                        allow_mode_change: defaults.allow_mode_change,
-                        side: dock.side,
                         root,
-                        open: dock.open,
-                        collapsible,
-                        size: dock.size,
-                        min_size,
-                        max_size,
-                        collapsed_strip_extent,
-                        auto_collapse_below_main_min,
+                        size: probe_spec.clamped_size(),
+                        ..probe_spec
                     });
                 }
             }
@@ -803,7 +795,7 @@ impl DockDocument {
             });
         }
 
-        let retained = (unknown_policy == UnknownKeyPolicy::Prune).then(|| {
+        let retained = {
             let mut items = BTreeSet::new();
             for surface in &surfaces {
                 let roots = surface
@@ -816,12 +808,12 @@ impl DockDocument {
                 }
             }
             items
-        });
+        };
 
         let mut hidden_items = BTreeSet::new();
         for hk in doc.hidden_keys {
             if let Some(id) = staged_keys.id_of(&hk)
-                && retained.as_ref().is_none_or(|items| items.contains(&id))
+                && retained.contains(&id)
             {
                 placeholder_hidden_items.remove(&id);
                 hidden_items.insert(id);
@@ -1005,7 +997,7 @@ fn save_node(
                 }
                 SavedNode::Tabs {
                     tabs: saved_tabs,
-                    selected: *selected,
+                    selected: (*selected).min(tabs.len().saturating_sub(1)),
                     central: *central,
                     pinned_count: (*pinned_count).min(tabs.len()),
                 }
@@ -1050,8 +1042,16 @@ fn save_node(
                 SavedNode::Grid {
                     shape: *shape,
                     children: child_indices,
-                    row_weights: normalize_saved_weights(row_weights),
-                    col_weights: normalize_saved_weights(col_weights),
+                    row_weights: normalize_saved_weights(crate::tree::grid::grid_weights(
+                        *shape,
+                        Axis::Vertical,
+                        row_weights,
+                    )),
+                    col_weights: normalize_saved_weights(crate::tree::grid::grid_weights(
+                        *shape,
+                        Axis::Horizontal,
+                        col_weights,
+                    )),
                 }
             }
         };
@@ -1149,6 +1149,22 @@ fn load_node_iterative(
                     );
                 stack.push(LoadFrame::Exit(idx, in_fixed_grid));
                 match &nodes[idx] {
+                    SavedNode::Tabs {
+                        tabs,
+                        central: false,
+                        ..
+                    } if tabs.is_empty() => {
+                        return Err(
+                            PersistenceError::InvalidStructure("empty non-central tabs").into()
+                        );
+                    }
+                    SavedNode::Split { children, .. } | SavedNode::Grid { children, .. }
+                        if children.is_empty() =>
+                    {
+                        return Err(
+                            PersistenceError::InvalidStructure("empty split or grid").into()
+                        );
+                    }
                     SavedNode::Pane { .. } => {}
                     SavedNode::Tabs {
                         tabs, pinned_count, ..
@@ -1212,6 +1228,7 @@ fn load_node_iterative(
                         pinned_count,
                     } => {
                         let mut loaded = Vec::with_capacity(tabs.len());
+                        let selected = (*selected).min(tabs.len().saturating_sub(1));
                         let mut adjusted_selected = 0usize;
                         let mut loaded_pinned_count = 0usize;
                         for (orig_idx, tab) in tabs.iter().enumerate() {
@@ -1233,7 +1250,7 @@ fn load_node_iterative(
                                 }
                             };
                             if let Some(decl) = maybe_decl {
-                                if orig_idx == *selected {
+                                if orig_idx == selected {
                                     adjusted_selected = loaded.len();
                                 }
                                 if orig_idx < *pinned_count {
@@ -1310,6 +1327,8 @@ fn load_grid(
     slots: Vec<Option<DockNode>>,
     unknown_policy: UnknownKeyPolicy,
 ) -> Result<Option<DockNode>, DockError> {
+    let row_weights = crate::tree::grid::grid_weights(shape, Axis::Vertical, row_weights);
+    let col_weights = crate::tree::grid::grid_weights(shape, Axis::Horizontal, col_weights);
     if unknown_policy == UnknownKeyPolicy::Prune
         && let GridShape::Fixed { rows, columns } = shape
     {

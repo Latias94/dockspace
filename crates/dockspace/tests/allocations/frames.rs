@@ -615,3 +615,84 @@ fn recycle_and_take_layout_animated_cycle_does_not_allocate() {
         }
     });
 }
+
+fn solve_warm(ds: &Dockspace, buf: &mut SolveBuffers) {
+    ds.solve_into(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics, buf)
+        .unwrap();
+}
+fn assert_reused(ds: &Dockspace, buf: &mut SolveBuffers) {
+    let a = allocation_counter::measure(|| solve_warm(ds, buf));
+    assert_eq!((a.count_total, a.bytes_total), (0, 0), "{a:?}");
+    assert_eq!(
+        buf.layout(),
+        Some(
+            &ds.solve(MAIN_SURFACE, bounds(), DIR, &DefaultMetrics)
+                .unwrap()
+        )
+    );
+}
+#[test]
+fn zoom_reuses_normal_frame() {
+    let mut ds = fixture();
+    let mut buf = SolveBuffers::default();
+    for _ in 0..3 {
+        solve_warm(&ds, &mut buf);
+    }
+    for target in [
+        ZoomTarget::Item(id(12)),
+        ZoomTarget::Node(ds.item_location(id(40)).unwrap().node),
+    ] {
+        ds.zoom(MAIN_SURFACE, target).unwrap();
+        solve_warm(&ds, &mut buf);
+        ds.unzoom(MAIN_SURFACE).unwrap();
+        assert_reused(&ds, &mut buf);
+    }
+}
+#[test]
+fn hidden_drawers_keep_their_trees() {
+    let mut ds = fixture();
+    let mut buf = SolveBuffers::default();
+    for _ in 0..3 {
+        solve_warm(&ds, &mut buf);
+    }
+    for sides in [vec![20], vec![20, 30]] {
+        for visible in [false, true] {
+            for &first in &sides {
+                for i in first..first + 4 {
+                    ds.set_item_visibility(id(i), visible).unwrap();
+                }
+            }
+            assert_reused(&ds, &mut buf);
+        }
+    }
+}
+#[test]
+fn failed_solve_keeps_capacity_without_publishing() {
+    let ds = fixture();
+    let mut buf = SolveBuffers::default();
+    for _ in 0..3 {
+        solve_warm(&ds, &mut buf);
+    }
+    assert!(
+        ds.solve_into(
+            SurfaceId::const_new::<999>(),
+            bounds(),
+            DIR,
+            &DefaultMetrics,
+            &mut buf
+        )
+        .is_err()
+    );
+    assert!(buf.layout().is_none());
+    assert_reused(&ds, &mut buf);
+}
+#[test]
+fn rejected_and_repeated_zoom_tab_do_not_allocate() {
+    let mut ds = fixture();
+    let node = ds.item_location(id(12)).unwrap().node;
+    ds.zoom_tab(MAIN_SURFACE, node, id(12).into()).unwrap();
+    zero(|| {
+        ds.zoom_tab(MAIN_SURFACE, node, id(12).into()).unwrap();
+        assert!(ds.zoom_tab(MAIN_SURFACE, node, id(99).into()).is_err());
+    });
+}

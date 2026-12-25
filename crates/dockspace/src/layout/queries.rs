@@ -261,10 +261,17 @@ impl SurfaceLayout {
 
     pub(crate) fn tabs_focusable(&self, tabs: &SolvedTabs) -> bool {
         tabs.selected.is_some()
-            && (tabs
-                .header_clip_bounds
-                .is_some_and(|header| self.visible_in_root(tabs.root, header, None))
-                || self.visible_in_root(tabs.root, tabs.content_clip, None))
+            && (self.tab_header_visible_ref(tabs, None)
+                || self
+                    .tabs_content_clip(tabs)
+                    .is_some_and(|clip| self.visible_in_root(tabs.root, clip, None)))
+    }
+
+    pub(crate) fn tabs_content_clip(&self, tabs: &SolvedTabs) -> Option<LogicalRect> {
+        match tabs.selected? {
+            crate::TabKey::Item(item) => Some(self.pane(item)?.clip_bounds),
+            crate::TabKey::Layout(_) => Some(tabs.content_clip),
+        }
     }
 
     /// Whether the selected group exposes a header or content area.
@@ -300,10 +307,24 @@ impl SurfaceLayout {
     }
 
     pub(crate) fn tab_header_visible(&self, node: NodeId, excluded: Option<DragSource>) -> bool {
-        self.tabs(node).is_some_and(|tabs| {
-            tabs.header_clip_bounds
-                .is_some_and(|header| self.visible_in_root(tabs.root, header, excluded))
-        })
+        self.tabs(node)
+            .is_some_and(|tabs| self.tab_header_visible_ref(tabs, excluded))
+    }
+
+    pub(crate) fn tab_header_visible_ref(
+        &self,
+        tabs: &SolvedTabs,
+        excluded: Option<DragSource>,
+    ) -> bool {
+        tabs.header_clip_bounds
+            .is_some_and(|header| self.visible_in_root(tabs.root, header, excluded))
+    }
+
+    /// Returns whether any non-floating tab group exposes a visible header in this frame.
+    #[must_use]
+    pub fn has_visible_non_floating_tab_header(&self) -> bool {
+        self.all_tabs()
+            .any(|tabs| !tabs.is_floating && self.tab_header_visible_ref(tabs, None))
     }
 
     /// Iterates every [`SolvedSplitter`] across edge docks, main tree, and contained floats.

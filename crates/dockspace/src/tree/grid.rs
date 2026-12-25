@@ -20,6 +20,20 @@ pub(crate) enum CompactedGrid<T> {
     },
 }
 
+// A partial axis never describes the surviving tracks of a larger fixed grid.
+pub(crate) fn grid_weights(shape: GridShape, axis: Axis, weights: &[f64]) -> &[f64] {
+    if let GridShape::Fixed { rows, columns } = shape {
+        let count = match axis {
+            Axis::Horizontal => columns,
+            Axis::Vertical => rows,
+        };
+        if weights.len() != count.get() {
+            return &[];
+        }
+    }
+    weights
+}
+
 pub(crate) fn compact_grid<T>(
     shape: GridShape,
     row_weights: Vec<f64>,
@@ -47,6 +61,8 @@ pub(crate) fn compact_grid<T>(
         }
     };
 
+    let row_weights = grid_weights(shape, Axis::Vertical, &row_weights);
+    let col_weights = grid_weights(shape, Axis::Horizontal, &col_weights);
     let columns = columns.get();
     let mut rows: Vec<(usize, Vec<(usize, T)>)> = Vec::new();
     for (slot, child) in slots.into_iter().enumerate() {
@@ -74,8 +90,8 @@ pub(crate) fn compact_grid<T>(
                 columns: NonZeroUsize::new(first_row_columns().len())
                     .expect("multiple surviving columns"),
             },
-            row_weights: track_shares(&row_weights, rows.iter().map(|(row, _)| *row)).collect(),
-            col_weights: track_shares(&col_weights, first_row_columns()).collect(),
+            row_weights: track_shares(row_weights, rows.iter().map(|(row, _)| *row)).collect(),
+            col_weights: track_shares(col_weights, first_row_columns()).collect(),
             children: rows
                 .into_iter()
                 .flat_map(|(_, cells)| cells.into_iter().map(|(_, cell)| cell))
@@ -87,7 +103,7 @@ pub(crate) fn compact_grid<T>(
         let (_, cells) = rows.pop().expect("one surviving row");
         return Ok(Some(CompactedGrid::Split {
             axis: Axis::Horizontal,
-            children: weigh_tracks(cells, &col_weights),
+            children: weigh_tracks(cells, col_weights),
         }));
     }
 
@@ -96,13 +112,13 @@ pub(crate) fn compact_grid<T>(
         let node = if cells.len() == 1 {
             cells.pop().expect("one surviving cell").1
         } else {
-            make_row(weigh_tracks(cells, &col_weights))?
+            make_row(weigh_tracks(cells, col_weights))?
         };
         row_nodes.push((row, node));
     }
     Ok(Some(CompactedGrid::Split {
         axis: Axis::Vertical,
-        children: weigh_tracks(row_nodes, &row_weights),
+        children: weigh_tracks(row_nodes, row_weights),
     }))
 }
 

@@ -17,6 +17,10 @@
 //!
 //! - **Windows (Win32)**: full support (`GetCursorPos`, `SetWindowPos`, `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`,
 //!   `EnumWindows` Z-order hit-testing, `EnumDisplayMonitors` + `GetDpiForMonitor`).
+//!   Set per-monitor DPI awareness (preferably V2) before creating windows. Capability flags
+//!   report API availability. Windows can virtualize window coordinates and return system DPI
+//!   on unaware or system-aware threads, while DWM always reports physical pixels. Verify
+//!   the calling thread's awareness before enabling mixed-DPI tear-off.
 //! - **macOS (`AppKit`)**: full support (`NSEvent::mouseLocation`, `NSWindow::setFrame:display:`,
 //!   `setIgnoresMouseEvents`, `windowNumberAtPoint:belowWindowWithWindowNumber:`, `NSScreen`).
 //!   `AppKit` entry points require the main thread. Off-thread queries return `None` or an
@@ -331,7 +335,7 @@ pub fn window_outer_bounds(handle: WindowHandle<'_>) -> Option<PhysicalRect> {
     }
 }
 
-/// Returns the borrowed window's drawable client-area origin in desktop coordinates.
+/// Returns the drawable client-area origin in desktop coordinates, or `None` when minimized.
 #[must_use]
 pub fn window_client_origin(handle: WindowHandle<'_>) -> Option<PhysicalPoint> {
     #[cfg(target_os = "windows")]

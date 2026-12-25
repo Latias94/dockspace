@@ -88,7 +88,7 @@ impl Dockspace {
             self.cancel_inactive_tree_resize(surface);
             if self
                 .zoomed(surface)
-                .is_some_and(|target| !self.tree.zoom_target_is_valid(surface, target))
+                .is_some_and(|target| !self.zoom_target_permitted(surface, target))
             {
                 self.clear_zoom(surface);
             } else {
@@ -156,7 +156,11 @@ impl Dockspace {
         if tree_changed {
             self.cancel_inactive_tree_resize(loc.surface);
         }
-        let zoom_cleared = !loc.active && self.clear_zoom(loc.surface);
+        let zoom_cleared = (!loc.active
+            || self
+                .zoomed(loc.surface)
+                .is_some_and(|t| !self.zoom_target_permitted(loc.surface, t)))
+            && self.clear_zoom(loc.surface);
         let changed = tree_changed || zoom_cleared;
         if changed {
             self.discard_drop_target(loc.surface);
@@ -275,7 +279,7 @@ impl Dockspace {
             tab: key,
             pinned,
         });
-        self.bump_revision(changes);
+        self.bump_revalidated_revision(changes);
         Ok(())
     }
 
@@ -528,7 +532,11 @@ impl Dockspace {
         }
         let report = self.tree.normalize()?;
         let retired_floatings = !report.retired_floatings.is_empty();
-        let normalize_affected_geometry = retired_floatings
+        let normalize_affected_geometry = (self
+            .zoomed(loc.surface)
+            .is_some_and(|t| !self.zoom_target_permitted(loc.surface, t))
+            && self.clear_zoom(loc.surface))
+            || retired_floatings
             || !report.unzoomed_surfaces.is_empty()
             || !report.retired_surfaces.is_empty();
         let mut changes = RevisionChanges::DURABLE;
@@ -568,6 +576,7 @@ impl Dockspace {
     ) -> Result<(), DockError> {
         self.tree.persistent_surface(surface)?;
         spec.validate()?;
+        let clamped_size = spec.clamped_size();
 
         let prev_root = self
             .tree
@@ -622,7 +631,7 @@ impl Dockspace {
                     root: root_id,
                     open: spec.open,
                     collapsible: spec.collapsible,
-                    size: spec.size.max(spec.min_size),
+                    size: clamped_size,
                     min_size: spec.min_size,
                     max_size: spec.max_size,
                     collapsed_strip_extent: spec.collapsed_strip_extent,
@@ -829,9 +838,7 @@ impl Dockspace {
             .edge_docks
             .get(&side)
             .ok_or(DockError::InvalidLayout("edge dock not present"))?;
-        let clamped = dock.max_size.map_or(extent.max(dock.min_size), |m| {
-            extent.clamp(dock.min_size, m)
-        });
+        let clamped = EdgeDockSpec::clamp_extent(extent, dock.min_size, dock.max_size);
         let committed_size = self.edge_dock_size(surface, side);
         if self.active_resize_target() == Some(ActiveResizeTarget::EdgeDock { surface, side }) {
             self.cancel_resize();
@@ -987,13 +994,26 @@ impl Dockspace {
                 Ok(())
             }
             TabKey::Layout(sub) => {
-                if !self.tree.has_active_node_item(sub) {
+                let mut has_items = false;
+                let mut host_denied = false;
+                let result = self.tree.visit_active_node(sub, &mut |item| {
+                    has_items = true;
+                    if !self.policy.can_zoom_item(item) {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    host_denied = host_denied || !allow_item(item);
+                    std::ops::ControlFlow::Continue(())
+                });
+                if !has_items {
                     return Err(DockError::InvalidLayout("zoom target has no open items"));
                 }
-                if !self.policy.can_zoom_node(&self.tree, sub) {
+                if result.is_break() {
                     return Err(DockError::PolicyRejected("item policy forbids zoom"));
                 }
-                self.check_active_node_zoom(sub, &mut allow_item)
+                if host_denied {
+                    return Err(DockError::PolicyRejected("host panel forbids zoom"));
+                }
+                Ok(())
             }
         }
     }
@@ -1001,7 +1021,7 @@ impl Dockspace {
     /// Atomically selects `key` (if it is not already selected) inside `tabs` and zooms
     /// [`ZoomTarget::Node`]`(tabs)` on `surface`.
     ///
-    /// Runs inside a transaction so an error never leaves selection partially changed, and
+    /// Validates the target before changing selection and
     /// coalesces the revision update into a single [`DockEvent::LayoutChanged`] when both
     /// selection and zoom change.
     pub fn zoom_tab(
@@ -1010,51 +1030,45 @@ impl Dockspace {
         tabs: NodeId,
         key: TabKey,
     ) -> Result<(), DockError> {
-        self.try_transaction(|staged| {
-            staged.can_zoom_tab(surface, tabs, key)?;
-            let tab_changed = if staged.selected_tab(tabs) == Some(key) {
-                false
-            } else {
-                staged.tree.select_tab(tabs, key)?
-            };
-            let target = ZoomTarget::Node(tabs);
-            let zoom_changed = staged
-                .tree
+        self.detach_aborted_transaction();
+        self.can_zoom_tab(surface, tabs, key)?;
+        let tab_changed = self.tree.select_tab(tabs, key)?;
+        let target = ZoomTarget::Node(tabs);
+        let zoom_changed = self
+            .tree
+            .surfaces
+            .get(&surface)
+            .expect("validated surface")
+            .zoomed
+            != Some(target);
+        if tab_changed || zoom_changed {
+            self.cancel_resize_on_surface(surface);
+            self.tree
                 .surfaces
-                .get(&surface)
-                .ok_or(DockError::UnknownSurface(surface))?
-                .zoomed
-                != Some(target);
-            if tab_changed || zoom_changed {
-                staged.cancel_resize_on_surface(surface);
-                staged
-                    .tree
-                    .surfaces
-                    .get_mut(&surface)
-                    .ok_or(DockError::UnknownSurface(surface))?
-                    .zoomed = Some(target);
-                staged.discard_drop_target(surface);
-                if tab_changed {
-                    staged.events.push(DockEvent::TabSelected {
-                        node: tabs,
-                        tab: key,
-                    });
-                }
-                if zoom_changed {
-                    staged.events.push(DockEvent::ZoomChanged {
-                        surface,
-                        target: Some(target),
-                    });
-                }
-                let changes = if tab_changed {
-                    RevisionChanges::GEOMETRY | RevisionChanges::DURABLE
-                } else {
-                    RevisionChanges::GEOMETRY
-                };
-                staged.bump_revalidated_revision(changes);
+                .get_mut(&surface)
+                .expect("validated surface")
+                .zoomed = Some(target);
+            self.discard_drop_target(surface);
+            if tab_changed {
+                self.events.push(DockEvent::TabSelected {
+                    node: tabs,
+                    tab: key,
+                });
             }
-            Ok(())
-        })
+            if zoom_changed {
+                self.events.push(DockEvent::ZoomChanged {
+                    surface,
+                    target: Some(target),
+                });
+            }
+            let changes = if tab_changed {
+                RevisionChanges::GEOMETRY | RevisionChanges::DURABLE
+            } else {
+                RevisionChanges::GEOMETRY
+            };
+            self.bump_revalidated_revision(changes);
+        }
+        Ok(())
     }
 
     /// Returns whether `surface` currently has a zoom target that can be cleared.
@@ -1102,7 +1116,21 @@ impl Dockspace {
         Ok(changed)
     }
 
-    fn clear_zoom(&mut self, surface: SurfaceId) -> bool {
+    pub(super) fn zoom_target_permitted(&self, surface: SurfaceId, target: ZoomTarget) -> bool {
+        // Disabling new zoom gestures does not revoke an existing zoom.
+        self.tree.zoom_target_is_valid(surface, target)
+            && match target {
+                ZoomTarget::Item(item) => self.policy.item_zoomable(item),
+                ZoomTarget::Node(node) => self.policy.node_zoomable(&self.tree, node),
+                ZoomTarget::Root(root) => self
+                    .tree
+                    .roots
+                    .get(&root)
+                    .is_some_and(|r| self.policy.node_zoomable(&self.tree, r.node)),
+            }
+    }
+
+    pub(super) fn clear_zoom(&mut self, surface: SurfaceId) -> bool {
         let has_zoom = self
             .tree
             .surfaces

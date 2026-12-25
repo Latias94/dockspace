@@ -151,7 +151,10 @@ impl MotionTracker {
             now: frame.now,
             transition,
         };
-        layout.motion_active = animator.animate_regions(layout, scratch)?;
+        let mut regions = std::mem::take(&mut scratch.animation);
+        let active = animator.animate_regions(layout, scratch, &mut regions);
+        scratch.animation = regions;
+        layout.motion_active = active?;
         if layout.zoomed.is_some() {
             // Preserve hidden sibling/drawer/floating tracks while zoomed so unzooming animates
             // smoothly back instead of flashing in 1 frame, while still pruning deleted nodes.
@@ -254,13 +257,13 @@ impl Animator<'_> {
         &mut self,
         layout: &mut SurfaceLayout,
         scratch: &mut super::SolverScratch,
+        frame: &mut AnimationScratch,
     ) -> Result<bool, DockError> {
         // Solve each moving drawer and the main root against one shared partition, so panes and
         // their clips follow the same boundary even when several drawers animate together.
         let mut main_bounds = layout.padded_bounds;
         let mut edge_active = false;
         let mut edge_tree_active = false;
-        let mut frame = std::mem::take(&mut scratch.animation);
         let samples = &mut frame.samples;
         let regions = &mut frame.regions;
         let live = |s: &DockSide| layout.edge_docks.iter().any(|d| d.side == *s);
@@ -402,7 +405,7 @@ impl Animator<'_> {
                 .and_then(|id| self.tree.roots.get(&id))
             {
                 let mut overflow = false;
-                layout.main = Some(solve_root_tree(
+                solve_root_tree(
                     self.tree,
                     self.policy,
                     self.config,
@@ -415,8 +418,8 @@ impl Animator<'_> {
                     None,
                     &mut overflow,
                     scratch,
-                    layout.main.take().unwrap_or_default(),
-                )?);
+                    layout.main.get_or_insert_default(),
+                )?;
             }
         }
         if let Some(solved) = &mut layout.main {
@@ -458,6 +461,7 @@ impl Animator<'_> {
             active |= reflow;
             if reflow {
                 let root = &self.tree.roots[&floating.root];
+                let mut previous = (floating.title.take(), std::mem::take(&mut floating.tree));
                 *floating = solve_floating(
                     self.tree,
                     self.policy,
@@ -473,8 +477,11 @@ impl Animator<'_> {
                     self.metrics,
                     None,
                     scratch,
-                    (floating.title.take(), std::mem::take(&mut floating.tree)),
-                )?
+                    &mut previous,
+                )
+                .inspect_err(|_| {
+                    (floating.title, floating.tree) = previous;
+                })?
                 .0;
                 for slot in &mut floating.resize_edges {
                     slot.operable = false;
@@ -490,7 +497,6 @@ impl Animator<'_> {
                 &mut scratch.work.junctions,
             )?;
         }
-        scratch.animation = frame;
         Ok(active)
     }
 

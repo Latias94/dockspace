@@ -680,6 +680,27 @@ impl WorkspaceTree {
         false
     }
 
+    pub(crate) fn interactive_close_root_block_reason(
+        &self,
+        scope: crate::close::CloseScope,
+    ) -> Option<&'static str> {
+        match scope {
+            crate::close::CloseScope::Surface(surface) if surface == self.primary_surface => {
+                Some("cannot close the primary surface or its main root")
+            }
+            crate::close::CloseScope::Root(root)
+                if self
+                    .surfaces
+                    .get(&self.primary_surface)
+                    .and_then(|surface| surface.main_root)
+                    == Some(root) =>
+            {
+                Some("cannot close the primary surface or its main root")
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the interactive-close rejection reason when `scope` is blocked by tab pinning.
     /// `CloseScope::Root` and `CloseScope::Surface` are intentionally exempt so floating windows,
     /// pop-out windows, and application shutdown can close pinned tabs cleanly.

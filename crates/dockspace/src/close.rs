@@ -171,9 +171,7 @@ impl PendingPlan {
         items: &[ItemId],
     ) -> Option<HashSet<ItemId>> {
         if self.interactive
-            && tree
-                .interactive_close_pin_block_reason(self.scope)
-                .is_some()
+            && (items.is_empty() || tree.preflight_close(policy, self.scope).is_err())
         {
             return None;
         }
@@ -661,6 +659,12 @@ impl WorkspaceTree {
         policy: &DockPolicy,
         scope: CloseScope,
     ) -> Result<(), DockError> {
+        if let CloseScope::Surface(surface) = scope {
+            self.persistent_surface(surface)?;
+        }
+        if let Some(reason) = self.interactive_close_root_block_reason(scope) {
+            return Err(DockError::PolicyRejected(reason));
+        }
         if let Some(reason) = self.interactive_close_pin_block_reason(scope) {
             return Err(DockError::PolicyRejected(reason));
         }
@@ -689,6 +693,35 @@ impl WorkspaceTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_approval_expires_when_root_becomes_primary() {
+        let mut layout = crate::DockLayout::single(crate::DockNode::pane(ItemId::const_new::<1>()));
+        let second = crate::SurfaceId::const_new::<2>();
+        let root = crate::RootId::const_new::<2>();
+        layout.surfaces.push(crate::DockSurface::new(
+            second,
+            crate::DockRoot::new(root, crate::DockNode::pane(ItemId::const_new::<2>())),
+        ));
+        let mut tree = WorkspaceTree::from_layout(layout).unwrap();
+        let policy = DockPolicy::new().with_close(ClosePolicy::Confirm);
+        let mut manager = CloseManager::default();
+        let scope = CloseScope::Root(root);
+        tree.preflight_close(&policy, scope).unwrap();
+        let EvaluatedClose::Pending(plan) = manager
+            .evaluate(WorkspaceInstanceId::allocate(), &tree, &policy, scope, true)
+            .unwrap()
+        else {
+            panic!()
+        };
+        tree.primary_surface = second;
+        assert!(tree.preflight_close(&policy, scope).is_err());
+        assert!(matches!(
+            manager.resolve_plan(&tree, &policy, plan.request_id, CloseDecision::Approve),
+            ResolvedAction::Stale
+        ));
+        assert!(manager.plans.is_empty());
+    }
 
     #[test]
     fn exhaustion_during_token_allocation_publishes_no_partial_plan() {

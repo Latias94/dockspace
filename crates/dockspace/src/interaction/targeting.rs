@@ -52,6 +52,7 @@ pub(crate) fn resolve_surface_drop(
     allow_docking: bool,
     scratch: &mut DragScratch,
 ) -> Result<(Option<DragTarget>, SolvedOverlay), InvalidTabSlot> {
+    let owner = layout.hit_owner_at(point, excluded_source);
     let slot = tab_slot.filter(|slot| slot.surface == layout.surface);
     if let Some(slot) = slot {
         let Some(NodeKind::Tabs { children, .. }) =
@@ -60,13 +61,16 @@ pub(crate) fn resolve_surface_drop(
             return Err(InvalidTabSlot);
         };
         let tabs = layout.tabs(slot.tabs_node).ok_or(InvalidTabSlot)?;
-        if slot.index > children.len()
+        // An occluded lower layer may still report its slot while the top layer owns the hit.
+        if tabs.header_clip_bounds.is_none()
+            || (owner == layout.owner_for_root(tabs.root)
+                && !layout.tab_header_visible_ref(tabs, excluded_source))
+            || slot.index > children.len()
             || tree.find_surface_and_root_of_node(slot.tabs_node) != Some((slot.surface, tabs.root))
         {
             return Err(InvalidTabSlot);
         }
     }
-    let owner = layout.hit_owner_at(point, excluded_source);
     let Some(owner) = owner.filter(|_| allow_docking && !policy.locked && policy.allow_docking)
     else {
         return Ok((None, SolvedOverlay::rejected()));
@@ -78,7 +82,6 @@ pub(crate) fn resolve_surface_drop(
         && let Some(tabs) =
             solved.and_then(|tree| tree.tabs.iter().find(|tabs| tabs.node == slot.tabs_node))
         && can_drop_into_tab_gap(tree, policy, excluded_source, tabs.node)
-        && layout.tab_header_visible(tabs.node, excluded_source)
         && let Some(header_bounds) = tabs.header_bounds
     {
         let index = clamp_tab_gap_index(tree, excluded_source, tabs.node, slot.index);
@@ -181,11 +184,22 @@ pub(crate) fn resolve_surface_drop(
             hovered_container
             && zones.any()
         {
+            let mut clip = layout
+                .owner_clip(owner)
+                .unwrap_or(layout.padded_bounds)
+                .clamp_to(layout.padded_bounds);
+            if let Some(pane) = solved.and_then(|t| {
+                t.panes
+                    .iter()
+                    .find(|p| p.node == node_id && p.tabs_node.is_none())
+            }) {
+                clip = pane.clip_bounds.clamp_to(clip);
+            }
             let mut local = build_local_drop_guides(
                 node_id,
                 root_id,
                 node_bounds,
-                layout.padded_bounds,
+                clip,
                 outer.as_ref().map(|(_, clearance)| *clearance),
                 config,
                 layout.direction,
@@ -430,14 +444,15 @@ fn find_leaf_in_tree(
     }
     for pane in &solved.panes {
         if pane.tabs_node.is_none()
-            && pane.layout_bounds.contains(point)
+            && pane.clip_bounds.contains(point)
             && !is_self_drop_node(tree, excluded, pane.node)
         {
             candidates.push((
                 pane.root,
                 pane.node,
                 pane.layout_bounds,
-                policy.can_drop_at_item_center(pane.item),
+                can_drop_at_center(tree, policy, pane.node)
+                    && !is_sole_tab_self_center(tree, excluded, pane.node),
             ));
         }
     }
@@ -523,7 +538,8 @@ fn nearest_descendant_leaf(
             pane.root,
             pane.node,
             pane.layout_bounds,
-            policy.can_drop_at_item_center(pane.item),
+            can_drop_at_center(tree, policy, pane.node)
+                && !is_sole_tab_self_center(tree, excluded, pane.node),
         ))
     });
     tab_leaves.chain(pane_leaves).min_by(|left, right| {
@@ -538,9 +554,18 @@ pub(crate) fn active_node_item(tree: &WorkspaceTree, node: NodeId) -> Option<Ite
         Some(NodeKind::Pane { item }) => Some(*item),
         Some(NodeKind::Tabs {
             children, selected, ..
-        }) => tree
-            .active_tab_key(children, *selected)
-            .and_then(TabKey::item),
+        }) => {
+            // Item zoom displays a direct member without changing durable selection.
+            for surface in tree.surfaces.values() {
+                if let Some(crate::ZoomTarget::Item(item)) = surface.zoomed
+                    && children.iter().any(|entry| entry.key == TabKey::Item(item))
+                {
+                    return Some(item);
+                }
+            }
+            tree.active_tab_key(children, *selected)
+                .and_then(TabKey::item)
+        }
         _ => None,
     }
 }
